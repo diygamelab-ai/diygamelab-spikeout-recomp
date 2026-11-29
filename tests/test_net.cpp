@@ -407,11 +407,18 @@ TEST_CASE("net session: the host leaving a game in progress, the room goes on: a
         b.local_input(f, {0x44, 0xFF, 0xFF, 0xFF});
     }
     CHECK(a_seen.wait([&] { return a_seen.inputs[0].size() >= 120; }));
-    bool right = true; // seat 1 on a: the host's, then none, then b's from the hand-over
+    // seat 1 on a: the host's; its last (frame 50's) held net::kDropHeld frames, as every machine guessed it (a vanish);
+    // then none; then b's from the hand-over
+    InputBytes last{};
     for (const auto& [f, in] : a_seen.inputs[0])
-        right = right && (f <= 50   ? in[0] == static_cast<uint8_t>(f)
-                          : f < b_taken ? in == InputBytes{0xFF, 0xFF, 0xFF, 0xFF}
-                                        : in == InputBytes{0x44, 0xFF, 0xFF, 0xFF});
+        if (f == 50) last = in;
+    CHECK_EQ(last[0], 50);
+    bool right = true;
+    for (const auto& [f, in] : a_seen.inputs[0])
+        right = right && (f <= 50                ? in[0] == static_cast<uint8_t>(f)
+                          : f >= b_taken         ? in == InputBytes{0x44, 0xFF, 0xFF, 0xFF}
+                          : f < 51 + kDropHeld   ? in == last
+                                                 : in == InputBytes{0xFF, 0xFF, 0xFF, 0xFF});
     CHECK(right);
 }
 

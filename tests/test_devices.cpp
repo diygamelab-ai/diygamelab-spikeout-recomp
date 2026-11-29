@@ -1217,6 +1217,25 @@ TEST_CASE("input table: each board's inputs by frame, gaps held, a frame waited 
     closer.join();
 }
 
+TEST_CASE("input table: a vanished player's last input held a few frames, then none, its older frames let go or not come") {
+    tools::InputTable t(2);
+    using In = tools::InputTable::Inputs;
+    const In none{0xFF, 0xFF, 0xFF, 0xFF}, punch{0xFE, 0xFF, 0x7F, 0xFF};
+    for (uint64_t f = 1; f <= 100; ++f) t.set(0, f, f == 100 ? punch : none);
+    // (its frames before the drop let go, as a game running on does: the held input still there, kept at the hold)
+    t.hold_from(0, 101, none, 8);
+    t.forget_before(0, 101);
+    for (uint64_t f = 101; f < 109; ++f) CHECK_EQ(t.get(0, f)->controls, 0x7F); // (as guess() had it: held)
+    CHECK_EQ(t.get(0, 109)->controls, 0xFF);                                    // (then none)
+    // (the drop heard before its last input came: nothing for those frames until it comes, then it)
+    for (uint64_t f = 1; f <= 49; ++f) t.set(1, f, none);
+    t.hold_from(1, 51, none, 8);
+    CHECK(!t.get(1, 51));
+    t.set(1, 50, punch);
+    CHECK_EQ(t.get(1, 55)->bank0, 0xFE);
+    CHECK_EQ(t.get(1, 59)->bank0, 0xFF);
+}
+
 TEST_CASE("input table: a held cabinet taken, its frames already run held are checked against the player's") {
     tools::InputTable t(2);
     using In = tools::InputTable::Inputs;

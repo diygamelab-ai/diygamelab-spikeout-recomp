@@ -348,6 +348,30 @@ rate on such screens only).
    in its settings.ini, started without --smooth: 100 pictures a second, blended.
 5. Maybe: true in-between poses.
 
+AFTER THE OWNER'S WINDOW TESTS OF 2026-11-28:
+- Enemies flashing. A limb's model is swapped by the game now and then (a detail level as an enemy comes nearer or
+  goes further, a hand's or head's pose); when the frame before had no model of that address on that body's bone,
+  the limb was drawn as in the newer frame on its own while its body was halfway: for a picture it was where the
+  rest of the body wasn't. Counted with SPIKEOUT_INTERP_LOOSE=1 (each pair of frames with a limb of a skeleton-moved
+  body drawn some other way, and why): stage 1 (the bot's fullrec, 3500-16000) such limbs in 1,297 of ~12,500
+  pairs, 18,777 in all. Now a model fixed to a bone of the read the 3D was drawn with (body_key's drawn_only: never
+  the newer read, which the skeleton isn't built from) moves with that bone whether or not the frame before had
+  it: 42 pairs left (45 limbs, all blended on their own); fullrec4 72989-110000 (stage 3 on, 36,903 frames, the
+  replay exact: 617 of 617 hashes): 143 pairs, 144 of their limbs blended on their own, 148 by a body put down in
+  one jump (drawn as the newer frame, as meant), 6 left as the newer.
+- A limb "moving a little too much" halfway (the owner's eye on frame 4593): a bone turning far in one frame was
+  slerped halfway, 45 degrees and more from where either frame has it. A bone whose turn relative to its parent
+  is over kMaxBoneTurn (90 degrees) in a frame now takes its newer turn at once, the rest of the body between and
+  joined as before. Stage 1's fights (SPIKEOUT_INTERP_TURNS=1, each body's largest local turn a pair of frames):
+  80,929 bodies' frames, 77,346 under 30 degrees, 2,925 30-60, 461 60-90 (punches, still blended), 171 90-120, 26
+  more. Frame 4593 itself is a swing under 90 degrees locally (109 for the bone in the world): still halfway.
+- Tools: SPIKEOUT_INTERP_BODIES=1 (each pair of frames' body pairing, how far each root moved and turned, each
+  body's largest bone turn); Z:\Emu\tmp\flashscore.ps1 and midway.ps1 (outside the repository: pixels where the
+  frames before and after agree but the halfway picture doesn't; how far each halfway picture is from each side:
+  600 pictures of a stage 1 fight at a median 0.51 of the way, 0.50-0.52 for the middle half).
+- The slow stretch outside Spiker's camp at render scale 4 (60-90 pictures a second, the GPU 91% busy) wasn't smooth
+  motion's own: quads drawn whole (docs/fidelity.md, "Quads drawn whole: their corners once a quad").
+
 Each step: smooth off proved unchanged by hashes; replays of the ghost scenes (the coast road's car park, the docks
 with the sea, birds and lighthouse, Phoenix's deck, a helicopter, stage 1's gate) compared before and after.
 

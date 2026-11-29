@@ -26,6 +26,11 @@ layout(location = 1) in float shade;
 layout(location = 2) in vec3 normal;
 layout(location = 3) flat in uint polygon;
 layout(location = 4) flat in uint quad;
+#ifdef QUADS
+layout(location = 5) flat in vec4 quad_x;  // a quad's corners on the screen, and their 1 / distance (scene.vert)
+layout(location = 6) flat in vec4 quad_y;
+layout(location = 7) flat in vec4 quad_iw;
+#endif
 
 // (SDL's fragment set 2: the textures, then the storage buffers. Metal
 // numbers its buffers on their own: the uniform buffer, then the storage
@@ -259,22 +264,17 @@ void light_and_fog(Polygon p, float cx, float cy, float distance, vec3 normal, f
 // renderer's quad_weights; Supermodel's R3DShaderQuads.h). False outside
 // the quad.
 bool quad_attributes(Polygon p, inout vec2 tc, inout float sh, inout vec3 n, inout float inv_distance) {
-    const Quad q = quads[quad];
-    const Viewport V = viewports[p.flags.z];
     const vec2 at = gl_FragCoord.xy / scale - vec2(extend, 0.0); // in screen pixels, as the corners
     float vx[4], vy[4], r[4], iw[4];
     for (int i = 0; i < 4; ++i) {
-        const float w = -q.position[i].z;
-        iw[i] = 1.0 / w;
-        const float sx = V.rect.x + ((q.position[i].x / w) - V.frustum.x) / (V.frustum.y - V.frustum.x) * V.rect.z;
-        const float sy = V.rect.y + (V.frustum.w - (q.position[i].y / w)) / (V.frustum.w - V.frustum.z) * V.rect.w;
-        vx[i] = sx - at.x;
-        vy[i] = sy - at.y;
+        iw[i] = quad_iw[i];
+        vx[i] = quad_x[i] - at.x;
+        vy[i] = quad_y[i] - at.y;
         r[i] = sqrt(vx[i] * vx[i] + vy[i] * vy[i]);
         if (r[i] < 1e-6) { // on a corner
-            tc = q.texture[i].xy;
-            sh = q.texture[i].z;
-            n = q.normal[i].xyz;
+            tc = quads[quad].texture[i].xy;
+            sh = quads[quad].texture[i].z;
+            n = quads[quad].normal[i].xyz;
             inv_distance = iw[i];
             return true;
         }
@@ -306,9 +306,9 @@ bool quad_attributes(Polygon p, inout vec2 tc, inout float sh, inout vec3 n, ino
     n = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
         const float k = weight[i] / p_sum;
-        tc += k * q.texture[i].xy;
-        sh += k * q.texture[i].z;
-        n += k * q.normal[i].xyz;
+        tc += k * quads[quad].texture[i].xy;
+        sh += k * quads[quad].texture[i].z;
+        n += k * quads[quad].normal[i].xyz;
     }
     inv_distance = w;
     return true;

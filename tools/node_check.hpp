@@ -13,6 +13,7 @@
 #include "net/compress.hpp"
 #include "net/session.hpp"
 #include "runtime/netboard.hpp"
+#include "self_spoken.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,9 +23,11 @@
 #include <functional>
 #include <span>
 #include <map>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -52,6 +55,19 @@ public:
     void seat_taken(std::size_t seat, uint64_t frame) {
         std::lock_guard guard(lock_);
         seat_from_[seat] = frame;
+        if (seat == local_) offset_.clear(); // (ours: this machine was catching up, every stream numbered from its state: learned again)
+        else offset_.erase(seat); // (its stream from another machine now, maybe numbered otherwise: learned again)
+        if (auto& spans = aside_[seat]; !spans.empty() && spans.back().second == UINT64_MAX) spans.back().second = frame;
+    }
+    // A player stepped aside after `frame` (Session::step_aside): its seat a joiner's from the next frame until it's taken
+    // again (seat_taken). Its machine catches up meanwhile, its real nodes of those frames not the room's: as before a seat
+    // is taken, the made ones of them not compared (seen 2026-11-27, g22o: seat 2's real packets of frames 6745-6747,
+    // stepped aside at 3248 and taken again from 7040, flagged by every other machine).
+    void seat_aside(std::size_t seat, uint64_t frame) {
+        std::lock_guard guard(lock_);
+        aside_[seat].push_back({frame + 1, UINT64_MAX});
+        offset_.erase(seat);
+        while (aside_[seat].size() > 8) aside_[seat].erase(aside_[seat].begin());
     }
     // And each seat's state now (once a frame): open or a player still joining (its real nodes, of the frames it catches up
     // on, come long after the made ones of them were let go: not counted)
@@ -81,17 +97,112 @@ public:
         run_again_ = std::move(run_again), frame_now_ = std::move(frame_now);
     }
 
+    // The safety net for cabinets in play (NODE_CORRECT=1): their made packets put right too. Off: only spoken seats'.
+    void set_correct_all(bool on) {
+        std::lock_guard guard(lock_);
+        correct_all_ = on;
+    }
+    // Step 5, option 3 (docs/slow-players.md, tools/self_spoken.hpp): seat `seat`'s cabinet out of the team, made here by
+    // nothing (no side runs, no board): each of its packets its real node if come, else a guess (its last real one,
+    // moved on); a real one come later that differs in what the others' code reads: back to the frame that packet left in.
+    void set_spoken(std::size_t seat, bool on) {
+        std::lock_guard guard(lock_);
+        if (on) spoken_.insert(seat);
+        else if (spoken_.erase(seat)) {
+            used_.erase(seat);
+            confirm_all(seat);
+        }
+    }
+    // The one board's set-up gone (a game started again from the host's state, the window's game restarted): everything
+    // it gave here, which points into it, let go (its corrections, its board's frame, the settling's table), and the
+    // seats spoken for and their guesses with it. Kept, the next packet called into the board gone: a crash, net-cases
+    // g18o, 2026-11-27. The next set-up sets them again (tools::net_frame::set_up_one_board).
+    void one_board_gone() {
+        std::lock_guard guard(lock_);
+        for (const std::size_t seat : spoken_) confirm_all(seat);
+        run_again_ = nullptr, frame_now_ = nullptr, on_guess_ = nullptr, on_confirm_ = nullptr, buttons_ = nullptr;
+        spoken_.clear(), used_.clear(), final_.clear(), guess_frame_.clear(), last_made_frame_.clear();
+        offset_.clear();
+        back_to_ = ~0ull;
+    }
+    // A spoken seat's guessed packets told to the frames' settling (InputTable::packet_guessed / packet_confirmed): a
+    // frame with one not yet confirmed is not settled (no switch on it, no hash sent from it).
+    // A seat's buttons at a frame as its cabinet's record has them (+0x04: the held word, tools::remote::held_word), as far as
+    // its inputs have come here: a spoken seat's guessed idle records (guess).
+    void set_buttons(std::function<std::optional<uint32_t>(std::size_t seat, uint64_t frame)> fn) {
+        std::lock_guard guard(lock_);
+        buttons_ = std::move(fn);
+    }
+    void set_guess_settling(std::function<void(uint64_t)> guessed, std::function<void(uint64_t)> confirmed) {
+        std::lock_guard guard(lock_);
+        on_guess_ = std::move(guessed), on_confirm_ = std::move(confirmed);
+    }
+    bool spoken(std::size_t seat) const {
+        std::lock_guard guard(lock_);
+        return spoken_.count(seat) != 0;
+    }
+    bool any_spoken() const {
+        std::lock_guard guard(lock_);
+        return !spoken_.empty();
+    }
+    // Whether seat `seat`'s real nodes are coming (one in the last `within` packets' numbers: a spoken seat needs them).
+    bool hearing(std::size_t seat, uint64_t seq_now, uint64_t within) const {
+        std::lock_guard guard(lock_);
+        const auto b = base_.find(seat);
+        return b != base_.end() && b->second.have && b->second.seq + within >= seq_now;
+    }
+    // Our own cabinet out of the team: our nodes sent as they leave, not once their frame settles (a round trip later):
+    // the others take them in for ours. A frame run again that changes one sends it again (received: "sent again").
+    void set_send_now(bool on) {
+        std::lock_guard guard(lock_);
+        send_now_ = on;
+    }
+    // Each board's RAM at its frame's end (tools::net_frame::Hashes): our own board's, whether its cabinet is out of its
+    // team and sync (its game over on): its packets then sent at once, with rollback (the others speak for it with them).
+    // (marked provisional: a frame run again may change one; the final one still sent once its frame settles)
+    void own_frame(std::size_t index, std::span<const uint8_t> ram, bool rollback, uint64_t frame) {
+        (void)frame;
+        static const bool no_speak = std::getenv("ONEBOARD_NO_SPEAK") != nullptr;
+        std::lock_guard guard(lock_);
+        if (index != local_ || !boards_) return;
+        send_now_ = rollback && !no_speak && self_spoken::out_of_team(ram, static_cast<uint32_t>(local_));
+    }
+    // The newest packet number seen leaving from seat `seat` (its made network board's link).
+    uint64_t last_seq(std::size_t seat) const {
+        std::lock_guard guard(lock_);
+        const auto it = last_seq_.find(seat);
+        return it == last_seq_.end() ? 0 : it->second;
+    }
+
     // The ring's on_patch: a packet board `from` sends (number `seq` on its link), before it leaves.
     void patch(std::size_t from, uint64_t seq, std::vector<uint8_t>& data) {
         if (data.size() < kNodeBytes || m3::link_extra(data)) return;
         std::lock_guard guard(lock_);
         if (!run_again_ || from == local_) return;
-        const auto s = real_.find(from);
-        if (s == real_.end()) return;
-        const auto r = s->second.find(seq);
-        if (r == s->second.end()) return;
-        if (!std::equal(r->second.begin(), r->second.end(), data.begin())) ++patched_;
-        std::copy(r->second.begin(), r->second.end(), data.begin());
+        last_seq_[from] = std::max(last_seq_[from], seq);
+        const bool spoken = spoken_.count(from) != 0;
+        if (!spoken && !correct_all_) return;
+        const Node* real = nullptr;
+        const auto off = offset_.find(from); // (the real one of this number: compare's numbering)
+        const uint64_t real_seq = off == offset_.end() ? seq : seq + static_cast<uint64_t>(off->second);
+        if (const auto s = real_.find(from); s != real_.end())
+            if (const auto r = s->second.find(real_seq); r != s->second.end()) real = &r->second;
+        if (!real && spoken) // (a provisional one come before the seat was spoken for)
+            if (const auto s = provisional_.find(from); s != provisional_.end())
+                if (const auto r = s->second.find(seq); r != s->second.end()) real = &r->second;
+        if (real) {
+            if (!std::equal(real->begin(), real->end(), data.begin())) ++patched_;
+            std::copy(real->begin(), real->end(), data.begin());
+            if (spoken) used_[from][seq] = *real, trim(used_[from], seq);
+            return;
+        }
+        if (!spoken) return;
+        Node g;
+        if (!guess(from, seq, g)) return; // (none heard yet: as its network board has it)
+        std::copy(g.begin(), g.end(), data.begin());
+        used_[from][seq] = g;
+        trim(used_[from], seq);
+        ++guesses_;
     }
 
     // The ring's on_departure: every packet sent to board `to` (number `seq` on that link, arriving at `at`), as it leaves.
@@ -100,6 +211,42 @@ public:
         if (!boards_) return;
         const std::size_t from = (to + boards_ - 1) % boards_;
         (void)at;
+        // (tests: NODE_DUMP=DIR:FROM-TO, every packet numbered FROM-TO as it leaves, each machine's (by its own seat),
+        // each board's, kept in memory and written at exit to DIR/m<seat>.bin: per packet the board (1 byte), its number
+        // (8), its frame (8), its size (4), its bytes; a run again replaces it, so the last is the settled one)
+        if (static const char* spec = std::getenv("NODE_DUMP"); spec) {
+            struct Dump {
+                std::string dir;
+                uint64_t lo = 0, hi = 0;
+                std::size_t local = 0;
+                std::map<std::pair<std::size_t, uint64_t>, std::pair<uint64_t, std::vector<uint8_t>>> packets;
+                ~Dump() {
+                    if (packets.empty()) return;
+                    if (std::FILE* f = std::fopen((dir + "/m" + std::to_string(local + 1) + ".bin").c_str(), "wb")) {
+                        for (const auto& [key, v] : packets) {
+                            const uint8_t b = static_cast<uint8_t>(key.first);
+                            const uint32_t n = static_cast<uint32_t>(v.second.size());
+                            std::fwrite(&b, 1, 1, f), std::fwrite(&key.second, 8, 1, f), std::fwrite(&v.first, 8, 1, f);
+                            std::fwrite(&n, 4, 1, f), std::fwrite(v.second.data(), 1, n, f);
+                        }
+                        std::fclose(f);
+                    }
+                }
+            };
+            static Dump dump = [] {
+                Dump d;
+                const std::string s = std::getenv("NODE_DUMP");
+                const auto colon = s.rfind(':');
+                unsigned long long a = 0, b = 0;
+                if (colon != std::string::npos) std::sscanf(s.c_str() + colon + 1, "%llu-%llu", &a, &b);
+                d.dir = s.substr(0, colon), d.lo = a, d.hi = b;
+                return d;
+            }();
+            if (seq >= dump.lo && seq <= dump.hi) {
+                dump.local = local_;
+                dump.packets[{from, seq}] = {at, data}; // (its arrival, in cycles: frame_cycles_ a frame)
+            }
+        }
         // (else a small sync frame or the ring's second pass (m3::ring_pass): its hash alone)
         const bool data_frame = data.size() >= kNodeBytes && !m3::link_extra(data);
         const Whole whole_packet{static_cast<uint32_t>(data.size()), hash(data), data_frame};
@@ -109,6 +256,11 @@ public:
             if (data_frame) std::copy(data.begin(), data.begin() + kNodeBytes, out.node.begin());
             // (everything up to the newest one whose frame is settled: a frame settled, all before it are; one from
             // before the inputs began is never "settled" itself)
+            std::vector<std::pair<uint64_t, std::vector<uint8_t>>> sends;
+            // (our cabinet out of the team, or back in it not long: as it leaves too, marked provisional (a frame run
+            // again may change it): the others speaking for it take it in; nobody compares it, only the final one sent
+            // once settled. Compared, early ones a frame ran again over were false "node" problems, 2026-11-27)
+            if (send_now_ && settled_) sends.emplace_back(seq, pack(seq, out, true));
             uint64_t through = 0;
             bool any = !settled_;
             if (settled_)
@@ -117,7 +269,6 @@ public:
                         through = it->first, any = true;
                         break;
                     }
-            std::vector<std::pair<uint64_t, std::vector<uint8_t>>> sends;
             while (any && !outgoing_.empty() && (!settled_ || outgoing_.begin()->first <= through)) {
                 const auto [s, o] = *outgoing_.begin();
                 outgoing_.erase(outgoing_.begin());
@@ -130,7 +281,31 @@ public:
             return;
         }
         if (!making_) return;
-        if (frame_now_) made_frame_[from][seq] = frame_now_(); // (the staying board's frame as it leaves)
+        if (frame_now_) {
+            const uint64_t now = frame_now_();
+            // (a going back here (rollback, a shadow's state loaded): the packets made in the frames left behind are no
+            // packets of this game; the run again makes them anew, and may number them otherwise. Kept, they were paired
+            // by count with real ones and counted as made wrong: the false alarms of G24, docs/test-matrix.md, 2026-11-27)
+            if (uint64_t& last = last_made_frame_[from]; now < last) {
+                forget_made_from(from, now);
+                last = now;
+            } else last = now;
+            made_frame_[from][seq] = now; // (the staying board's frame as it leaves)
+        }
+        if (spoken_.count(from)) { // (nothing made for it to compare: its packet the real one or a guess, NodeCheck::patch)
+            // (what left of it not its final one (a guess, or one sent provisional): its frame not settled until the final
+            // one comes; a frame run again: its earlier departure's let go, this one's counted)
+            if (const auto old = guess_frame_[from].find(seq); old != guess_frame_[from].end()) confirm(from, old->first);
+            if (frame_now_ && used_[from].count(seq) && !final_[from].count(seq)) {
+                const uint64_t frame = made_frame_[from][seq];
+                guess_frame_[from][seq] = frame;
+                if (on_guess_) on_guess_(frame);
+            }
+            while (!guess_frame_[from].empty() && guess_frame_[from].begin()->first + kKept < seq) // (never answered: let go)
+                confirm(from, guess_frame_[from].begin()->first);
+            trim(made_frame_[from], seq);
+            return;
+        }
         // (+2: a cabinet a frame ahead made it from its own next frame's inputs, maybe still guessed here then)
         if (frame_cycles_) made_at_[from][seq] = at / frame_cycles_ + 2, trim(made_at_[from], seq > kKept ? seq - kKept : 0); // (kept twice as long: trim_made says the frames of those it drops)
         sweep(); // (those waiting for their frames to settle)
@@ -156,35 +331,78 @@ public:
         for (int k = 0; k < 8; ++k) base_seq |= uint64_t{packed[1 + static_cast<std::size_t>(k)]} << (8 * k);
         for (int k = 0; k < 4; ++k) whole_size |= uint32_t{packed[9 + static_cast<std::size_t>(k)]} << (8 * k);
         for (int k = 0; k < 8; ++k) whole_hash |= uint64_t{packed[13 + static_cast<std::size_t>(k)]} << (8 * k);
+        // (one sent as it left, before its frame settled (kProvisional): taken in for a seat spoken for here, never compared)
+        const bool provisional = (packed[0] & kProvisional) != 0;
+        const uint8_t kind = static_cast<uint8_t>(packed[0] & ~kProvisional);
         {
             std::unique_lock guard(lock_);
-            if (making_) {
-                real_whole_[seat][seq] = Whole{whole_size, whole_hash, packed[0] != 2};
+            if (making_ && !provisional) {
+                real_whole_[seat][seq] = Whole{whole_size, whole_hash, kind != 2};
                 if (settled_) sweep();
                 compare_whole(seat, seq);
                 trim(real_whole_[seat], seq);
             }
         }
-        if (packed[0] == 2) return; // (a sync frame's: its hash alone)
+        if (kind == 2) return; // (a sync frame's: its hash alone)
         const auto unpacked = net::decompress(std::span<const uint8_t>(packed.data() + 21, packed.size() - 21), net::kMaxPacket);
         if (!unpacked || unpacked->size() != kNodeBytes) return;
         const std::vector<uint8_t>& raw = *unpacked;
         std::unique_lock guard(lock_);
         Base& b = base_[seat];
         Node node;
-        if (packed[0] == 0) std::copy(raw.begin(), raw.end(), node.begin());
+        if (kind == 0) std::copy(raw.begin(), raw.end(), node.begin());
         else {
             if (!b.have || b.seq != base_seq) return; // (not the one it was XORed with: the next whole one)
             for (std::size_t i = 0; i < kNodeBytes; ++i) node[i] = static_cast<uint8_t>(raw[i] ^ b.node[i]);
         }
-        b.node = node, b.seq = seq, b.have = true;
+        if (!b.newest_have || seq > b.newest_seq) { // (the newest: a guess goes on from it, at its pace)
+            if (b.newest_have) b.prev_seq = b.newest_seq, b.prev_frames = node_word(b.newest, 0x00), b.prev_have = true;
+            b.newest = node, b.newest_seq = seq, b.newest_have = true;
+        }
+        b.node = node, b.seq = seq, b.have = true; // (the last come, in order: the next XORed one's base)
         b.recent[b.n++ % 3] = node; // (the newest three, for the header's lasting bytes: fix_header)
         if (!making_) return;
+        const bool spoken = spoken_.count(seat) != 0;
+        if (provisional && !spoken) { // (kept for a seat that comes to be spoken for: patch)
+            provisional_[seat][seq] = node;
+            trim(provisional_[seat], seq);
+            return;
+        }
         // (the safety net: a real node sent again, different: its machine went back and ran that frame again (its own
         // board had taken in a made packet of ours that was wrong). The one put in here before was the wrong run's:
         // back to where it left, to put this one in. Else the mistake goes round the ring: each machine's board
-        // taking the other's wrong real node in, out of step for good (2026-11-11, NODE_SPOIL))
-        if (const auto old = real_[seat].find(seq); old != real_[seat].end() && old->second != node && run_again_) {
+        // taking the other's wrong real node in, out of step for good (2026-11-11, NODE_SPOIL)). A spoken seat's too
+        // (its machine sends them as made: one of a frame it ran again), when what is read of it differs.
+        if (spoken) {
+            // A spoken seat's packet, provisional (as it left its machine) or final (its frame settled there). What left
+            // here for it (a guess, or an earlier version) differing in what is read: back to the frame it left in, to run
+            // it with this one. Only the final one settles that frame (its machine may still run a frame again and send
+            // a provisional one anew; the final never changes).
+            real_[seat][seq] = node;
+            if (!provisional) final_[seat].insert(seq), trim_set(final_[seat], seq);
+            if (const auto u = used_[seat].find(seq); u != used_[seat].end()) {
+                if (read_differs(u->second, node) && run_again_) {
+                    ++guesses_wrong_;
+                    if (std::getenv("SPEAK_DEBUG") && guesses_wrong_ <= 60) { // (tests: SPEAK_DEBUG=1, the first read word of each wrong one)
+                        for (std::size_t i = 0; i + 4 <= kNodeBytes; i += 4)
+                            if (node_word(u->second, i) != node_word(node, i) && (i < 0x100 || self_spoken::read_byte((i - 0x100) % 0x200))) {
+                                std::printf("speak packet differed: seat %u packet %llu (%s): +%03zx taken %08x, its %08x\n", unsigned{seat},
+                                            (unsigned long long)seq, provisional ? "provisional" : "final", i, node_word(u->second, i),
+                                            node_word(node, i));
+                                break;
+                            }
+                    }
+                    if (const auto f = made_frame_[seat].find(seq); f != made_frame_[seat].end())
+                        back_to_ = std::min(back_to_, f->second ? f->second - 1 : 0);
+                }
+                if (provisional) u->second = node; // (what its run again takes in)
+                else used_[seat].erase(u), confirm(seat, seq);
+            }
+            trim_real(seat, seq);
+            go_back(guard);
+            return; // (no made one to compare: nothing is made for it)
+        }
+        if (const auto old = real_[seat].find(seq); old != real_[seat].end() && old->second != node && run_again_ && correct_all_) {
             ++replaced_;
             if (const auto f = made_frame_[seat].find(seq); f != made_frame_[seat].end())
                 back_to_ = std::min(back_to_, f->second ? f->second - 1 : 0);
@@ -315,6 +533,9 @@ public:
                       (unsigned long long)unread_sums_, (unsigned long long)unpaired_, (unsigned long long)unpaired_none_,
                       (unsigned long long)unpaired_other_, (unsigned long long)unsent_, (unsigned long long)duplicates_);
         out += buf;
+        std::snprintf(buf, sizeof buf, "; out of the team (spoken): %llu packets guessed, %llu guessed wrong; %llu made in runs gone back over, not compared",
+                      (unsigned long long)guesses_, (unsigned long long)guesses_wrong_, (unsigned long long)forgotten_);
+        out += buf;
         std::vector<std::pair<uint64_t, std::size_t>> by;
         for (std::size_t i = 0; i < kNodeBytes; ++i)
             if (counts_[i]) by.emplace_back(counts_[i], i);
@@ -387,6 +608,12 @@ private:
         Node node{};
         uint64_t seq = 0;
         bool have = false;
+        Node newest{};           // (the newest come by number (finals come after provisionals): a guess goes on from it)
+        uint64_t newest_seq = 0;
+        bool newest_have = false;
+        uint64_t prev_seq = 0;   // (the one before it: its number and frames counter, a spoken seat's guess's pace)
+        uint32_t prev_frames = 0;
+        bool prev_have = false;
         std::array<Node, 3> recent{};
         uint64_t n = 0;
     };
@@ -445,6 +672,20 @@ private:
         auto& done = done_real_[seat];
         auto m = made.end();
         auto r = real.end();
+        // (the stream's own numbering first: the made packet numbered s and the real one numbered s + the seat's offset,
+        // learned from the first pair alike in every byte. A real cabinet that takes a long frame sends its last block
+        // again (its player going out: the game's own pacing, docs/slow-players.md); its made copy, run on side runs,
+        // doesn't. Paired by the game's numbers, that repeat matched the made packet of two frames before, alike, and
+        // the made ones two counts ahead were never found wrong: no correction, the machines apart for good, g22o,
+        // 2026-11-27. Compared by number, they differ, and the real ones are put in)
+        if (const auto off = offset_.find(seat); off != offset_.end()) {
+            const auto ms = made.find(seq);
+            const auto rs = real.find(seq + off->second);
+            const auto ms2 = made.find(seq - off->second);
+            if (ms != made.end() && rs != real.end() && !done.count(rs->first)) m = ms, r = rs;
+            else if (const auto rs2 = real.find(seq); ms2 != made.end() && rs2 != real.end() && !done.count(seq)) m = ms2, r = rs2;
+        }
+        if (m == made.end())
         if (const auto here = real.find(seq); here != real.end() && !done.count(seq)) { // (a real one come: its made one)
             if (const auto it = partner(made, here->second, seq, [](uint64_t) { return false; }); it != made.end()) m = it, r = here;
             if (m == made.end()) // (the same number and count, come before it: compared as it is, whichever came last)
@@ -471,6 +712,12 @@ private:
             }
         if (m == made.end()) return; // (its partner not here yet)
         if (waits(seat, m->first)) return;
+        if (const auto at = made_at_[seat].find(m->first); at != made_at_[seat].end() && not_the_rooms(seat, at->second)) {
+            ++unsent_; // (made while that seat, or ours, was aside or not yet taken: no real one of the room's to compare it with)
+            done.insert(r->first);
+            made.erase(m);
+            return;
+        }
         const uint64_t made_seq = m->first;
         if (made_seq != r->first && repaired_++ == 0)
             std::printf("node check: seat %zu's packets numbered apart (real %llu, made %llu, count %u): paired by count\n", seat + 1,
@@ -509,6 +756,12 @@ private:
                     bytes += b;
                 }
             }
+        if (!n && !offset_.count(seat)) { // (the stream's numbering learned: the first pair alike in every byte)
+            offset_[seat] = static_cast<int64_t>(r->first) - static_cast<int64_t>(made_seq);
+            if (offset_[seat] != 0)
+                std::printf("node check: seat %zu's real packets numbered %lld from the made ones\n", seat + 1,
+                            static_cast<long long>(offset_[seat]));
+        }
         if (n && ++totals_.differed <= log_limit()) {
             const auto at = made_at_[seat].find(made_seq); // (the frame it left in, +2)
             std::printf("node check: seat %zu packet %llu (frame %lld): %zu bytes differ (real/made):%s\n", seat + 1,
@@ -522,11 +775,103 @@ private:
                          " bytes differ from its real one (real/made):" + bytes,
                      frame);
         }
-        if (n && run_again_) { // (step 3: back to the frame it left in; the real one kept, put in as it's sent again)
+        if (n && run_again_ && correct_all_) { // (step 3: back to the frame it left in; the real one kept, put in as it's sent again)
             const auto f = made_frame_[seat].find(made_seq);
             if (f != made_frame_[seat].end()) back_to_ = std::min(back_to_, f->second ? f->second - 1 : 0); // (a frame more: to be sure)
         }
         made.erase(m); // (the real one kept: patch puts it in when this packet is sent again)
+    }
+    // A node's words (the network board's bytes: each of the game's words low byte first, as header_fix writes them).
+    static uint32_t node_word(const Node& n, std::size_t at) {
+        return uint32_t{n[at]} | uint32_t{n[at + 1]} << 8 | uint32_t{n[at + 2]} << 16 | uint32_t{n[at + 3]} << 24;
+    }
+    static void set_node_word(Node& n, std::size_t at, uint32_t v) {
+        for (std::size_t k = 0; k < 4; ++k) n[at + k] = static_cast<uint8_t>(v >> (8 * k));
+    }
+    // (the lock held) A spoken seat's packet `seq` not come yet: its last real one moved on by the frames between (its
+    // pace from its last two): its frames (+0x00) and header's number (+0x58) one up a frame. Its game out of the team
+    // changes little else; a lost frame, a screen's change: a real one differing, put right then.
+    bool guess(std::size_t from, uint64_t seq, Node& out) const {
+        const auto b = base_.find(from);
+        if (b == base_.end() || !b->second.have || seq <= b->second.seq) return false;
+        // (its frames a packet number: from its last two real ones, as numbers run on its link (6 a frame with two
+        // cabinets, 2026-11-27); none yet: one a frame every 6)
+        const Base& base = b->second;
+        uint64_t k = (seq - base.seq) / 6;
+        if (base.prev_have && base.seq > base.prev_seq) {
+            const uint64_t frames = static_cast<uint32_t>(node_word(base.node, 0x00) - base.prev_frames), numbers = base.seq - base.prev_seq;
+            if (frames && frames < numbers) k = ((seq - base.seq) * frames + numbers / 2) / numbers;
+        }
+        out = b->second.node;
+        if (!k) return true;
+        // (its records: out of sync, its link writes none (link_record_make only with sync_flag's bits 0-1, docs:
+        // link-study), its counts at +0xDC standing still, 2026-11-27. But a cabinet whose handshake still runs writes its
+        // idle record each count (link_record_idle 0x6DB14, the same tail): its slot of its count holds that count. Then
+        // each count it moves on, that count's slot: the one before's, its count (+0xDC), its slot (+0xD9) and its
+        // buttons (+0x04, as this machine has them: buttons_). Left as they were, 58% of the guesses were wrong, 1,300
+        // goings back in 2,200 frames and the room at 26 frames a second, net-cases g28o, 2026-11-28)
+        const uint32_t count = node_word(out, 0x1C);
+        const auto record = [](uint32_t c) { return static_cast<std::size_t>(0x100 + 0x200 * (c & 3)); };
+        const bool writes = node_word(out, record(count) + 0xDC) == count;
+        set_node_word(out, 0x00, node_word(out, 0x00) + static_cast<uint32_t>(k));
+        set_node_word(out, 0x1C, count + static_cast<uint32_t>(k)); // (its count: one up a frame too)
+        set_node_word(out, 0x58, node_word(out, 0x58) + static_cast<uint32_t>(k));
+        if (writes)
+            for (uint32_t c = count + 1; c <= count + static_cast<uint32_t>(k); ++c) {
+                const std::size_t to = record(c), was = record(c - 1);
+                std::copy(out.begin() + static_cast<std::ptrdiff_t>(was), out.begin() + static_cast<std::ptrdiff_t>(was + 0x200),
+                          out.begin() + static_cast<std::ptrdiff_t>(to));
+                set_node_word(out, to + 0xDC, c);
+                set_node_word(out, to + 0xD8, (node_word(out, to + 0xD8) & 0xFF00FFFFu) | ((c & 3u) << 16));
+                // (its buttons word, 0x100100, is latched by the video interrupt at a frame's end (0x5100, from 0x4878),
+                // and the link writes the record at the start of the next frame's pass: a record of frame F holds frame
+                // F-1's buttons. Measured too, g28o: F-1 6% of the guesses wrong, F 16%, F+1 24%, F-2 19%)
+                if (buttons_ && frame_now_)
+                    if (const uint64_t at = frame_now_() - (count + k - c); at > 0)
+                        if (const auto held = buttons_(from, at - 1)) set_node_word(out, to + 0x04, *held);
+            }
+        return true;
+    }
+    // Whether two nodes of a seat out of the team differ in what the others' code reads (tools/self_spoken.hpp): its
+    // whole header, and of each record its read words. Word-aligned: the same offsets in a node. (Its count +0x1C too:
+    // unread while it is out of sync, but read at the frame its join puts it back in sync (the wait rule, link_frame_sync);
+    // a stale one taken there was never put right, and the boards' links parted: real records idle, copies' full,
+    // 2026-11-27, net-cases g27o)
+    static bool read_differs(const Node& a, const Node& b) {
+        for (std::size_t i = 0; i < 0x100; ++i)
+            if (a[i] != b[i]) return true;
+        for (std::size_t s = 0; s < 4; ++s)
+            for (const auto& [lo, hi] : self_spoken::kRead)
+                for (std::size_t i = 0x100 + 0x200 * s + lo; i < 0x100 + 0x200 * s + hi; ++i)
+                    if (a[i] != b[i]) return true;
+        return false;
+    }
+    // (the lock held) Seat `seat`'s made packets that left in frame `frame` or later dropped, not compared: a run left
+    // behind (departed: a going back).
+    void forget_made_from(std::size_t seat, uint64_t frame) {
+        auto& frames = made_frame_[seat];
+        for (auto it = frames.begin(); it != frames.end();) {
+            if (it->second < frame) { ++it; continue; }
+            const uint64_t seq = it->first;
+            made_[seat].erase(seq), made_whole_[seat].erase(seq), made_at_[seat].erase(seq), waiting_[seat].erase(seq);
+            used_[seat].erase(seq);
+            confirm(seat, seq); // (a run left behind: its guesses with it)
+            ++forgotten_;
+            it = frames.erase(it);
+        }
+    }
+    // (the lock held) A guessed packet's frame settled as far as its guess goes (InputTable::packet_confirmed).
+    void confirm(std::size_t seat, uint64_t seq) {
+        auto& frames = guess_frame_[seat];
+        const auto it = frames.find(seq);
+        if (it == frames.end()) return;
+        const uint64_t frame = it->second;
+        frames.erase(it);
+        if (on_confirm_) on_confirm_(frame);
+    }
+    void confirm_all(std::size_t seat) {
+        auto& frames = guess_frame_[seat];
+        while (!frames.empty()) confirm(seat, frames.begin()->first);
     }
     // (the lock held: a going back asked, called with it let go)
     void go_back(std::unique_lock<std::mutex>& guard) {
@@ -542,6 +887,9 @@ private:
     }
     template <class T> static void trim(std::map<uint64_t, T>& kept, uint64_t seq) {
         while (!kept.empty() && kept.begin()->first + kKept < seq) kept.erase(kept.begin());
+    }
+    static void trim_set(std::set<uint64_t>& kept, uint64_t seq) {
+        while (!kept.empty() && *kept.begin() + kKept < seq) kept.erase(kept.begin());
     }
     // (the lock held: made nodes kept until compared, those never paired counted as they go)
     void trim_made(std::size_t seat, uint64_t seq) {
@@ -559,7 +907,8 @@ private:
             const auto own = seat_from_.find(local_);
             const bool own_before = (local_ < joining_.size() && joining_[local_]) ||
                                     (own != seat_from_.end() && made_frame != made_at_[seat].end() && made_frame->second < own->second + 2);
-            if ((none && real_[seat].empty()) || before_seat || own_before || (none && joining)) { // (no machine sending that seat's nodes: an empty seat, or one still
+            if ((none && real_[seat].empty()) || before_seat || own_before || (none && joining) ||
+                (made_frame != made_at_[seat].end() && made_aside(seat, made_frame->second))) { // (no machine sending that seat's nodes: an empty seat, or one still
                 // joining; or made before its player's seat frame, its machine catching up)
                 ++unsent_;
                 kept.erase(kept.begin());
@@ -614,8 +963,9 @@ private:
     uint64_t frame_cycles_ = 0;
     std::map<std::size_t, std::map<uint64_t, uint64_t>> made_at_; // (seat: packet number, the frame it arrives in)
     std::map<std::size_t, std::set<uint64_t>> waiting_;           // (seat: packets compared once their frames settle)
-    // (its datagram: [kind 0 whole / 1 XOR with the one sent before / 2 hash only][that one's number][size][hash][node])
-    std::vector<uint8_t> pack(uint64_t seq, const Outgoing& out) { // (the lock held)
+    // (its datagram: [kind 0 whole / 1 XOR with the one sent before / 2 hash only, + kProvisional][that one's number][size][hash][node])
+    static constexpr uint8_t kProvisional = 0x40; // (sent as it left, before its frame settled: set_send_now)
+    std::vector<uint8_t> pack(uint64_t seq, const Outgoing& out, bool provisional = false) { // (the lock held)
         std::vector<uint8_t> head(21), packed;
         uint8_t kind = 2;
         if (out.data_frame) {
@@ -629,7 +979,7 @@ private:
             kind = whole ? 0 : 1;
             for (int k = 0; k < 8; ++k) head[1 + k] = static_cast<uint8_t>(base_seq >> (8 * k));
         }
-        head[0] = kind;
+        head[0] = static_cast<uint8_t>(kind | (provisional ? kProvisional : 0));
         for (int k = 0; k < 4; ++k) head[9 + k] = static_cast<uint8_t>(out.whole.size >> (8 * k));
         for (int k = 0; k < 8; ++k) head[13 + k] = static_cast<uint8_t>(out.whole.hash >> (8 * k));
         packed.insert(packed.begin(), head.begin(), head.end());
@@ -641,8 +991,20 @@ private:
     std::map<std::size_t, std::map<uint64_t, Whole>> made_whole_, real_whole_;
     uint64_t whole_compared_ = 0, whole_differed_ = 0;
     std::function<void(uint64_t)> run_again_;
+    bool correct_all_ = false, send_now_ = false; // (set_correct_all, set_send_now)
+    std::set<std::size_t> spoken_;                // (set_spoken)
+    std::map<std::size_t, std::map<uint64_t, Node>> used_; // (spoken seats: packet number, what left for it (a guess or a version of its real one))
+    std::map<std::size_t, std::map<uint64_t, Node>> provisional_; // (provisional ones come for a seat not spoken for (yet))
+    std::map<std::size_t, std::set<uint64_t>> final_; // (spoken seats: the packets whose final one has come)
+    std::map<std::size_t, std::map<uint64_t, uint64_t>> guess_frame_; // (spoken seats: a guess that left, its frame: not settled)
+    std::function<void(uint64_t)> on_guess_, on_confirm_;             // (set_guess_settling)
+    std::map<std::size_t, uint64_t> last_seq_;   // (patch: the newest packet number from each seat)
+    uint64_t guesses_ = 0, guesses_wrong_ = 0;
+    std::map<std::size_t, uint64_t> last_made_frame_; // (departed: each seat's last made packet's frame, a going back seen)
+    uint64_t forgotten_ = 0;                          // (made packets of runs left behind, not compared)
     std::function<void(const std::string&, uint64_t)> problem_;
     std::function<uint64_t()> frame_now_;
+    std::function<std::optional<uint32_t>(std::size_t, uint64_t)> buttons_; // (set_buttons)
     uint64_t back_to_ = ~0ull, backs_ = 0, patched_ = 0, replaced_ = 0;
     uint64_t repaired_ = 0; // (compared by count: numbered apart)
     uint64_t unread_sums_ = 0; // (bytes of sums no game reads: unread_sum)
@@ -650,6 +1012,31 @@ private:
     uint64_t unpaired_none_ = 0, unpaired_other_ = 0; // (of those: no real node of that number at all; one of another count)
     uint64_t unsent_ = 0, duplicates_ = 0; // (made nodes of seats no machine sends for: empty or joining; second copies)
     std::map<std::size_t, uint64_t> seat_from_; // (seat_taken)
+    std::map<std::size_t, int64_t> offset_; // (each seat's real packets' numbers less the made ones': compare, learned once)
+    std::map<std::size_t, std::vector<std::pair<uint64_t, uint64_t>>> aside_; // (seat_aside: from, until taken again)
+    // (the lock held: a made packet of `seat`'s, its frame +2 `at`, from a frame that seat (or this machine's own) was aside)
+    bool made_aside(std::size_t seat, uint64_t at) const {
+        auto in = [&](std::size_t s) {
+            const auto it = aside_.find(s);
+            if (it == aside_.end()) return false;
+            for (const auto& [from, until] : it->second)
+                if (at >= from + 2 && (until == UINT64_MAX || at < until + 2)) return true;
+            return false;
+        };
+        return in(seat) || in(local_);
+    }
+    // (the lock held: a made packet of `seat`'s, its frame +2 `at`, not the room's to compare: from before that seat was
+    // taken (its machine catching up), or before ours was (or ours still joining), or while either was aside. Was told
+    // only to trim_made; compared, a joiner's catch-up frames were "node" problems, net-cases g21e, 2026-11-28)
+    bool not_the_rooms(std::size_t seat, uint64_t at) const {
+        const auto from = seat_from_.find(seat);
+        if (from != seat_from_.end() && at < from->second + 2) return true;
+        if (local_ < joining_.size() && joining_[local_]) return true;
+        if (seat < joining_.size() && joining_[seat]) return true; // (its machine still joining: its nodes its catch-up's)
+        const auto own = seat_from_.find(local_);
+        if (own != seat_from_.end() && at < own->second + 2) return true;
+        return made_aside(seat, at);
+    }
     std::vector<bool> joining_; // (seats_joining)
     std::map<std::size_t, std::set<uint64_t>> done_real_; // (seat: the real nodes compared already)
     std::array<uint64_t, kNodeBytes> counts_{};

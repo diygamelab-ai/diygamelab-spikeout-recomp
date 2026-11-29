@@ -367,7 +367,7 @@ bool same_linear_bits(const Mat4& a, const Mat4& b) {
 // its turn (within kBoneTurn, the game's layout: column by column) nearest
 // its place (within kBoneReach). kNoKey: none.
 constexpr uint64_t kNoKey = ~0ull;
-uint64_t body_key(const Real3dScene& scene, const Affine& place) {
+uint64_t body_key(const Real3dScene& scene, const Affine& place, bool drawn_only = false) {
     if (scene.bodies.empty() && scene.bodies_before.empty()) return kNoKey;
     Parts parts{};
     if (!decompose(place.l, parts) || parts.mirrored) return kNoKey;
@@ -387,7 +387,7 @@ uint64_t body_key(const Real3dScene& scene, const Affine& place) {
                 nearest = dt;
                 key = uint64_t{body.slot} << 40 | uint64_t{bone} << 32;
             }
-        if (key != kNoKey) return key;
+        if (key != kNoKey || drawn_only) return key; // (drawn_only: the read the 3D was drawn with, bodies_before, alone)
     }
     return kNoKey;
 }
@@ -416,6 +416,35 @@ std::unordered_map<uint8_t, uint8_t> pair_bodies(const Real3dScene& a, const Rea
         if (b_used[c.j] || a_used[c.k]) continue;
         b_used[c.j] = a_used[c.k] = true;
         a_slot_of[b.bodies_before[c.j].slot] = a.bodies_before[c.k].slot;
+    }
+    if (static const bool trace = std::getenv("SPIKEOUT_INTERP_BODIES") != nullptr; trace) { // (tests: the pairing)
+        std::printf("bodies paired:");
+        for (const auto& body : b.bodies_before) {
+            const auto& r = body.bones[0];
+            const auto it = a_slot_of.find(body.slot);
+            std::printf(" b%u (%.2f %.2f %.2f) <- %s", body.slot, r[9], r[10], r[11],
+                        it == a_slot_of.end() ? "none" : ("a" + std::to_string(it->second)).c_str());
+            if (it != a_slot_of.end())
+                for (const auto& was : a.bodies_before)
+                    if (was.slot == it->second) {
+                        const auto& w = was.bones[0];
+                        float most = 0; // (the largest turn of a bone, degrees: trace of its turn from a to b)
+                        int which = 0;
+                        for (size_t k = 0; k < body.bones.size() && k < was.bones.size(); ++k) {
+                            const auto &x = was.bones[k], &y = body.bones[k];
+                            float tr = 0;
+                            for (int c = 0; c < 3; ++c) tr += x[c * 3] * y[c * 3] + x[c * 3 + 1] * y[c * 3 + 1] + x[c * 3 + 2] * y[c * 3 + 2];
+                            const float deg = std::acos(std::clamp((tr - 1) / 2, -1.0f, 1.0f)) * 57.29578f;
+                            if (deg > most) most = deg, which = static_cast<int>(k);
+                        }
+                        std::printf(" (%.2f away, the root turned %.0f, bone %d the most %.0f);",
+                                    distance({r[9], r[10], r[11]}, {w[9], w[10], w[11]}),
+                                    [&] { float tr = 0; for (int c = 0; c < 9; ++c) tr += w[c] * r[c];
+                                          return std::acos(std::clamp((tr - 1) / 2, -1.0f, 1.0f)) * 57.29578f; }(),
+                                    which, most);
+                    }
+        }
+        std::printf("\n");
     }
     return a_slot_of;
 }
@@ -792,9 +821,19 @@ bool CameraBlend::prepare(const Real3dScene& a, const Real3dScene& b, bool model
             if (sk.ok) {
                 d.skeleton_of[body_b.slot] = d.skeletons.size();
                 d.skeletons.push_back(sk);
+                // (tests, SPIKEOUT_INTERP_TURNS=1: each bone's turn relative to its parent from a to b, the largest a
+                // body's, degrees; a line a pair of frames)
+                if (static const bool turns = std::getenv("SPIKEOUT_INTERP_TURNS") != nullptr; turns) {
+                    float most = 0;
+                    size_t which = 0;
+                    for (size_t k = 0; k < sk.pa.size(); ++k)
+                        if (const float deg = turn_degrees(sk.pa[k].q, sk.pb[k].q); deg > most) most = deg, which = k;
+                    std::printf(" turn body %u bone %zu %.0f;", body_b.slot, which, most);
+                }
             }
             break;
         }
+    if (static const bool turns = std::getenv("SPIKEOUT_INTERP_TURNS") != nullptr; turns) std::printf(" (turns of a pair)\n");
     // A tied model (or skin) drawn on a body's bone moves as the bone does, through the chain.
     auto on_bone = [&](Data::Plan& plan, uint64_t key) {
         if (key == kNoKey) return false;
@@ -808,6 +847,7 @@ bool CameraBlend::prepare(const Real3dScene& a, const Real3dScene& b, bool model
 
     // The limbs (anything drawn with a matrix a skin may share), by viewport and matrix.
     std::vector<size_t> skins;
+    std::string loose_why; // (SPIKEOUT_INTERP_LOOSE, below)
     for (size_t i = 0; i < b.models.size(); ++i) {
         const Real3dScene::Model& model = b.models[i];
         if (model.viewport >= d.views.size() || !d.views[model.viewport].moved) continue;
@@ -963,7 +1003,13 @@ bool CameraBlend::prepare(const Real3dScene& a, const Real3dScene& b, bool model
         Data::Plan& plan = d.plans[i];
         const bool missing = !nearest || d1 > kModelMatch, alike = !missing && d2 < 2 * d1 + kModelSame;
         Vec3 shift{};
-        if (tied && !placed_near(place.t) && !placed_near(nearest->t) && on_bone(plan, key)) {
+        // A model fixed to a bone of the read the 3D was drawn with (bodies_before, the skeleton's) moves with that
+        // bone whether or not the frame before had the same model there: a limb's model swapped (a detail level as
+        // the enemy came nearer or went further, a hand's or head's pose) was drawn as in the newer frame, alone,
+        // while its body was between: one picture with that limb where the body wasn't, an enemy flashing (the
+        // owner, 2026-11-28; stage 1: such limbs in 1,297 of ~12,500 pairs of frames, 18,777 in all)
+        const bool on_drawn_bone = !tied && key != kNoKey && body_key(b, place, true) == key;
+        if ((tied || on_drawn_bone) && !placed_near(place.t) && !(nearest && placed_near(nearest->t)) && on_bone(plan, key)) {
             ++s.blended; // a body's limb: through its skeleton
             ++s.tied;
         } else if ((missing || alike) && !tied && !placed_near(place.t) && shadow_move(a, b, place, shift, a_slot_of)) {
@@ -995,6 +1041,22 @@ bool CameraBlend::prepare(const Real3dScene& a, const Real3dScene& b, bool model
                             key_a_side == kNoKey ? -1 : static_cast<int>(key_a_side >> 32 & 0xFF), d2,
                             static_cast<int>(plan.kind));
         }
+        // Tests (SPIKEOUT_INTERP_LOOSE=1): a limb of a body moved by its skeleton, drawn some other way (a picture with
+        // that limb where the rest of its body isn't: an enemy flashing), each pair of frames that has any, and why
+        if (static const bool loose_trace = std::getenv("SPIKEOUT_INTERP_LOOSE") != nullptr;
+            loose_trace && key != kNoKey && d.skeleton_of.count(static_cast<uint8_t>(key >> 40)) && plan.kind != Data::Kind::bone) {
+            char why[96];
+            std::snprintf(why, sizeof why, " body %d bone %d: %s%s (kind %d, %.2f away);", static_cast<int>(key >> 40),
+                          static_cast<int>(key >> 32 & 0xFF), tied ? "tied" : "not tied",
+                          placed_near(place.t) || (nearest && placed_near(nearest->t)) ? ", near a body put down" : "",
+                          static_cast<int>(plan.kind), d1);
+            loose_why += why;
+        }
+    }
+    if (static const bool loose_trace = std::getenv("SPIKEOUT_INTERP_LOOSE") != nullptr; loose_trace) {
+        static uint64_t pairs = 0;
+        ++pairs;
+        if (!loose_why.empty()) std::printf("loose limbs, pair %llu:%s\n", static_cast<unsigned long long>(pairs), loose_why.c_str());
     }
     // a's skins by the body and bone they're drawn on (their matrix the
     // bone's), in drawing order, to pair with b's: the k-th on a bone with the
@@ -1129,7 +1191,8 @@ void CameraBlend::draw(float t, Real3dScene& out) const {
             const Parts &pa = skeleton.pa[k], &pb = skeleton.pb[k];
             Vec3 scale;
             for (size_t c = 0; c < 3; ++c) scale[c] = pa.scale[c] + (pb.scale[c] - pa.scale[c]) * t;
-            Affine local{linear_from(slerp(pa.q, pb.q, t), scale, pa.mirrored), {}};
+            const bool snapped = turn_degrees(pa.q, pb.q) > kMaxBoneTurn; // (a pose snapped to: its newer turn)
+            Affine local{linear_from(snapped ? pb.q : slerp(pa.q, pb.q, t), scale, pa.mirrored), {}};
             for (size_t c = 0; c < 3; ++c) local.t[c] = skeleton.ta[k][c] + (skeleton.tb[k][c] - skeleton.ta[k][c]) * t;
             const int parent = kBoneParent[k];
             bones_t[sk][k] = parent < 0 ? local : bones_t[sk][static_cast<size_t>(parent)] * local;

@@ -76,3 +76,226 @@ TEST_CASE("auto delay: never past the distance's frames plus two") {
     play(t, 5, delay, 400, [](uint64_t d) { return uint64_t{8} >> d; }); // (each frame halves them)
     CHECK_EQ(delay, uint64_t{2});
 }
+
+// Frame skip (tools::FrameSkip, docs/slow-players.md step 6): fed made-up frames' timings, what it skips.
+#include "../tools/frame_skip.hpp"
+
+TEST_CASE("frame skip: off while this PC keeps up, a single slow frame or two included") {
+    tools::FrameSkip s;
+    for (int f = 0; f < 600; ++f) s.frame_end(f % 100 == 0 ? 25.0 : 9.0, 3.0, s.skip_next()); // (a hiccup now and then)
+    CHECK(!s.on());
+    CHECK_EQ(s.skipped(), uint64_t{0});
+}
+
+TEST_CASE("frame skip: a one-off frame (a room set up, a state saved) doesn't turn it on") {
+    tools::FrameSkip s;
+    for (int f = 0; f < 600; ++f) s.frame_end(f == 300 || f == 450 ? 600.0 : 4.0, 2.0, s.skip_next()); // (the owner's room: ~4 ms a frame)
+    CHECK(!s.on());
+    CHECK_EQ(s.skipped(), uint64_t{0});
+    CHECK_EQ(s.spikes(), uint64_t{2});
+}
+
+TEST_CASE("frame skip: work over a frame turns it on, every other frame skipped, never two in a row") {
+    tools::FrameSkip s;
+    bool last = false;
+    for (int f = 0; f < 300; ++f) { // (drawn frames 22 ms, 10 of it drawing: over the 17.4 a frame has; skipped 12)
+        const bool skip = s.skip_next();
+        CHECK(!(skip && last));
+        s.frame_end(skip ? 12.0 : 22.0, skip ? 0.0 : 10.0, skip);
+        last = skip;
+    }
+    CHECK(s.on());
+    CHECK(s.skipped() > 100);
+    CHECK_EQ(s.no_help(), uint64_t{0});
+}
+
+TEST_CASE("frame skip: off again once its work is well under a frame for a while") {
+    tools::FrameSkip s;
+    for (int f = 0; f < 200; ++f) {
+        const bool skip = s.skip_next();
+        s.frame_end(skip ? 14.0 : 22.0, skip ? 0.0 : 8.0, skip);
+    }
+    CHECK(s.on());
+    int frames = 0;
+    while (s.on() && frames < 2000) s.frame_end(10.0, 4.0, s.skip_next()), ++frames;
+    CHECK(!s.on());
+    CHECK(frames > static_cast<int>(tools::FrameSkip::kCalmFrames)); // (counted on drawn frames, after the average came down)
+}
+
+TEST_CASE("frame skip: off again when leaving drawing out saves nothing, and not tried again for a while") {
+    // (the time elsewhere: every frame 20 ms, drawn or not, 3 of it drawing; the room's start, four boards each
+    // spinning in the game's network test, 2026-11-28)
+    tools::FrameSkip s;
+    int on_at = -1, off_at = -1, again_at = -1;
+    for (int f = 0; f < 3000; ++f) {
+        const bool skip = s.skip_next();
+        const auto change = s.frame_end(20.0, skip ? 0.0 : 3.0, skip);
+        if (change == tools::FrameSkip::Change::on) (on_at < 0 ? on_at : again_at) = f;
+        if (change == tools::FrameSkip::Change::off_no_help && off_at < 0) off_at = f;
+    }
+    CHECK(on_at >= 0);
+    CHECK(off_at >= 0);
+    CHECK_EQ(off_at - on_at, static_cast<int>(tools::FrameSkip::kJudged));
+    CHECK(again_at - off_at >= static_cast<int>(tools::FrameSkip::kBackOff)); // (backed off, then tried again)
+    CHECK(s.no_help() >= 2);
+    CHECK(s.skipped() < 200); // (a few judgings' worth, not every other frame of the run)
+}
+
+TEST_CASE("frame skip: off at its judging when the slowness has passed already") {
+    tools::FrameSkip s;
+    int on_at = -1, off_at = -1;
+    for (int f = 0; f < 400; ++f) { // (40 frames of 22 ms, then 6)
+        const bool skip = s.skip_next();
+        const auto change = s.frame_end(f < 40 ? 22.0 : 6.0, skip ? 0.0 : 3.0, skip);
+        if (change == tools::FrameSkip::Change::on) on_at = f;
+        if (change == tools::FrameSkip::Change::off) off_at = f;
+    }
+    CHECK(on_at >= 0);
+    CHECK_EQ(off_at - on_at, static_cast<int>(tools::FrameSkip::kJudged));
+    CHECK(!s.on());
+}
+TEST_CASE("frame skip: kept on when leaving drawing out does save its time") {
+    // (the drawing on this PC's own path: a skipped frame 6 ms shorter)
+    tools::FrameSkip s;
+    for (int f = 0; f < 1000; ++f) {
+        const bool skip = s.skip_next();
+        s.frame_end(skip ? 14.0 : 20.0, skip ? 0.0 : 6.0, skip);
+    }
+    CHECK(s.on());
+    CHECK_EQ(s.no_help(), uint64_t{0});
+    CHECK(s.skipped() > 400);
+}
+// The room timing plan (tools::RoomTiming, docs/room-timing.md): made-up rooms, the plan each gets.
+#include "../tools/room_timing.hpp"
+
+namespace {
+// Seats 0-2 near each other (`near` frames one way), seat 3 `far` from each of them; every machine's rollback room `room`
+// (the far one's `far_room`).
+tools::RoomTiming::Room three_and_one(double near, double far, int room, int far_room) {
+    tools::RoomTiming::Room r;
+    r.seats = 4;
+    for (std::size_t i = 0; i < 4; ++i) {
+        r.in[i] = true, r.room[i] = i == 3 ? far_room : room;
+        for (std::size_t j = 0; j < 4; ++j) r.t[i][j] = i == j ? 0 : i == 3 || j == 3 ? far : near;
+    }
+    return r;
+}
+} // namespace
+
+TEST_CASE("room timing: near players alone, nobody delayed, nobody moved") {
+    const auto r = three_and_one(0.5, 0.5, 8, 8);
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK_EQ(p.delay[i], 0);
+        CHECK_EQ(p.offset[i], 0);
+    }
+}
+
+TEST_CASE("room timing: a far player able to guess its whole round trip runs ahead, no delay; the near ones see it on time") {
+    const auto r = three_and_one(0.5, 6, 8, 12); // (~9 ms between the near ones, ~105 ms to the far one: 12 frames there and back)
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK_EQ(p.delay[i], 0);
+        CHECK_EQ(p.offset[i], p.offset[0]);
+    }
+    CHECK_EQ(p.delay[3], 0);
+    CHECK_EQ(p.offset[3] - p.offset[0], 6);
+    for (std::size_t j = 0; j < 3; ++j) CHECK(tools::RoomTiming::late(r, p, 3, j) <= 0); // (its buttons on time for them)
+}
+
+TEST_CASE("room timing: a far player guessing 8 of its 12 frames takes the other 4 as its own delay") {
+    const auto r = three_and_one(0.5, 6, 8, 8);
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 3; ++i) CHECK_EQ(p.delay[i], 0);
+    CHECK_EQ(p.offset[3] - p.offset[0], 2);
+    CHECK_EQ(p.delay[3], 4);
+    for (std::size_t j = 0; j < 3; ++j) {
+        CHECK(tools::RoomTiming::late(r, p, 3, j) <= 0);
+        CHECK(tools::RoomTiming::late(r, p, j, 3) <= 8);
+    }
+}
+
+TEST_CASE("room timing: a far player whose PC can guess little takes the delay itself") {
+    const auto r = three_and_one(0.5, 6, 8, 3);
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 3; ++i) CHECK_EQ(p.delay[i], 0);
+    CHECK_EQ(p.offset[3] - p.offset[0], -3);
+    CHECK_EQ(p.delay[3], 9);
+    for (std::size_t j = 0; j < 3; ++j) {
+        CHECK(tools::RoomTiming::late(r, p, 3, j) <= 0);
+        CHECK(tools::RoomTiming::late(r, p, j, 3) <= 3);
+    }
+}
+
+TEST_CASE("room timing: no rollback anywhere, every input on time") {
+    auto r = three_and_one(0.5, 3, 0, 0);
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 4; ++i)
+        for (std::size_t j = 0; j < 4; ++j)
+            if (i != j) CHECK(tools::RoomTiming::late(r, p, i, j) <= 0);
+    for (std::size_t i = 0; i < 3; ++i) CHECK_EQ(p.delay[i], 1); // (half a frame away: a frame each)
+}
+
+TEST_CASE("room timing: an empty seat takes no part") {
+    auto r = three_and_one(0.5, 6, 8, 8);
+    r.in[3] = false;
+    const auto p = tools::RoomTiming::solve(r);
+    CHECK(p.ok());
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK_EQ(p.delay[i], 0);
+        CHECK_EQ(p.offset[i], 0);
+    }
+}
+
+TEST_CASE("room timing: a change moves a machine a step at a time (reach), searched whole only if nothing fits") {
+    const auto r = three_and_one(0.5, 6, 8, 8); // (best: the far one 2 ahead, delay 4)
+    tools::RoomTiming::Plan was;
+    was.offset = {0, 0, 0, 6}; // (in use: 6 ahead)
+    const auto p = tools::RoomTiming::solve(r, &was, 2);
+    CHECK(p.ok());
+    CHECK_EQ(p.offset[3] - p.offset[0], 4); // (two frames toward 2)
+    for (std::size_t j = 0; j < 3; ++j) CHECK(tools::RoomTiming::late(r, p, 3, j) <= 0); // (still on time for the near ones)
+    const auto whole = tools::RoomTiming::solve(r, &was, 0);
+    CHECK_EQ(whole.offset[3] - whole.offset[0], 2);
+}
+
+// A cabinet out of the team (tools/self_spoken.hpp, docs/slow-players.md step 5): the machines' hash leaves out the
+// bytes the game never reads of it, and only those.
+#include "../tools/recording.hpp"
+#include "../tools/self_spoken.hpp"
+
+#include <vector>
+
+namespace {
+void put32(std::vector<uint8_t>& ram, uint32_t a, uint32_t v) {
+    for (int k = 0; k < 4; ++k) ram[a + k] = static_cast<uint8_t>(v >> (24 - 8 * k));
+}
+} // namespace
+
+TEST_CASE("self-spoken: the machines' hash leaves out only a node out of the team's unread bytes") {
+    namespace ss = tools::self_spoken;
+    std::vector<uint8_t> ram(0x800000, 0);
+    for (std::size_t i = 0; i < ram.size(); ++i) ram[i] = static_cast<uint8_t>(i * 7 + 3);
+    ram[ss::kNodeCount] = 2;
+    put32(ram, ss::kNodeTable + 4 * 1, ss::kCopies + ss::kCopyBytes); // (node 0's copy: the second)
+    put32(ram, ss::kNodeTable + 4 * 2, ss::kCopies);                  // (node 1's: the first)
+    put32(ram, ss::kSyncFlag, 0xC0000001), put32(ram, ss::kTeamMask, 0xC0000000);
+    CHECK_EQ(ss::net_hash(ram), tools::Recording::ram_hash(ram)); // (everyone in: the same hash)
+    put32(ram, ss::kSyncFlag, 0x80000001), put32(ram, ss::kTeamMask, 0x80000000); // (node 1 out)
+    CHECK(!ss::out_of_team(std::span<const uint8_t>(ram), 0));
+    CHECK(ss::out_of_team(std::span<const uint8_t>(ram), 1));
+    const uint64_t out = ss::net_hash(ram);
+    ram[ss::kCopies + 0x100 + 0x30] ^= 0xFF;                                  // (its copy's record, an unread byte)
+    ram[ss::kReceived + 0x100 + 2 * ss::kRecordBytes + 0x1F0] ^= 0xFF;        // (its received part's third record)
+    CHECK_EQ(ss::net_hash(ram), out);
+    ram[ss::kCopies + 0x100 + 0x100] ^= 0x01;                                 // (its flags word: read)
+    CHECK(ss::net_hash(ram) != out);
+    ram[ss::kCopies + 0x100 + 0x100] ^= 0x01;
+    ram[ss::kCopies + ss::kCopyBytes + 0x100 + 0x30] ^= 0xFF;                 // (node 0's record: in the team, counted)
+    CHECK(ss::net_hash(ram) != out);
+}

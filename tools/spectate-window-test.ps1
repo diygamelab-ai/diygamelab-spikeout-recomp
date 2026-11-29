@@ -19,7 +19,7 @@ $root = Split-Path $PSScriptRoot
 Set-Location $root
 $out = 'build/spectate/window'
 New-Item -ItemType Directory -Force $out | Out-Null
-Remove-Item "$out/*" -ErrorAction SilentlyContinue
+Remove-Item "$out/*" -Recurse -Force -ErrorAction SilentlyContinue # (the windows' own folders too)
 $roms = (Resolve-Path 'build/roms/spikeofe').Path
 $exe = (Resolve-Path 'build/spikeout.exe').Path
 if ($Frames -eq 0) { $Frames = if ($Mode -eq 'oneboard') { 8000 } else { 3000 } }
@@ -27,7 +27,13 @@ function Start-Window($name, $keys, $presses, $frames, $board) {
     $env:SPIKEOUT_MENU_KEYS = $keys
     $env:SPIKEOUT_TEST_PRESS = $presses
     $env:SPIKEOUT_NET_DEBUG = '1' # (its speed lines, for tools/speed-check.ps1)
-    $p = Start-Process $exe -ArgumentList @($roms, '--frames', "$frames", $board) -WorkingDirectory $out -RedirectStandardOutput "$out/$name.txt" -RedirectStandardError "$out/$name.err" -PassThru
+    # (each window portable in a folder of its own: its exe beside portable.txt, the test's own settings. Run from build\,
+    # every window shared the owner's settings (render scale 4, smooth motion: "SLOW"), 2026-11-29)
+    $dir = (New-Item -ItemType Directory -Force "$out/$name").FullName
+    Copy-Item $exe "$dir/spikeout.exe" -Force
+    Set-Content "$dir/portable.txt" ''
+    "player_name = $($name.ToUpper())`nshow_fps = 1`ncheck_updates = 0`nsend_reports = 0" | Set-Content "$dir/settings.ini"
+    $p = Start-Process "$dir/spikeout.exe" -ArgumentList @($roms, '--frames', "$frames", $board) -WorkingDirectory $dir -RedirectStandardOutput "$out/$name.txt" -RedirectStandardError "$out/$name.err" -PassThru
     Remove-Item Env:SPIKEOUT_MENU_KEYS, Env:SPIKEOUT_TEST_PRESS, Env:SPIKEOUT_NET_DEBUG -ErrorAction SilentlyContinue
     $p
 }

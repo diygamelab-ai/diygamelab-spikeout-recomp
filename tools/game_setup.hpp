@@ -311,10 +311,30 @@ public:
         return done_[i] || at_barrier_[i];
     }
 
+    // The game stopped for every board (a board failed: its error the reason): each board waiting at a meeting, or
+    // coming to one, ends its run with Aborted. A board gone on an error had left the others at the meeting for good,
+    // the room standing still with no word (2026-11-27, a shadow's state that wouldn't load).
+    struct Aborted {
+        std::string reason;
+    };
+    void abort(std::string reason) {
+        {
+            std::lock_guard lock(mutex_);
+            if (aborted_) return;
+            aborted_ = true, reason_ = std::move(reason);
+            round_.fetch_add(1, std::memory_order_release); // (those spinning at the barrier let go too)
+        }
+        changed_.notify_all();
+    }
+    bool aborted() {
+        std::lock_guard lock(mutex_);
+        return aborted_;
+    }
     void wait(std::size_t i) {
         if (parallel_) return; // (all start together)
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [&] { return turn_ == i; });
+        changed_.wait(lock, [&] { return turn_ == i || aborted_; });
+        if (aborted_) throw Aborted{reason_};
     }
     // `spin`: a board running its frame (spun on at the meeting a while first). Stand-ins (made blocks, a link replayed,
     // one board's other cabinets) wait most of a frame for the board that runs: spinning there only took CPU from the
@@ -322,6 +342,7 @@ public:
     void pass(std::size_t i, bool spin = false) {
         if (parallel_) {
             std::unique_lock lock(mutex_);
+            if (aborted_) throw Aborted{reason_};
             const uint64_t round = round_.load(std::memory_order_relaxed);
             if (++arrived_ == running()) {
                 release();
@@ -343,6 +364,10 @@ public:
                     ++sleepers_;
                     changed_.wait(lock, [&] { return round_.load(std::memory_order_relaxed) != round; });
                     --sleepers_;
+                    if (aborted_) throw Aborted{reason_};
+                } else if (aborted_.load(std::memory_order_acquire)) { // (the round ended by abort, met spinning)
+                    lock.lock();
+                    throw Aborted{reason_};
                 }
             }
             return;
@@ -391,6 +416,8 @@ private:
     std::vector<bool> done_;
     std::vector<bool> at_barrier_ = std::vector<bool>(done_.size(), false); // (waiting)
     bool parallel_ = false;
+    std::atomic<bool> aborted_{false}; // (abort: set with the lock held, read without it at each meeting)
+    std::string reason_;
     std::function<void()> between_;
     std::size_t arrived_ = 0; // parallel: at the barrier this round
     std::atomic<uint64_t> round_{0};

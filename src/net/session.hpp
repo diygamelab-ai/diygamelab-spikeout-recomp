@@ -55,7 +55,7 @@
 namespace net {
 
 constexpr uint16_t kDiscoveryPort = 47326;
-constexpr uint8_t kProtocol = 5; // (2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's)
+constexpr uint8_t kProtocol = 10; // (10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
 constexpr std::size_t kMaxSeats = 4;
 constexpr std::chrono::milliseconds kDropAfter{3000};
 // A player in a game going on, heard nothing from for this long, is let go (its cabinet idle from the furthest of
@@ -66,6 +66,11 @@ constexpr std::chrono::milliseconds kDropInGame{3000};
 // so (a keep-alive at least every 100 ms), so a few of them missed in a row.
 constexpr std::chrono::milliseconds kQuietAfter{150};
 constexpr std::size_t kMaxWatchers = 4; // spectators a game (the owner's choice)
+// A player vanished (dropped, no parting told): its last input held this many frames from the frame it is idle from, then
+// none, on every machine (the session's fills, InputTable::hold_from, the backups' keeper): what every machine guessed for
+// it meanwhile (InputTable::kGuessHeld), so a drop costs no going back. Was none at once: every vanish went back ~90
+// frames and ran them again, a second's stand-still, net-cases g6vo, 2026-11-29
+constexpr uint64_t kDropHeld = 8;
 constexpr uint64_t kWatchLag = 120;     // frames a spectator runs behind the furthest inputs (about 2 s)
 
 using InputBytes = std::array<uint8_t, 4>; // bank 0, bank 1, controls, controls 2 (as tools::Recording::Inputs)
@@ -146,7 +151,12 @@ public:
         std::function<void(uint8_t seat, uint64_t frame)> board_wanted;
         std::function<void(uint8_t seat, uint64_t frame, std::vector<uint8_t> state)> board;
         // Seat `seat` is leaving after `frame`, its board's state at its end sent to all (Callbacks::board).
-        std::function<void(uint8_t seat, uint64_t frame)> parting;
+        // (`inputs_end`: its inputs end at `frame`, none from the next: held so at once, not waited for until its goodbye)
+        std::function<void(uint8_t seat, uint64_t frame, bool inputs_end)> parting;
+        // Seat `seat` stepped aside after `frame` (too slow for the room: docs/slow-players.md, step 7): its inputs none from
+        // the next (the authority's, as an open seat's), the seat kept for it; its board's state at that frame's end to
+        // come (Callbacks::board), as a parting's. It takes the seat back as a joiner does (Callbacks::taken).
+        std::function<void(uint8_t seat, uint64_t frame)> aside;
         // One board a PC: seat `seat`'s backup of its own board at the end of `frame` (send_backup), and seat `seat`
         // wanting ours whole next (want_backup).
         std::function<void(uint8_t seat, uint64_t frame, std::vector<uint8_t> backup)> backup;
@@ -249,11 +259,28 @@ public:
     // with the state, so the room's history before it is the joiner's report's missing half (reports 6919 and 7307,
     // 2026-11-24: neither could be replayed to a cause from the joiner's bundle alone). Once is enough: the caller's.
     void ask_report(uint64_t frame, const std::string& why);
+    // A joiner watching (too slow to meet the room yet) fallen far behind it: every board's state asked of the
+    // authority again, as a machine out of step does (Callbacks::resync then), rather than keeping every input since
+    // (docs/slow-players.md, step 4). Once at a time; nothing for the host or before the game has started.
+    void ask_fresh_state();
     void want_board(uint8_t seat, uint64_t frame);
     void send_board(uint8_t seat, uint64_t frame, std::vector<uint8_t> state);
     // Leaving a game in progress: this machine's board's state at the end of `frame` will go to every other (send_board),
     // then the goodbye (leave), so that each runs its cabinet on whole from it (Callbacks::parting).
     void announce_parting(uint64_t frame);
+    // Stepping aside (docs/slow-players.md, step 7: this PC too slow for the room, the room held for it): our inputs ours
+    // to `frame` (at least as far as they have gone out), then our cabinet open (idle, filled by the authority) and kept
+    // for us; this machine a joiner of its own seat from there (watching; take_seat when it keeps up). Our board's state
+    // at the end of `frame` goes to the others as a parting's (send_board). False: not now (not playing, already aside,
+    // or `frame` past our inputs sent).
+    bool step_aside(uint64_t frame);
+    // Stepped aside, our cabinet not ours again yet.
+    bool stepped_aside() const;
+    // Running, every board's state asked for (out of step, or watching far behind) and not come yet.
+    bool state_asked() const;
+    // The room as it is, in a number that changes whenever it does: the host, and each seat's player there or not, its
+    // cabinet open or taken, dropped or gone (tools::net_frame::SlowPlay: a measure the room changed in let go).
+    uint64_t room_signature() const;
     // Something sent on the reliable channel not yet acknowledged by every machine still there (a parting state: wait
     // for it before leaving).
     bool sending() const;
@@ -324,6 +351,13 @@ public:
         uint64_t next = 0;
         int rtt = -1, quiet_ms = -1;
         int delay = -1; // (its input delay, as its status last said: `next` is that many frames past its game; -1: unknown)
+        // Where that machine itself is: the next frame of its own inputs, as its last datagram said (every datagram
+        // carries it, the backlog still on its way or not; 0: none yet), how long ago that came (ms, -1: never), and
+        // whether its cabinet is a player's (not an open seat the authority fills). For the room's frame
+        // (tools::NetPlay::room_frame): a joiner's catch-up judged against where the room is, not the inputs received.
+        uint64_t own = 0;
+        int own_age_ms = -1;
+        bool playing = false;
     };
     std::array<PeerTiming, kMaxSeats> timing() const;
     // How it goes, for an overlay: round trip to each seat (ms, -1: none).
@@ -340,8 +374,36 @@ public:
         int16_t delay = -1;       // input delay, frames (-1: unknown)
         bool auto_delay = false;  // chosen by Auto
         int8_t catch_up = -1;     // joined in progress: percent caught up with the others (-1: not catching up)
+        // joined in progress, too slow to meet the room: watching it, the seat kept (its character idle, the room
+        // playing on) until this PC keeps up (docs/slow-players.md, step 4)
+        bool watching = false;
+        // The room timing plan (docs/room-timing.md): the most frames late this machine can guess without hitches
+        // (-1: unknown; 0: no rollback), set by the program; and its round trip to each seat (ms, -1: none), filled in
+        // by the session as it sends (its own measures), for the authority's plan.
+        int8_t room = -1;
+        // and the least input delay this machine wants for its own buttons (frames): raised while its re-runs after wrong
+        // guesses stutter (each re-run frame is every cabinet's whole board here: costly), the plan never below it
+        int8_t floor = 0;
+        std::array<int16_t, kMaxSeats> trips{-1, -1, -1, -1};
+        // and each seat's jitter here: how much later than usual its late buttons come (ms: the 95th percentile of their
+        // lateness less its median, measured where they arrive; kNoJitter: not yet), set by the program: the margin the
+        // authority adds to that way (docs/room-timing.md)
+        static constexpr int16_t kNoJitter = INT16_MIN;
+        std::array<int16_t, kMaxSeats> jitter{kNoJitter, kNoJitter, kNoJitter, kNoJitter};
         bool operator==(const Status&) const = default;
     };
+    // The room timing plan in use (docs/room-timing.md, tools/room_timing.hpp): each seat's input delay and offset
+    // (frames its game runs ahead of the room's clock), as the authority last sent it (kPlan), `seq` its number.
+    struct Plan {
+        uint32_t seq = 0;
+        std::array<int8_t, kMaxSeats> delay{}, offset{};
+        bool operator==(const Plan&) const = default;
+    };
+    // The authority: a new plan to every machine (and this one's). Others: nothing.
+    void send_plan(const std::array<int8_t, kMaxSeats>& delay, const std::array<int8_t, kMaxSeats>& offset);
+    std::optional<Plan> plan() const;
+    // This machine is the room's authority now (the plan's, the empty cabinets', the seats handed over).
+    bool authority_here() const;
     void set_status(const Status& status);
     // Each seat of a game in progress, for an overlay.
     struct SeatView {
@@ -367,7 +429,7 @@ public:
         bool same_public = false; // (direct, to this machine's own public address: one home's two PCs, through its router)
         // A player joining the game in progress (state joining): receiving the state (as far as this machine, the
         // host, has it acknowledged), then catching up (as its machine says), in percent; none: neither yet.
-        enum class Joining : uint8_t { none, receiving, catching_up };
+        enum class Joining : uint8_t { none, receiving, catching_up, watching };
         Joining joining = Joining::none;
         int progress = -1;
     };

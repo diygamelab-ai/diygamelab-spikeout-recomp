@@ -64,7 +64,10 @@ void LobbyClient::send(const Json& message) {
 
 std::optional<Json> LobbyClient::next(int ms) {
     std::unique_lock guard(lock_);
-    changed_.wait_for(guard, std::chrono::milliseconds(ms), [&] { return !in_.empty() || failed_; });
+    // (ms 0: a look, no wait. A condition variable's wait_for of 0 ms still slept to Windows' next timer tick (~15 ms,
+    // MinGW's winpthreads): the window's pass for an internet room's host asks every picture, and smooth motion's
+    // pictures were held to ~64 a second on the owner's 100 Hz screen, 2026-11-28)
+    if (ms > 0) changed_.wait_for(guard, std::chrono::milliseconds(ms), [&] { return !in_.empty() || failed_; });
     if (in_.empty()) return std::nullopt;
     Json m = std::move(in_.front());
     in_.pop_front();

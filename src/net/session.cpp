@@ -49,7 +49,14 @@ enum Message : uint8_t { kWelcome = 1, kRoster = 2, kStart = 3, kSuspect = 4, kH
                         kShareAt = 26, kSharePlan = 27, kShareChunk = 28, kShareCant = 29, kShareWant = 30,
                         // A joiner that saw the game's Communication error just after its join: the host asked to save a report
                         // of its own (its recording from the game's start: the room's history before the error; Session::ask_report)
-                        kWantReport = 31 };
+                        kWantReport = 31,
+                        // A player stepping aside (too slow for the room: docs/slow-players.md, step 7): its inputs its own to the
+                        // frame given, its cabinet open from the next (filled by the authority, the character idle), the seat kept
+                        // for it as for a joiner; its board's state at that frame's end to come for one-board machines (as a
+                        // parting's). It watches, and takes the seat back as a joiner does (kTake). Session::step_aside
+                        kAside = 32,
+                        // The room timing plan (docs/room-timing.md): the authority's, each seat's input delay and offset (Session::send_plan)
+                        kPlan = 33 };
 
 // Spectators (docs/netplay.md, "Spectators"): each talks to the room's host only, sending as kWatcherBase + its
 // number; the players never wait for them, nor count them. They take every seat's inputs from the host and run each
@@ -302,6 +309,12 @@ struct Session::Impl {
         w.u8(kStatus), w.u8(static_cast<uint8_t>(my_status.platform)), w.u8(static_cast<uint8_t>(my_status.boards)),
             w.u8(static_cast<uint8_t>(my_status.net)), w.u16(static_cast<uint16_t>(my_status.delay)), w.u8(my_status.auto_delay ? 1 : 0);
         w.u8(static_cast<uint8_t>(my_status.catch_up + 1)); // (0: not catching up)
+        w.u8(my_status.watching ? 1 : 0);
+        w.u8(static_cast<uint8_t>(my_status.room + 1)), w.u8(static_cast<uint8_t>(my_status.floor)), w.u8(kMaxSeats); // (the room timing plan's: our room, floor and round trips)
+        for (uint8_t s = 0; s < kMaxSeats; ++s)
+            w.u16(static_cast<uint16_t>(s == my_seat ? 0 : peers[s].present && peers[s].rtt >= 0 ? std::min(peers[s].rtt, 30000) : -1));
+        w.u8(kMaxSeats); // (and each seat's jitter here, measured)
+        for (uint8_t s = 0; s < kMaxSeats; ++s) w.u16(static_cast<uint16_t>(my_status.jitter[s]));
         send_all(w.out);
         status_sent = Clock::now();
     }
@@ -362,6 +375,10 @@ struct Session::Impl {
         bool reached = false;
         Clock::time_point direct_heard{}; // (last heard not through our relay)
         bool wants_state = false;         // (the host: it waits for every board's state)
+        // (and asked for it running already (kWantState: out of step, or a joiner watching fallen far behind): sent whole,
+        // never in chunks from several players, which only a joiner not yet started takes (kSharePlan): such a state
+        // never came, 2026-11-25)
+        bool state_whole = false;
         Session::Status status;           // (as it last said: kStatus)
         int rtt_floor = -1;               // (its least round trip so far: Cap's guard)
         // Its reliable channel paced (a joiner's every-board state: MBs a relay or a slow line drops in a burst):
@@ -446,6 +463,9 @@ struct Session::Impl {
         bool open = false;
         uint64_t from = 0;
         std::optional<uint64_t> until;
+        // (a player vanished: its last input held for its first kDropHeld frames, as every machine's guess had it, then
+        // none (fill_open; InputTable::hold_from's last_frames the same). A parting player's end was told ahead: none at once)
+        bool hold_last = false;
     };
     std::array<Seat, kMaxSeats> cabinets;
     // A game joined in progress (or a machine put back in step): its start
@@ -504,6 +524,28 @@ struct Session::Impl {
     Clock::time_point watch_since{}, watch_told{}; // (a spectator: let in then; the wait for the game last logged then)
     std::optional<StartInfo> late_start;
     std::optional<uint64_t> mine_from;
+    // Stepping aside (Session::step_aside): our own inputs to this frame, then a joiner of our seat (become_joiner)
+    std::optional<uint64_t> aside_after;
+    bool stepped = false; // (stepped aside, until our cabinet is ours again)
+    // Our parting (Session::announce_parting): our inputs end at that frame, the others' none from the next at once (cb.parting).
+    // Sent past it (an input delay's frames), every machine waited for them until our goodbye came, after our board's
+    // state had gone to each: 1.5 s, net-cases g21o, 2026-11-28
+    std::optional<uint64_t> parting_at;
+    // (and each seat whose parting came (or ours): not the authority any more, the next seat fills the empty cabinets from
+    // now, not after its goodbye; their inputs are none whoever fills them. Waited for, a joiner's empty cabinet stood 1.4 s
+    // as the host left, net-cases g21o, 2026-11-28)
+    std::array<bool, kMaxSeats> parting_seen{};
+    std::array<bool, kMaxSeats> parting_end{}; // (and its inputs said to end there: kParting's, none held at its drop)
+    std::optional<Session::Plan> plan_now; // (the room timing plan in use: kPlan)
+    uint32_t plan_sent = 0;               // (the last plan number this machine sent, as the authority)
+    uint8_t plan_from = kNoSeat;          // (whose plan_now is)
+    std::string plan_text(const Session::Plan& p) const {
+        std::string s;
+        for (uint8_t k = 0; k < seats && k < kMaxSeats; ++k)
+            s += (k ? ", " : "") + std::string("seat ") + std::to_string(k + 1) + " delay " + std::to_string(p.delay[k]) + " ahead " +
+                 std::to_string(p.offset[k]);
+        return s;
+    }
     // A game joined in progress: the frame of the host's state, once it has come. Every seat's inputs are kept from
     // there, none before (issue 22, 2026-11-13: a joiner's streams began unknown, so it asked from frame 0 and every
     // player sent its whole game since frame 1, ~64 frames a round trip, before the frames after the state could
@@ -534,12 +576,19 @@ struct Session::Impl {
         bool suspected = false;
         uint8_t asked_by = kNoSeat;
         std::map<uint8_t, uint64_t> answers;
+        std::set<uint8_t> asked; // (asked how far they have its inputs: a player joined since asked at once)
         bool announced = false;
         Clock::time_point said{}; // (what it waits for, last logged)
+        Clock::time_point since{}; // (suspected first: the drop's time, logged)
     };
     std::array<Drop, kMaxSeats> drops;
     // A seat whose player went (Session::seats): their name and country, and whether they said goodbye.
     std::array<std::string, kMaxSeats> gone_name, gone_country;
+    // (a seat's player dropped: where it sent from, and until when what still comes from there is ignored. Its goodbye
+    // goes as several datagrams; one coming after a new player took the seat was that player's goodbye here: the joiner
+    // dropped by the room's new host 0.2 s after its welcome, never sent to again, net-cases g21e, 2026-11-28)
+    std::array<std::vector<Address>, kMaxSeats> gone_from;
+    std::array<Clock::time_point, kMaxSeats> gone_until{};
     std::array<bool, kMaxSeats> said_bye{};
     std::map<uint64_t, uint64_t> my_hashes;
     std::map<std::pair<uint64_t, uint8_t>, uint64_t> their_hashes;
@@ -567,6 +616,11 @@ struct Session::Impl {
         std::vector<uint8_t> data;
     };
     std::deque<Held> held_out;
+    struct HeldIn { // (SPIKEOUT_TEST_LATENCY_IN: what came, held, by the time it's taken in)
+        Clock::time_point due;
+        UdpSocket::Datagram d;
+    };
+    std::deque<HeldIn> held_in;
     int test_latency_ms(Clock::time_point now) const {
         static const std::vector<std::pair<int, int>> steps = [] { // (seconds from, ms)
             std::vector<std::pair<int, int>> out;
@@ -1193,10 +1247,37 @@ struct Session::Impl {
         v.rel.queue(w.out);
         if (started) { // the start as it was, then every board as it is now (Callbacks::state_wanted)
             v.rel.queue(start_message(start_info));
+            // (the last spectator's state, if under kWatchReuse old: as it is, the inputs since kept here (streams aren't
+            // trimmed on the host); not every board taken and packed again for each spectator who comes or comes back)
+            if (!watch_kept.message.empty() && Clock::now() - watch_kept.at < kWatchReuse) {
+                give_watcher_state(v, watch_kept.frame, watch_kept.message);
+                log("every board's state (frame " + std::to_string(watch_kept.frame) + ", kept from " +
+                    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - watch_kept.at).count()) +
+                    " ms ago) to " + v.name + ", watching");
+                return;
+            }
             v.wants_state = true;
             if (cb.state_wanted) cb.state_wanted();
         }
     }
+    // A spectator's state, given (kState as sent: its size first, as a joiner's: Session::join_progress); its inputs from
+    // the frame after it.
+    void give_watcher_state(Watcher& v, uint64_t frame, const std::vector<uint8_t>& message) {
+        v.wants_state = false;
+        v.acks.fill(frame + 1);
+        Writer size;
+        size.u8(kStateSize), size.u32(static_cast<uint32_t>(message.size()));
+        v.rel.queue(size.out);
+        v.rel.queue(message);
+        v.state_going = true, v.state_end = v.rel.next_seq, v.state_from = Clock::now(), v.state_bytes = message.size();
+    }
+    // The last state sent to spectators, kept a while for the next (kWatchReuse)
+    static constexpr auto kWatchReuse = std::chrono::seconds(10);
+    struct KeptState {
+        uint64_t frame = 0;
+        std::vector<uint8_t> message;
+        Clock::time_point at{};
+    } watch_kept;
     // The host, each turn of the loop: the spectators' inputs, overlay and reliable messages; one gone quiet let go;
     // the players told how many watch.
     void serve_watchers(Clock::time_point now) {
@@ -1436,9 +1517,19 @@ struct Session::Impl {
             return;
         }
         if (sess != session || from >= kMaxSeats || from == my_seat) return;
-        // A spectator hears only from the room's host: the first, or one that greets it later (host migration).
-        if (watch_mode && from != host_seat && !(type == kReliable && my_watch != kNoSeat)) return;
+        // A spectator hears only from the room's host: the first, or one that greets it later (host migration). Not let
+        // in yet: the host it asked, whatever its seat (a room whose first host has left is hosted by another seat: its
+        // welcome was dropped here as not seat 1's, the spectator asked again and again, and the new host took and sent
+        // every board's state each time, 2026-11-26, the owner's windows; tools/spectate-tests.ps1 leave-late)
+        const bool asked_host = watch_mode && my_watch == kNoSeat && type == kReliable &&
+                                (d.from.same_place(host_address) ||
+                                 std::any_of(host_candidates.begin(), host_candidates.end(), [&](const Address& a) { return d.from.same_place(a); }));
+        if (watch_mode && from != host_seat && !(type == kReliable && my_watch != kNoSeat) && !asked_host) return;
         Peer& p = peers[from];
+        if (Clock::now() < gone_until[from] && !p.dropped &&
+            std::any_of(gone_from[from].begin(), gone_from[from].end(), [&](const Address& a) { return a.same_place(d.from); }) &&
+            !d.from.same_place(p.address))
+            return; // (the seat's last player's, dropped: not the new one's: gone_from)
         // A player dropped: what still comes is ignored (first: the host's
         // last goodbyes, coming after it was dropped, would otherwise bring it
         // back as present below, take charge of the empty cabinets from us
@@ -1464,7 +1555,7 @@ struct Session::Impl {
         else if (type == kGoodbye && !said_bye[from]) on_bye(from);
         else if (type == kUrgent) { // (a drop's message, as its own datagram: send_urgent)
             std::vector<uint8_t> m = r.bytes();
-            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kWantBoard || m[0] == kShareAt)) on_message(from, m);
+            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kWantBoard || m[0] == kShareAt || m[0] == kAside)) on_message(from, m);
         } else if (type == kNodeData && cb.node) { // (a node, as its own datagram: Session::send_node)
             const uint64_t seq = r.u64();
             std::vector<uint8_t> node = r.bytes();
@@ -1499,7 +1590,7 @@ struct Session::Impl {
         if (seat == kNoSeat) return refuse("the game is full");
         Peer& p = peers[seat];
         p = Peer{};
-        said_bye[seat] = false, gone_name[seat].clear();
+        said_bye[seat] = false, gone_name[seat].clear(), parting_seen[seat] = false, parting_end[seat] = false;
         p.present = p.connected = true;
         p.address = from, p.name = name, p.country = country, p.player = player, p.heard = Clock::now();
         p.reached = true, p.direct_heard = from.relayed ? Clock::time_point{} : p.heard;
@@ -1545,8 +1636,9 @@ struct Session::Impl {
             const uint64_t last = c.until ? std::min(upto, *c.until - 1) : upto;
             while (st.next() >= c.from && st.next() <= last && (!c.until || st.next() < *c.until)) {
                 const uint64_t f = st.next();
-                st.frames.push_back(none);
-                if (cb.input) cb.input(s, f, none);
+                const InputBytes in = c.hold_last && f < c.from + kDropHeld && !st.frames.empty() ? st.frames.back() : none;
+                st.frames.push_back(in);
+                if (cb.input) cb.input(s, f, in);
             }
             if (c.until && st.next() >= *c.until) c.open = false; // (the player's from here)
         }
@@ -1579,7 +1671,27 @@ struct Session::Impl {
         }
         st.frames.push_back(in);
         if (send_hold) set_at.resize(st.frames.size(), Clock::now());
+        note_pace(frame);
         if (cb.input) cb.input(my_seat, frame, in);
+        settle_open(my_seat);
+    }
+    // Our own frames' pace, as set (a sample a second, the last kPaceSamples): the room's real pace for the
+    // authority's meeting sum (kTake). A room slowed by a slow machine (0.70x in a test, 2026-11-25) goes on slower
+    // than the game, so a joiner gaining on it can be slower than the game itself (docs/slow-players.md, step 2).
+    static constexpr std::size_t kPaceSamples = 4;
+    std::deque<std::pair<Clock::time_point, uint64_t>> own_pace;
+    void note_pace(uint64_t frame) {
+        const auto now = Clock::now();
+        if (!own_pace.empty() && now - own_pace.back().first < std::chrono::seconds(1)) return;
+        own_pace.emplace_back(now, frame);
+        while (own_pace.size() > kPaceSamples) own_pace.pop_front();
+    }
+    // Frames a second over those samples (2 s at least: else the game's own pace).
+    double our_pace() const {
+        if (own_pace.size() < 2) return kMeetGame;
+        const double secs = std::chrono::duration<double>(own_pace.back().first - own_pace.front().first).count();
+        if (secs < 2) return kMeetGame;
+        return static_cast<double>(own_pace.back().second - own_pace.front().second) / secs;
     }
 
     void on_reliable(uint8_t from, Peer& p, Reader& r) {
@@ -1610,7 +1722,9 @@ struct Session::Impl {
         if (watch_mode && from == host_seat) deliver_watched(true); // (every frame complete so far: nothing more may come)
         said_bye[from] = true;
         log(peers[from].name + " left");
-        if (!started && !is_host && from == host_seat && !room_closed) { // (before the start: the room goes with it)
+        // (before the start: the room goes with it. Not for one joining a game in progress: the game goes on, hosted by the
+        // next (set_idle: followed, its state asked of it); closed, the joiner waited for good, net-cases g11e, 2026-11-27)
+        if (!started && !late && !is_host && from == host_seat && !room_closed) {
             room_closed = true;
             log("the host closed the room");
         }
@@ -1848,7 +1962,7 @@ struct Session::Impl {
                     p.present = present && !where.empty(), p.name = name, p.country = country;
                     if (p.present && !p.reached) p.address = where.front();
                     if (started && p.present && !was) p.connected = true, p.heard = Clock::now(); // (joined in progress)
-                    if (p.present && !was) said_bye[s] = false, gone_name[s].clear();
+                    if (p.present && !was) said_bye[s] = false, gone_name[s].clear(), parting_seen[s] = false, parting_end[s] = false;
                     for (const Address& a : where) permit(a);
                     p.candidates = std::move(where);
                 }
@@ -1963,8 +2077,10 @@ struct Session::Impl {
             if (r.ok() && cb.report_wanted) cb.report_wanted(from, frame, why);
             break;
         }
-        case kWantState: // (out of step: our boards' state wanted)
-            peers[from].wants_state = true;
+        case kWantState: // (out of step, or a joiner watching fallen far behind: our boards' state wanted)
+            if (from >= seats) break;
+            log((peers[from].name.empty() ? "seat " + std::to_string(from + 1) : peers[from].name) + " asks for every board's state");
+            peers[from].wants_state = true, peers[from].state_whole = true;
             if (cb.state_wanted) cb.state_wanted();
             break;
         case kWantBoard: { // (one board a PC: our own board's state at the end of a frame, for the asker's shadow of it)
@@ -1984,13 +2100,65 @@ struct Session::Impl {
             s.delay = static_cast<int16_t>(r.u16());
             s.auto_delay = r.u8() != 0;
             if (r.ok() && r.left() > 0) s.catch_up = static_cast<int8_t>(std::min<int>(r.u8(), 101) - 1);
-            if (r.ok() && from < seats) peers[from].status = s;
+            if (r.ok() && r.left() > 0) s.watching = r.u8() != 0;
+            if (r.ok() && r.left() > 0) { // (the room timing plan's: its rollback room, its round trips)
+                s.room = static_cast<int8_t>(static_cast<int>(r.u8()) - 1);
+                s.floor = static_cast<int8_t>(r.u8());
+                const uint8_t n = r.u8();
+                for (uint8_t k = 0; k < n && r.ok(); ++k) {
+                    const auto ms = static_cast<int16_t>(r.u16());
+                    if (k < kMaxSeats) s.trips[k] = ms;
+                }
+                const uint8_t nl = r.left() > 0 ? r.u8() : 0;
+                for (uint8_t k = 0; k < nl && r.ok(); ++k) {
+                    const auto ms = static_cast<int16_t>(r.u16());
+                    if (k < kMaxSeats) s.jitter[k] = ms;
+                }
+            }
+            if (!r.ok() || from >= seats) break;
+            // (a joiner too slow to meet the room watching it, its seat kept: said here as it starts and ends, the
+            // window's notices and seat list from SeatView)
+            if (s.watching != peers[from].status.watching) {
+                const std::string who = peers[from].name.empty() ? "seat " + std::to_string(from + 1) : peers[from].name;
+                log(s.watching ? who + " is watching until their PC keeps up (the seat kept, the room plays on)"
+                               : who + " stopped watching");
+            }
+            peers[from].status = s;
+            break;
+        }
+        case kPlan: { // (the room timing plan: from the authority as this machine sees it; a later one from it replaces it)
+            Session::Plan p;
+            p.seq = r.u32();
+            for (uint8_t s = 0; s < kMaxSeats; ++s) p.delay[s] = static_cast<int8_t>(r.u8()), p.offset[s] = static_cast<int8_t>(r.u8());
+            if (!r.ok() || from >= seats) break;
+            if (from != authority()) break; // (one from a machine that isn't the authority here (it changed meanwhile): not ours)
+            if (plan_now && plan_now->seq >= p.seq && plan_from == from) break; // (an older one, or its other copy)
+            plan_now = p, plan_from = from, plan_sent = std::max(plan_sent, p.seq);
+            log("the room's timing plan " + std::to_string(p.seq) + " from seat " + std::to_string(from + 1) + ": " + plan_text(p));
+            break;
+        }
+        case kAside: { // (it steps aside after this frame: its seat a joiner's from the next, kept for it; Session::step_aside)
+            const uint64_t frame = r.u64();
+            if (!r.ok() || from >= seats || !peers[from].present) break;
+            Seat& c = cabinets[from];
+            if (c.open && !c.until && c.from == frame + 1) break; // (its other copy: send_urgent)
+            c = Seat{true, frame + 1, std::nullopt};
+            events::add(events::Kind::idle, 0xFF, from, frame + 1);
+            log((peers[from].name.empty() ? "seat " + std::to_string(from + 1) : peers[from].name) + " steps aside after frame " +
+                std::to_string(frame) + ": too slow for the room, watching until their PC keeps up (the seat kept, idle)");
+            expect_board(from, frame); // (one board: its board's state at that frame's end, as a parting's)
+            if (cb.aside) cb.aside(from, frame);
+            fill_open_to_mine();
             break;
         }
         case kParting: { // (it leaves after this frame, its board's state at its end to come: a shadow of it from it)
             const uint64_t frame = r.u64();
-            if (r.ok() && from < seats) expect_board(from, frame);
-            if (r.ok() && from < seats && cb.parting) cb.parting(from, frame);
+            if (!r.ok() || from >= seats) break;
+            expect_board(from, frame);
+            parting_seen[from] = true;
+            const bool inputs_end = r.u8() == 1 && r.ok(); // (its inputs end at that frame: Impl::parting_at)
+            parting_end[from] = inputs_end;
+            if (cb.parting) cb.parting(from, frame, inputs_end);
             break;
         }
         case kBoard: { // (its own board's state, as we asked)
@@ -2039,16 +2207,20 @@ struct Session::Impl {
             // at 1.69x then averaged ~1.4x, another catching up on its PC: a tenth was 1.4 s short); the later of the two)
             if (asked && r.left() >= 12) {
                 const uint64_t at = r.u64();
-                const double rate = r.u32() / 1000.0, gain = rate - kMeetGame;
+                // (the gain on the room as it goes, our own pace, not the game's: a joiner gaining on a slowed room is
+                // slower than the game, and was given the latest frame allowed, ~40 s of watching, 2026-11-25)
+                const double room = our_pace();
+                const double rate = r.u32() / 1000.0, gain = rate - room;
                 uint64_t meet = asked;
                 if (gain >= 0.05 * kMeetGame && here > at) {
                     const double seconds = static_cast<double>(here - at) / gain;
-                    meet = here + static_cast<uint64_t>((seconds * 1.5 + 1.0) * kMeetGame);
+                    meet = here + static_cast<uint64_t>((seconds * 1.5 + 1.0) * room);
                 } else if (here > at) // (not gaining on us after all: as late as allowed (below), nobody waits)
                     meet = ours + kTakeAheadMost;
                 log("seat " + std::to_string(from + 1) + " asks for its cabinet from frame " + std::to_string(asked) +
                     ", at frame " + std::to_string(at) + ", " + std::to_string(rate / kMeetGame).substr(0, 4) +
-                    "x; we're at " + std::to_string(here) + ": from " + std::to_string(std::max(asked, meet)));
+                    "x; we're at " + std::to_string(here) + ", " + std::to_string(room / kMeetGame).substr(0, 4) +
+                    "x: from " + std::to_string(std::max(asked, meet)));
                 asked = std::max(asked, meet);
                 // (further off than we hand a cabinet over ahead: not yet, else it would be given at the limit and the
                 // room wait there for it (2026-11-14: a joiner's guess 45 s, the room's 61 s, the room stood 4.3 s);
@@ -2090,6 +2262,7 @@ struct Session::Impl {
             const uint8_t s = r.u8();
             if (!r.ok() || s >= seats || s == my_seat) break;
             Drop& d = drops[s];
+            if (!d.suspected) d.since = Clock::now();
             d.suspected = true;
             Writer w;
             w.u8(kHave), w.u8(s), w.u64(streams[s].next());
@@ -2182,6 +2355,7 @@ struct Session::Impl {
                 st.frames.push_back(in);
                 if (cb.input) cb.input(s, f, in);
             }
+            settle_open(s);
             if (s == my_seat) flush_pending();
         }
         if (watch_mode) return deliver_watched();
@@ -2200,13 +2374,15 @@ struct Session::Impl {
         peers[s].connected = false, peers[s].dropped = true;
         events::add(events::Kind::idle, 0xFF, s, frame);
         drops[s].suspected = true;
-        cabinets[s] = Seat{true, frame, std::nullopt};
+        cabinets[s] = Seat{true, frame, std::nullopt, !parting_end[s]};
         log((peers[s].name.empty() ? "seat " + std::to_string(s + 1) : peers[s].name) + " dropped: idle from frame " +
-            std::to_string(frame));
+            std::to_string(frame) +
+            (drops[s].since == Clock::time_point{} ? std::string() : " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drops[s].since).count()) + " ms after it went quiet here)"));
         if (cb.idle) cb.idle(s, frame);
         // The seat free again (a new player may join it): this player is gone.
         Peer& p = peers[s];
         gone_name[s] = p.name, gone_country[s] = p.country;
+        gone_from[s] = p.candidates, gone_from[s].push_back(p.address), gone_until[s] = Clock::now() + std::chrono::seconds(10);
         p = Peer{};
         p.dropped = true; // (its datagrams, if any still come, ignored; a new player resets it)
         drops[s] = Drop{};
@@ -2216,6 +2392,25 @@ struct Session::Impl {
         // machine): it lets players in (welcome, roster, the start, the
         // boards' state), and is found on the networks (beacons) and the lobby
         // (the frontend, Session::hosting).
+        // A player joining the game in progress, not started yet (its boards' state still to come from the host gone):
+        // the next host followed and asked for it (any machine answers kWantState); none of the game's start had come
+        // yet (no late_start): nothing to join from, left saying why, rather than waiting for good (net-cases g11e)
+        if (!started && late && !watch_mode && !is_host && s == host_seat) {
+            host_seat = authority();
+            if (late_start && host_seat != my_seat && host_seat < seats) {
+                want_state = false;
+                log("the host left while we joined: asking " +
+                    (peers[host_seat].name.empty() ? "seat " + std::to_string(host_seat + 1) : peers[host_seat].name) +
+                    ", the room's host now, for every board's state");
+                Writer w;
+                w.u8(kWantState);
+                send_reliable(host_seat, w.out);
+            } else if (!room_closed) {
+                room_closed = true;
+                log("the host left before the game came: can't join this time (the host closed the room)");
+            }
+            return;
+        }
         if (started && s == host_seat) {
             host_seat = authority();
             if (host_seat == my_seat) {
@@ -2238,12 +2433,24 @@ struct Session::Impl {
         log("seat " + std::to_string(s + 1) + " taken from frame " + std::to_string(x));
         if (s == my_seat) {
             mine_from = x;
+            stepped = false;
             take_wanted = false;
             pending_local.erase(pending_local.begin(), pending_local.lower_bound(x)); // (kept before it was known: not ours)
             flush_pending();
         }
         fill_open_to_mine();
         if (cb.taken) cb.taken(s, x);
+    }
+
+    // Stepped aside (step 7), our own inputs given to aside_after: from here a joiner of our own seat, as one joined in
+    // progress before its cabinet is taken (late, no mine_from): the authority fills our cabinet from the next frame (we
+    // take those as anyone's), our own inputs kept until it is ours again (kTake, kTaken), the seat kept for us.
+    void become_joiner() {
+        if (!aside_after) return;
+        aside_after.reset();
+        late = true, mine_from.reset(), take_wanted = false;
+        if (!history_from) history_from = streams[my_seat].first; // (our streams go on as they are: none waits for a state)
+        log("stepped aside: watching from here, our cabinet idle and kept for us");
     }
 
     // Our cabinet, asked of the authority (not ourselves: one moment with
@@ -2282,12 +2489,23 @@ struct Session::Impl {
     // hasn't its cabinet yet (it isn't running the game with the others).
     uint8_t authority() const {
         auto connected = [&](uint8_t s) {
-            return s == my_seat || (peers[s].present && peers[s].connected && !drops[s].suspected);
+            return !parting_seen[s] && (s == my_seat || (peers[s].present && peers[s].connected && !drops[s].suspected));
         };
-        if (host_seat < seats && connected(host_seat)) return host_seat;
+        // (a seat playing now: not open (empty, a joiner's, or one stepped aside, until its stream has reached the frame
+        // it was handed over at: settle_open, the same point on every machine). A host stepped aside (step 7) is too slow
+        // to fill the empty cabinets or hand them over, and asks the authority for its own back; given it back, it was
+        // the authority again at once while its frames to that one were still nobody's to fill: every machine waited for
+        // good, 2026-11-26, issue22.ps1 -SlowWho host. Was `open && !until`: a joiner taken counted as playing early too)
+        if (host_seat < seats && connected(host_seat) && !cabinets[host_seat].open) return host_seat;
         for (uint8_t s = 0; s < seats; ++s)
-            if (connected(s) && !(cabinets[s].open && !cabinets[s].until)) return s;
+            if (connected(s) && !cabinets[s].open) return s;
         return my_seat;
+    }
+    // A seat's stream past the frame it was handed over at (kTaken's): its player's from there, not open, here as on the
+    // authority (fill_open) and every other machine.
+    void settle_open(uint8_t s) {
+        Seat& c = cabinets[s];
+        if (c.open && c.until && streams[s].known && streams[s].next() >= *c.until) c.open = false;
     }
 
     // (a joiner or spectator: how much of the coming state the host's channel holds: in order, and the pieces beyond a gap)
@@ -2312,9 +2530,15 @@ struct Session::Impl {
     }
     void check_drops() {
         const auto now = Clock::now();
+        // (an empty seat's inputs are the authority's to make: its machine quiet, those seats quiet too, rollback's long
+        // window going on over them as over its own seat. Else every machine waited for them until the drop: 2.6 s when a
+        // host vanished, net-cases g20e, 2026-11-27)
+        const uint8_t auth = authority();
+        const bool auth_quiet = auth < seats && auth != my_seat && peers[auth].present && !peers[auth].dropped && now - peers[auth].heard > kQuietAfter;
         for (uint8_t s = 0; s < seats; ++s) { // (quiet or heard again: told as it changes)
             Peer& p = peers[s];
-            const bool quiet = s != my_seat && p.present && !p.dropped && now - p.heard > kQuietAfter;
+            const bool quiet = (s != my_seat && p.present && !p.dropped && now - p.heard > kQuietAfter) ||
+                               (s != my_seat && !p.present && cabinets[s].open && auth_quiet);
             if (quiet != quiet_told[s]) {
                 quiet_told[s] = quiet;
                 if (cb.quiet) cb.quiet(s, quiet);
@@ -2328,7 +2552,7 @@ struct Session::Impl {
             // on: a second of silence)
             const auto quiet = state_left(p) > 0 ? kDropAfter * 5 : started ? kDropInGame : kDropAfter;
             if (now - p.heard > quiet && !drops[s].suspected) {
-                drops[s].suspected = true; // (its inputs frozen here)
+                drops[s].suspected = true, drops[s].since = now; // (its inputs frozen here)
                 const auto ms = [&](Clock::time_point t) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count()); };
                 const std::string who = p.name.empty() ? "seat " + std::to_string(s + 1) : p.name;
                 if (said_bye[s]) { // (a goodbye: its "heard" set long ago on purpose, so it goes now; not hours of silence)
@@ -2347,7 +2571,9 @@ struct Session::Impl {
             if (s == my_seat || !peers[s].present || !d.suspected || d.announced) continue;
             if (d.asked_by != my_seat) { // ask the others how far they have its inputs
                 d.asked_by = my_seat;
-                d.answers.clear();
+                d.answers.clear(), d.asked.clear();
+                for (uint8_t o = 0; o < seats; ++o)
+                    if (o != s && peers[o].present) d.asked.insert(o); // (those send_all_urgent reaches)
                 Writer w;
                 w.u8(kSuspect), w.u8(s);
                 send_all_urgent(w.out, s);
@@ -2362,6 +2588,12 @@ struct Session::Impl {
                 if (it == d.answers.end()) all = false, waiting += " seat " + std::to_string(o + 1), unanswered.push_back(o);
                 else x = std::max(x, it->second);
             }
+            for (const uint8_t o : unanswered) // (one joined since the question went: asked now, not at the next second's asking
+                if (d.asked.insert(o).second) { // again: a host leaving as a player joined held every machine 1 s, net-cases g21o, 2026-11-28)
+                    Writer w;
+                    w.u8(kSuspect), w.u8(s);
+                    send_urgent(o, w.out);
+                }
             if (!all || streams[s].next() < x) { // (still to hear, or the frames still to come)
                 const auto now_said = Clock::now();
                 if (now_said - d.said >= std::chrono::seconds(1)) {
@@ -2416,9 +2648,21 @@ struct Session::Impl {
             // and both senders' windows stood full, 2026-11-24)
             const auto read_from = Clock::now();
             std::size_t read = 0;
+            // (tests: SPIKEOUT_TEST_LATENCY_IN=MS, what comes held that long too: with SPIKEOUT_TEST_LATENCY a link far
+            // both ways, as real ones are. Held one way only, the far player's inputs came the whole round trip late
+            // while the room's timing plan (half a round trip each way, docs/room-timing.md) gave it half that: net-cases
+            // g24o rolled back 372 times, 2026-11-28)
+            static const int in_ms = [] { const char* v = std::getenv("SPIKEOUT_TEST_LATENCY_IN"); return v ? std::atoi(v) : 0; }();
             while (auto d = socket.receive()) {
-                ++datagrams_in, ++read, received(*d);
+                ++datagrams_in, ++read;
+                if (in_ms > 0) held_in.push_back({Clock::now() + std::chrono::milliseconds(in_ms), std::move(*d)});
+                else received(*d);
                 if ((read & 31) == 0 && Clock::now() - read_from > std::chrono::milliseconds(10)) break;
+            }
+            while (!held_in.empty() && held_in.front().due <= Clock::now()) {
+                UdpSocket::Datagram d = std::move(held_in.front().d);
+                held_in.pop_front();
+                received(d);
             }
             static const bool loop_log = std::getenv("SPIKEOUT_PACE_LOG") != nullptr; // (tests: a turn's reading held long)
             if (loop_log && Clock::now() - read_from > std::chrono::milliseconds(300))
@@ -2480,10 +2724,15 @@ struct Session::Impl {
                     taken(t.seat, t.frame);
                 } else
                     ++it;
-            if (!started && !is_host && my_seat != kNoSeat && !room_closed && peers[host_seat].present &&
-                now - peers[host_seat].heard > kDropAfter) { // (before the start, a host gone quiet: the room is gone)
+            // (before the start, a host gone quiet: the room is gone. Not one that said goodbye: a game in progress goes on
+            // without it, and a joiner follows the room's next host once the others have dropped it (drop's path, "the
+            // host left while we joined"). Its goodbye cleared its time heard, so this closed the room at once, before
+            // that: the joiner gone, net-cases g21e, 2026-11-28)
+            if (!started && !is_host && my_seat != kNoSeat && !room_closed && peers[host_seat].present && !said_bye[host_seat] &&
+                now - peers[host_seat].heard > kDropAfter) {
                 room_closed = true;
-                log("the host isn't answering: the room is closed");
+                log("the host isn't answering: the room is closed (seat " + std::to_string(host_seat + 1) + ", quiet " +
+                    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - peers[host_seat].heard).count()) + " ms)");
             }
             if (is_host && !started) // before the start, a player gone quiet frees the seat
                 for (uint8_t s = 1; s < seats; ++s)
@@ -2739,6 +2988,8 @@ void Session::local_input(uint64_t frame, const InputBytes& in) {
     std::lock_guard guard(m.lock);
     if (m.my_seat == kNoSeat || !m.started) return;
     events::add(events::Kind::local, 0xFF, m.my_seat, frame);
+    if (m.parting_at && frame > *m.parting_at) return; // (past our parting: none, as the others have them)
+    if (m.aside_after && frame > *m.aside_after) m.become_joiner(); // (stepped aside: from here a joiner of our own seat)
     // A cabinet joined in progress: our inputs kept until the frame it's ours from is known (kTaken), since with an
     // input delay we make them before then and the first of them may be ours (thrown away, those frames were never
     // filled: every machine waited for them for good); the ones before it dropped then (Impl::taken).
@@ -2768,7 +3019,7 @@ void Session::send_state(uint64_t frame, std::vector<uint8_t> state) {
     for (uint8_t s = 0; s < kMaxSeats; ++s) {
         Impl::Peer& p = m.peers[s];
         if (s == m.my_seat || !p.present || !p.wants_state) continue;
-        p.wants_state = false;
+        p.wants_state = false, p.state_whole = false;
         Writer size; // (its size first: the receiver's progress, Session::join_progress)
         size.u8(kStateSize), size.u32(static_cast<uint32_t>(w.out.size()));
         m.send_reliable(s, size.out);
@@ -2778,18 +3029,15 @@ void Session::send_state(uint64_t frame, std::vector<uint8_t> state) {
         m.log("every board's state (frame " + std::to_string(frame) + ", " + std::to_string(state.size() / 1024) + " KB) to " +
               (p.name.empty() ? "seat " + std::to_string(s + 1) : p.name));
     }
+    bool watchers = false;
     for (Impl::Watcher& v : m.watchers) { // (a spectator: its inputs from the frame after it)
         if (!v.present || !v.wants_state) continue;
-        v.wants_state = false;
-        v.acks.fill(frame + 1);
-        Writer size; // (its size first, as a joiner's: the spectator's progress, Session::join_progress)
-        size.u8(kStateSize), size.u32(static_cast<uint32_t>(w.out.size()));
-        v.rel.queue(size.out);
-        v.rel.queue(w.out);
-        v.state_going = true, v.state_end = v.rel.next_seq, v.state_from = Clock::now(), v.state_bytes = w.out.size();
+        m.give_watcher_state(v, frame, w.out);
         m.log("every board's state (frame " + std::to_string(frame) + ", " + std::to_string(state.size() / 1024) + " KB) to " +
               v.name + ", watching");
+        watchers = true;
     }
+    if (watchers) m.watch_kept = {frame, std::move(w.out), Clock::now()}; // (for another spectator soon: Impl::kWatchReuse)
 }
 
 std::vector<uint8_t> Session::share_capture(uint64_t frame) {
@@ -2801,6 +3049,7 @@ std::vector<uint8_t> Session::share_capture(uint64_t frame) {
         const Impl::Peer& p = m.peers[s];
         if (s == m.my_seat || !p.present || p.dropped || !p.connected) continue;
         if (p.wants_state) {
+            if (p.state_whole) return {}; // (one running already wants it: whole, from here)
             joiner = true;
             continue;
         }
@@ -2892,7 +3141,7 @@ void Session::share_state(uint64_t frame, uint32_t raw_size, std::vector<ShareCh
     for (uint8_t s = 0; s < kMaxSeats; ++s) {
         Impl::Peer& p = m.peers[s];
         if (s == m.my_seat || !p.present || !p.wants_state) continue;
-        p.wants_state = false;
+        p.wants_state = false, p.state_whole = false;
         joiners.push_back(s);
     }
     m.share_host_frame = 0;
@@ -2975,6 +3224,20 @@ void Session::ask_report(uint64_t frame, const std::string& why) {
     m.log("the game's error just after our join: the host asked for a report of its own (the room's history)");
 }
 
+void Session::ask_fresh_state() {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.want_state || !m.started || m.watch_mode) return; // (a host too: stepped aside, step 7, it asks the authority)
+    const uint8_t a = m.authority();
+    if (a >= kMaxSeats || a == m.my_seat) return;
+    m.want_state = true;
+    m.log("far behind the room while watching: asking " + (m.peers[a].name.empty() ? std::string("the host") : m.peers[a].name) +
+          " for its boards again");
+    Writer w;
+    w.u8(kWantState);
+    m.send_reliable(a, w.out);
+}
+
 void Session::want_board(uint8_t seat, uint64_t frame) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
@@ -2995,11 +3258,81 @@ bool Session::sending() const {
     return false;
 }
 
+bool Session::step_aside(uint64_t frame) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.started || m.watch_mode || m.leaving || m.my_seat == kNoSeat || m.aside_after || (m.late && !m.mine_from)) return false;
+    const Stream& mine = m.streams[m.my_seat];
+    if (mine.known && frame + 1 < mine.next()) return false; // (our inputs past it gone out already: a later frame)
+    m.aside_after = frame, m.stepped = true;
+    m.cabinets[m.my_seat] = Impl::Seat{true, frame + 1, std::nullopt};
+    events::add(events::Kind::idle, 0xFF, m.my_seat, frame + 1);
+    m.log("stepping aside after frame " + std::to_string(frame) + ": this PC too slow for the room");
+    Writer w;
+    w.u8(kAside), w.u64(frame);
+    m.send_all_urgent(w.out);
+    return true;
+}
+
+void Session::send_plan(const std::array<int8_t, kMaxSeats>& delay, const std::array<int8_t, kMaxSeats>& offset) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.started || m.watch_mode || m.authority() != m.my_seat) return;
+    // (the same as in use: sent again as it is, its number kept (a joiner, or a new authority's room, has none yet))
+    const bool same = m.plan_now && m.plan_from == m.my_seat && m.plan_now->delay == delay && m.plan_now->offset == offset;
+    Plan p = same ? *m.plan_now : Plan{};
+    if (!same) p.seq = ++m.plan_sent, p.delay = delay, p.offset = offset;
+    m.plan_now = p, m.plan_from = m.my_seat;
+    if (!same) m.log("the room's timing plan " + std::to_string(p.seq) + " (ours, the authority's): " + m.plan_text(p));
+    Writer w;
+    w.u8(kPlan), w.u32(p.seq);
+    for (uint8_t s = 0; s < kMaxSeats; ++s) w.u8(static_cast<uint8_t>(p.delay[s])), w.u8(static_cast<uint8_t>(p.offset[s]));
+    m.send_all(w.out);
+}
+
+std::optional<Session::Plan> Session::plan() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->plan_now;
+}
+
+bool Session::authority_here() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->started && !impl_->watch_mode && impl_->my_seat != kNoSeat && impl_->authority() == impl_->my_seat;
+}
+
+uint64_t Session::room_signature() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    uint64_t h = m.is_host ? m.my_seat : m.host_seat;
+    for (uint8_t s = 0; s < kMaxSeats; ++s) {
+        const Impl::Seat& c = m.cabinets[s];
+        h = h * 64 + (m.peers[s].present ? 1u : 0u) + (c.open ? 2u : 0u) + (c.until ? 4u : 0u) + (m.peers[s].dropped ? 8u : 0u) +
+            (m.said_bye[s] ? 16u : 0u) + (s == m.my_seat ? 32u : 0u);
+    }
+    return h;
+}
+
+bool Session::stepped_aside() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->stepped;
+}
+
+bool Session::state_asked() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->started && impl_->want_state;
+}
+
 void Session::announce_parting(uint64_t frame) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
+    if (m.my_seat < kMaxSeats && m.streams[m.my_seat].known && m.streams[m.my_seat].next() > frame + 1)
+        m.log("parting after frame " + std::to_string(frame) + ", our inputs sent to " + std::to_string(m.streams[m.my_seat].next() - 1) +
+              " already: the others wait for the drop past it");
+    else
+        m.parting_at = frame;
     Writer w;
-    w.u8(kParting), w.u64(frame);
+    if (m.my_seat < kMaxSeats) m.parting_seen[m.my_seat] = true;
+    w.u8(kParting), w.u64(frame), w.u8(m.parting_at ? 1 : 0);
     m.send_all(w.out);
 }
 
@@ -3295,6 +3628,13 @@ std::array<Session::PeerTiming, kMaxSeats> Session::timing() const {
         if (s == m.my_seat || !m.peers[s].present || m.peers[s].dropped) continue;
         out[s].rtt = m.peers[s].rtt;
         out[s].quiet_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - m.peers[s].heard).count());
+        const uint64_t own = m.peers[s].acks[s];
+        if (own != Impl::kNothingYet && m.peers[s].their_time_at != Clock::time_point{}) {
+            out[s].own = own;
+            out[s].own_age_ms =
+                static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - m.peers[s].their_time_at).count());
+        }
+        out[s].playing = !m.cabinets[s].open;
     }
     return out;
 }
@@ -3328,6 +3668,8 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
                 const uint32_t all = p.state_end - p.state_first;
                 v.joining = SeatView::Joining::receiving;
                 v.progress = all ? static_cast<int>(100 * (all - left) / all) : 0;
+            } else if (p.status.watching) {
+                v.joining = SeatView::Joining::watching, v.progress = 0;
             } else if (p.status.catch_up >= 0) {
                 v.joining = SeatView::Joining::catching_up, v.progress = p.status.catch_up;
             }

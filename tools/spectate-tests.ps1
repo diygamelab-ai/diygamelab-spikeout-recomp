@@ -3,7 +3,7 @@
 # a game alone at 1,300, player 2 joining it at 2,700). The spectator's boards are compared, frame by frame, with
 # the host's (or, after a host change, the new host's): every frame both ran. Exit code 1 if any differs.
 #
-#   tools/spectate-tests.ps1 [-Only before,late,migrate,leave,oneboard,oneboard2]
+#   tools/spectate-tests.ps1 [-Only before,late,migrate,leave,leave-late,oneboard,oneboard2]
 #
 # before: the spectator in the room before the start. late: it comes 15 s into the game (every board's state from
 # the host). migrate: in from the start; the host vanishes at frame 2,500 (as a crash: no goodbye), the other
@@ -32,6 +32,10 @@ $tests = @(
     @('late', 15000, @(), 0, @(), @(0, 1), 4200, @('--pace')), # (at the arcade's pace: unpaced, a fast PC was 3,300 frames in after 15 s, under 1,000 left to compare, 2026-11-24)
     @('migrate', 0, @('--net-vanish-at', '2500'), 1, @(), @(0, 1), 4200, @()),
     @('leave', 0, @('--net-leave-at', '2500'), 1, @(), @(0, 1), 4200, @()),
+    # (leave-late: the host leaves at 2,500 and hosting moves to the player; the spectator comes only then, to the new
+    # host: in the owner's windows, 2026-11-26, it never got the game, dropped "not answering" every few seconds, the
+    # new host taking and sending every board's state each time)
+    @('leave-late', 50000, @('--net-leave-at', '2500'), 1, @(), @(0, 1), 4200, @('--pace')),
     @('oneboard', 0, @(), 0, $oneboard, @(0), 8000, @('--pace', '--press', '1:coin@6100')),
     @('oneboard2', 0, @(), 0, ($oneboard + @('--net-spectate-seat', '1')), @(1), 8000, @('--pace', '--press', '0:coin@6100'))
 )
@@ -47,7 +51,18 @@ foreach ($t in $tests) {
     if ($delay -eq 0) { $procs += & $spect; Start-Sleep -Milliseconds 800 }
     $procs += Start-Process $exe -ArgumentList ($common + $more + @('--frames', "$frames", '--net-join', $game)) -RedirectStandardOutput "$out/$name-1.txt" -RedirectStandardError "$out/$name-1.err" -NoNewWindow -PassThru
     if ($delay -gt 0) { Start-Sleep -Milliseconds $delay; $procs += & $spect }
-    $procs | ForEach-Object { $_.WaitForExit() }
+    # (at most 10 minutes a case: still running then, one stood still: a failure, every process stopped. Waited for without
+    # a limit, a hang held the whole run an hour, saying nothing, 2026-11-29)
+    $until = (Get-Date).AddMinutes(10)
+    $hung = $false
+    foreach ($p in $procs) {
+        $left = [int][Math]::Max(0, ($until - (Get-Date)).TotalMilliseconds)
+        if (-not $p.WaitForExit($left)) { $hung = $true }
+    }
+    if ($hung) {
+        $procs | Where-Object { -not $_.HasExited } | ForEach-Object { $_.Kill() }
+        "$name : FAILED, still running after 10 minutes (stood still: see $out/$name-*.txt)"; $failed++; continue
+    }
 
     $ref = "$out/$name-$against.txt"
     $mine = "$out/$name-s.txt"

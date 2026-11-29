@@ -12,6 +12,8 @@
 #include "one_board.hpp"
 #include "recording.hpp"
 #include "rollback.hpp"
+#include "room_timing.hpp"
+#include "self_spoken.hpp"
 #include "recomp/context.hpp"
 #include "runtime/netboard.hpp"
 #include "runtime/rom.hpp"
@@ -26,8 +28,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,8 +59,9 @@ struct Hashes {
     // exact only in what it sends), then those now settled sent.
     void frame_end(NetPlay& net, const InputTable& inputs, bool rollback, std::size_t boards, std::size_t index, uint64_t frame,
                    std::span<const uint8_t> ram, bool hashed) {
+        net.node_check().own_frame(index, ram, rollback, frame); // (our cabinet out of the team: its packets sent as made)
         if (hashed && frame % kHashEvery == 0) {
-            const uint64_t h = Recording::ram_hash(ram);
+            const uint64_t h = self_spoken::net_hash(ram); // (a node out of the team: its unread bytes left out)
             if (rollback) pending[frame] = h;
             else send(net, index, frame, h);
             ram_dump(index, frame, ram.data(), ram.size());
@@ -97,10 +102,28 @@ inline std::optional<InputTable::Inputs> read_inputs(InputTable& table, std::siz
 // packed and sent off this thread (tools::backup). Due at the end of `frame` (rollback: a settled frame's), taken at
 // the snapshot point (backup_now; a shadow's request too: the backups first).
 inline bool backup_due(NetPlay& net, const backup::Maker& backups, const InputTable& inputs, bool rollback, std::size_t boards,
-                       uint64_t frame) {
+                       std::size_t own, uint64_t frame) {
+    // (tests, BACKUP_LOG=1: backups held up three times their spacing, each condition, every 300 frames)
+    if (static const bool log = std::getenv("BACKUP_LOG") != nullptr;
+        log && frame >= backups.frame() + 3 * backup::kEvery && frame % 300 == 0) {
+        for (std::size_t s = 0; s < boards; ++s)
+            if (!inputs.all_set(frame, s + 1, own)) { // (the first board whose inputs of that frame aren't in)
+                std::printf("backup held up at frame %llu: board %zu's inputs not in\n", static_cast<unsigned long long>(frame), s);
+                break;
+            }
+        std::printf("backup held up at frame %llu (the last at %llu): seated %d, from its seat %d, own base %d, every input in %d, "
+                    "none wrong %d (wrong from %llu)\n",
+                    static_cast<unsigned long long>(frame), static_cast<unsigned long long>(backups.frame()), net.session().seated(),
+                    frame >= net.session().seat_from(), net.own_base != NetPlay::OwnBase::waiting, inputs.all_set(frame, boards, own),
+                    inputs.wrong_from() > frame, static_cast<unsigned long long>(inputs.wrong_from()));
+    }
     return frame >= backups.frame() + backup::kEvery && net.session().seated() && // (a machine still joining sends none)
            frame >= net.session().seat_from() && net.own_base != NetPlay::OwnBase::waiting && // (nor before its seat's first, JoinBases)
-           (!rollback || (inputs.all_set(frame, boards) && inputs.wrong_from() > frame));
+           // (rollback: a settled frame, every other board's inputs of it in, none guessed wrong. This machine's own (`own`)
+           // not waited for: never guessed, and at input delay 0 set only after this, at the frame's end, for the next: a
+           // machine at delay 0 never sent a backup again, and a spectator on one board ran the host's board 3,300 frames on
+           // from its last, 9 s standing still, net-cases g16o, 2026-11-29)
+           (!rollback || (inputs.all_set(frame, boards, own) && inputs.wrong_from() > frame));
 }
 
 struct BackupSent {
@@ -198,19 +221,86 @@ inline std::vector<uint8_t> board_requests(NetPlay& net, std::size_t boards, std
 }
 
 // At the snapshot point: may those seats have this board's state of `frame` now? With rollback only a frame that won't
-// be run again: the inputs it ran on waited for (those up to the frame before: a frame's are set at its end, for the
-// next; the machine that asked sets its own of this frame only once its shadow is loaded); one guessed wrong: asked
-// again (false) and taken when the frame is run again, from the next meeting. Nor while a shadow here waits for a state
-// of a frame before it, come late (`game`, one board here): every board goes back there, this frame run again with that
-// cabinet whole. Leaving: always.
+// be run again: every input it ran on in (those up to the frame before: a frame's are set at its end, for the next; the
+// machine that asked sets its own of this frame only once its shadow is loaded), none wrong. One guessed wrong: asked
+// again and taken when the frame is run again, from the next meeting. Nor while a shadow here waits for a state of a
+// frame before it, come late (`game`, one board here): every board goes back there, this frame run again with that
+// cabinet whole. Leaving: always. Never waited for here (the game's thread).
+// (now: taken now; again: those seats told to ask again (a wrong guess: the frame runs again); later: none known wrong,
+// but some of its inputs not in yet, or packets of a cabinet spoken for here not final yet (tools::NodeCheck,
+// docs/slow-players.md step 5; never final at the frame's own end, its final packets come a trip later): taken now and
+// answered once it settles (later_state, answer_later; taken again if it's run again). Asked again each time, every
+// request stood unanswered while a cabinet was spoken for: "no state of it came", 2026-11-27)
+enum class StateNow { now, again, later };
+inline StateNow board_state_when(NetPlay& net, InputTable& inputs, bool rollback, std::size_t boards, std::size_t index, uint64_t frame,
+                                 const std::vector<uint8_t>& seats, bool parting, const one_board::Game* game) {
+    if (rollback && !parting && frame) {
+        if (inputs.wrong_from() < frame || (game && game->late_before(frame))) {
+            for (const uint8_t seat : seats) net.board_request_again(seat, frame);
+            return StateNow::again;
+        }
+        // (inputs not all in yet, none known wrong: taken now, sent once that frame settles (later_state, answer_later),
+        // taken again should it be run again. Was waited for here, the game's thread standing until every machine's inputs
+        // of it had come: a slow player's 0.64 s, the whole room held, net-cases g18o, 2026-11-29)
+        if (!inputs.all_set(frame - 1, boards, index) || inputs.packets_unconfirmed_through(frame)) return StateNow::later;
+    }
+    return StateNow::now;
+}
 inline bool board_state_now(NetPlay& net, InputTable& inputs, bool rollback, std::size_t boards, std::size_t index, uint64_t frame,
                             const std::vector<uint8_t>& seats, bool parting, const one_board::Game* game) {
-    if (rollback && !parting && frame &&
-        (!inputs.wait_all(frame - 1, boards, index) || inputs.wrong_from() < frame || (game && game->late_before(frame)))) {
-        for (const uint8_t seat : seats) net.board_request_again(seat, frame);
-        return false;
+    return board_state_when(net, inputs, rollback, boards, index, frame, seats, parting, game) == StateNow::now;
+}
+
+// A state asked for, its frame not final yet (StateNow::later): this board's state taken now, at that frame's end, as
+// board_whole takes it (its walk, its packet counts), kept; taken again each time that frame is run again (rollback:
+// later_state_again); sent once the frame settles (answer_later). (Rollback's own copy of the frame isn't a board's state:
+// one board's rollback walk puts the made cabinets' network boards before it: loaded as one, "not this board's buffers",
+// net-cases g15o, 2026-11-27)
+inline void later_state(NetPlay& net, uint64_t frame, const std::vector<uint8_t>& seats, m3::LinkRing* ring, std::size_t index,
+                        const std::function<void(m3::State&)>& walk, const char* tag) {
+    NetPlay::LaterState& l = net.later_states[frame];
+    for (const uint8_t s : seats)
+        if (std::find(l.seats.begin(), l.seats.end(), s) == l.seats.end()) l.seats.push_back(s);
+    m3::State st;
+    walk(st);
+    l.state = std::move(st.data());
+    l.taken = ring ? ring->taken(index) : 0, l.sent = ring ? ring->sent(index) : 0;
+    if (ring) ring->abandon_cut(index); // (one board's state alone: no cut under way)
+    std::printf("%s: this board's state at frame %llu: sent once that frame is final here (a cabinet spoken for)\n", tag,
+                static_cast<unsigned long long>(frame));
+}
+// (each frame, at its snapshot point: a frame whose state is kept for later, run again (rollback): its state taken anew)
+inline bool later_state_again(const NetPlay& net, uint64_t frame) { return net.later_states.count(frame) != 0; }
+// At each frame's end on this board's thread: the states kept (later_state) whose frames have settled, sent; one waiting
+// kLaterGiveUp frames: those seats told to ask again.
+inline constexpr uint64_t kLaterGiveUp = 900;
+inline void answer_later(NetPlay& net, rollback::Linked* rb, uint64_t now, const char* tag) {
+    for (auto it = net.later_states.begin(); it != net.later_states.end();) {
+        const uint64_t frame = it->first;
+        NetPlay::LaterState& l = it->second;
+        if (frame >= now) { // (its frame being run (again): not before it ends)
+            ++it;
+            continue;
+        }
+        const bool settled = rb && rb->settled(frame);
+        if (!settled && now < frame + kLaterGiveUp) {
+            ++it;
+            continue;
+        }
+        if (!settled) {
+            std::printf("%s: this board's state at frame %llu: not final in time: asked again\n", tag, static_cast<unsigned long long>(frame));
+            for (const uint8_t seat : l.seats) net.board_request_again(seat, frame);
+            it = net.later_states.erase(it);
+            continue;
+        }
+        const std::vector<uint8_t> packed = one_board::pack_remote(l.taken, l.sent, ::net::compress(l.state));
+        for (const uint8_t seat : l.seats) {
+            std::printf("%s: this board's state at frame %llu to seat %u, now final (at frame %llu; %zu KB packed)\n", tag,
+                        static_cast<unsigned long long>(frame), seat + 1u, static_cast<unsigned long long>(now), packed.size() / 1024);
+            net.session().send_board(seat, frame, packed);
+        }
+        it = net.later_states.erase(it);
     }
-    return true;
 }
 
 // Then: as its backup of this frame (backup_now first: the pages written since the last one, sent to every machine off
@@ -219,6 +309,21 @@ inline void board_by_backup(NetPlay& net, uint64_t frame, const std::vector<uint
     std::printf("%s: this board's state at frame %llu to %zu seat(s): its backup\n", tag, static_cast<unsigned long long>(frame),
                 seats.size());
     net.send_board_after_backups(frame, one_board::pack_remote(0, 0, {}), seats);
+}
+
+// The seats asking for this board's state, split as backup_now sends: those that get its backups (answered "my
+// backup of that frame") and those that don't, a seat still joining or one stepped aside (step 7) or an open one
+// (answered with the whole state). Answered "my backup" too, a machine stepped aside waited for good: the answer queued
+// behind a backup never sent to a joiner (2026-11-26, the owner's windows: the host left, a one-board PC stepped
+// aside, its shadow of the new host's board stood 78 s).
+inline std::pair<std::vector<uint8_t>, std::vector<uint8_t>> backup_or_whole(NetPlay& net, const std::vector<uint8_t>& seats) {
+    std::vector<uint8_t> by_backup, whole;
+    const auto views = net.session().seats();
+    for (const uint8_t s : seats) {
+        const bool open = s < views.size() && views[s].state == ::net::Session::SeatView::State::open;
+        (net.session().joining(s) || open ? whole : by_backup).push_back(s);
+    }
+    return {by_backup, whole};
 }
 
 // ... or (leaving, or no backups) the whole state, sent at once.
@@ -412,8 +517,8 @@ struct SeatNews {
 // Every board's state for a player joining or a spectator (or a machine out of step), at the end of a frame every board
 // is yet to finish: `capture_frame` (the linked boards'; 0: none under way). With rollback, a frame whose inputs are all
 // in already, so taking it waits for none (the host's game held 0.1-0.15 s for a far player's at each join); until then
-// (`armed`) the game a little slower (pace), the far players' inputs coming up; after 2 s (one stalled) at the next
-// frame, as before. One board here (`alone`, from the hand-over): every other board runs whole first (a shadow from its
+// (`armed`) the game a little slower (pace), the far players' inputs coming up (a player gone quiet: until its drop sets
+// them). One board here (`alone`, from the hand-over): every other board runs whole first (a shadow from its
 // machine's real board, asked for: Game::want_whole), then saved; a board whose player went without a parting can't be.
 struct Capture {
     std::atomic<bool>& armed; // (read by the pacing too)
@@ -434,9 +539,14 @@ struct Capture {
         };
         // (every other player's inputs here past the frame to be taken (players only: the empty cabinets are filled
         // with ours, the authority's): taking it then waits for none)
-        if (armed && capture_frame == 0 &&
-            (players_inputs_past(net.session(), index, frame + 2) ||
-             std::chrono::steady_clock::now() - armed_at > std::chrono::seconds(2))) {
+        // (no giving up after a while: taken then, its frame's inputs were waited for all the same (capture_now), the
+        // game's thread standing: a player vanished as another joined, 0.74 s until the drop, net-cases g6vo, 2026-11-29.
+        // A player gone quiet is dropped in 3 s, its inputs then set (none): the joiner waits that long, the room doesn't)
+        // (every player keeping up: its inputs here to the next frame, so the frame two on comes in the frame's time at
+        // most. Past frame + 2 asked too much of a player in step with us (delay 0, no rollback: it never runs ahead of
+        // our frames): an out-of-step window's state never taken, net-window-cases w4p, 2026-11-29. A player gone quiet
+        // still never keeps up: not waited for)
+        if (armed && capture_frame == 0 && players_inputs_past(net.session(), index, frame + 1)) {
             capture_frame = frame + 2;
             armed = false;
         }
@@ -507,8 +617,17 @@ public:
     // A board's frame done, `ran_ms` from the end of its last frame's waits for inputs to here.
     void frame_end(std::size_t board, double ran_ms) {
         if (board >= kBoards) return;
-        work_us_[board] += static_cast<uint64_t>(std::max(0.0, ran_ms - waits_[board]) * 1000);
+        const double work = std::max(0.0, ran_ms - waits_[board]);
+        work_us_[board] += static_cast<uint64_t>(work * 1000);
+        last_ms_[board] = work;
         waits_[board] = 0;
+    }
+    // A board's own work in its last frame (ms): SlowPlay's measure, the same as this one's.
+    double last_work_ms(std::size_t board) const { return board < kBoards ? last_ms_[board].load() : 0.0; }
+    double busiest_last_ms() const {
+        double most = 0;
+        for (const auto& ms : last_ms_) most = std::max(most, ms.load());
+        return most;
     }
     // The shown board's frame end. `switched`: one board set up; `timed`: a frame to count (one board: the others on
     // side runs; every board: one board not asked for yet); `skip`: running free or catching up. `ms` (out): the
@@ -541,6 +660,23 @@ public:
         return ms <= limit || ms < 0.95 * every_ms_ ? Verdict::kept : Verdict::every_board_again;
     }
     double every_board_ms() const { return every_ms_; }
+    // (Auto can still go to one board: not switched yet, nor decided for good: SlowPlay waits for that first)
+    bool may_switch() const { return !decided_ && every_ms_ == 0; }
+    // Step 3 of docs/slow-players.md: a joiner on every board whose catch-up (drawing nothing, `speed` the game's = 1)
+    // was under CatchUp::kEveryBoardSpeed goes to one board at its seat, not after 900 frames of play too slow. Every
+    // board's time a frame guessed from that speed (playing ~1.5x the work of catching up: kPlayCost), for the one-board
+    // verdict. True: one board wanted now (said in the log).
+    // (kPlayCost: docs/slow-players.md step 1, every board on the window's game thread: 12.3 ms of logic and the rest,
+    // 5.1 ms drawing on the whole PC; 10.2 and 7.2 held to 2 cores: drawing adds 0.4-0.7 of the rest)
+    static constexpr double kPlayCost = 1.5;
+    bool slow_catch_up(double speed, double every_board_speed, const char* tag) {
+        if (decided_ || every_ms_ > 0 || speed <= 0 || speed >= every_board_speed) return false;
+        const double budget = 1000.0 / recomp::FrameTiming::kRefreshHz;
+        every_ms_ = budget * kPlayCost / speed;
+        std::printf("%s: caught up at %.2fx the game's speed here (under %.1fx): too slow to play every board (about %.1f ms "
+                    "a frame); one board from now\n", tag, speed, every_board_speed, every_ms_);
+        return true;
+    }
 
 private:
     void restart() {
@@ -550,10 +686,351 @@ private:
     std::array<double, kBoards> waits_{};                 // (each board's own thread's)
     std::array<std::atomic<uint64_t>, kBoards> work_us_{}; // (each board's own work so far, microseconds)
     std::array<uint64_t, kBoards> work_from_{};
+    std::array<std::atomic<double>, kBoards> last_ms_{};
     uint64_t frames_ = 0, from_ = 0;
     double every_ms_ = 0;
     bool started_ = false, decided_ = false;
 };
+// A player in play too slow for the room (docs/slow-players.md, step 7), the last step after frame skip (the window's
+// drawing, tools/frame_skip.hpp) and one board (Auto): over kSeconds (at least kFrames frames: a slow PC runs fewer), this PC's own time a frame (its run,
+// waits for the others' inputs not counted: `ran_ms`, the shown board's, every board here in turns) over kSlow of a
+// frame's time, and the room held meanwhile (the furthest other player's game, NetPlay::room_frame, moving under
+// kHeld of the game's speed: they wait for us). Both: this machine steps aside (Session::step_aside) and watches until
+// it keeps up, its seat kept. Not while Auto can still go to one board (`board_left`), nor in kSettle seconds after
+// taking a seat (its own catch-up's measure said it keeps up then). The window and gamerun the same.
+class SlowPlay {
+public:
+    static constexpr uint64_t kFrames = 60;    // (frames at least in a measure)
+    static constexpr double kSeconds = 5;     // (a measure: by time, not 300 frames: at 0.4x those took 13 s, the room held all that time)
+    static constexpr double kSlow = 1.05, kHeld = 0.95, kSettle = 20;
+
+    // The shown board's frame end, playing (seated, not catching up, not a spectator; else `playing` false: started
+    // afresh). True: step aside now (said in the log, with the numbers).
+    // `room_sig`: the room as it is (Session::room_signature: the host, each seat's state): a measure the room changed
+    // in is let go (a player leaving or dropped, a host change, a joiner taking a seat: the room pauses for those, and
+    // this machine takes on boards, which isn't this PC being slow). Stepping aside wants kMeasures slow measures in a
+    // row, and a measure with a frame over kSpike frames' time in it is let go too (a state loaded, a shadow set up).
+    // (2026-11-26, the owner's windows: the host closed its window, the room paused 2.6 s for its drop, and one PC
+    // stepped aside on that measure alone, then hung waiting as a watcher)
+    bool frame_end(uint64_t frame, bool playing, double ran_ms, std::optional<uint64_t> room, bool board_left, uint64_t room_sig,
+                   const char* tag) {
+        const auto now = std::chrono::steady_clock::now();
+        const double budget = 1000.0 / recomp::FrameTiming::kRefreshHz;
+        if (!playing) {
+            count_ = 0, slow_ = 0, seated_at_ = {};
+            return false;
+        }
+        if (seated_at_ == std::chrono::steady_clock::time_point{}) seated_at_ = now;
+        if (room_sig != sig_) sig_ = room_sig, count_ = 0, slow_ = 0, changed_at_ = now; // (the room changed: afresh)
+        // (one-off work under way here (a gone player's board run on from its backup: 10 s at 0.3x the game's speed, a
+        // false step aside, net-cases g20o, 2026-11-28): as a room change, the measures over it let go)
+        if (one_off_.load() > 0) count_ = 0, slow_ = 0, changed_at_ = now;
+        if (board_left || !room || std::chrono::duration<double>(now - seated_at_).count() < kSettle ||
+            std::chrono::duration<double>(now - changed_at_).count() < kSeconds) {
+            count_ = 0;
+            return false;
+        }
+        if (count_ == 0) ran_ = 0, room_from_ = *room, at_ = now, spike_ = false;
+        ran_ += ran_ms;
+        spike_ = spike_ || ran_ms > kSpike * budget;
+        if (++count_ < kFrames || std::chrono::duration<double>(now - at_).count() < kSeconds) return false;
+        const double secs = std::chrono::duration<double>(now - at_).count();
+        const double ms = ran_ / static_cast<double>(count_);
+        const double room_speed = secs > 0 && *room > room_from_ ? static_cast<double>(*room - room_from_) / secs / recomp::FrameTiming::kRefreshHz : 0.0;
+        count_ = 0;
+        if (spike_) return false; // (not counted either way)
+        if (ms <= kSlow * budget || room_speed >= kHeld) {
+            slow_ = 0;
+            return false;
+        }
+        if (++slow_ < kMeasures) return false;
+        slow_ = 0;
+        std::printf("%s: this PC takes %.1f ms a frame (a frame is %.1f) and the room ran at %.2fx the game's speed, %d measures of "
+                    "%.1f s in a row, at frame %llu: too slow for the room, stepping aside\n",
+                    tag, ms, budget, room_speed, kMeasures, secs, static_cast<unsigned long long>(frame));
+        return true;
+    }
+    static constexpr int kMeasures = 2;
+    static constexpr double kSpike = 10; // (frames' time)
+    // One-off work under way (any thread): while one lives, no measure counts (frame_end).
+    struct OneOff {
+        OneOff() { ++one_off_; }
+        ~OneOff() { --one_off_; }
+        OneOff(const OneOff&) = delete;
+        OneOff& operator=(const OneOff&) = delete;
+    };
+
+private:
+    static inline std::atomic<int> one_off_{0};
+    uint64_t count_ = 0, room_from_ = 0, sig_ = 0;
+    int slow_ = 0;
+    bool spike_ = false;
+    double ran_ = 0;
+    std::chrono::steady_clock::time_point at_{}, seated_at_{}, changed_at_{};
+};
+
+// The room timing plan (docs/room-timing.md, tools/room_timing.hpp), the window's and gamerun's the same, once a second
+// in play (with the input delay on Auto):
+// - this machine's rollback room: rollback's window (0 without rollback), in its status (Session::Status::room); each
+//   other seat's jitter here (Status::jitter), measured all the time in play.
+// - the authority: every kEvery seconds the room's plan from every playing seat's status (round trips, rooms, jitter), sent
+//   (Session::send_plan) once a new one has come out the same twice and costs kBetter less than the one in use (or
+//   that one no longer fits); the one in use sent again every kResend seconds (joiners, a new authority's room).
+// - every machine: its input delay moved a frame a second toward the plan's (returned); its offset used by
+//   NetPlay::lead and room_frame (time sync aims for it).
+// No plan yet (the room's first seconds, a joiner's): -1, the starting delay stands (DelayTuner::base); the first plan, and a
+// new one when the players change, sent at once.
+class RoomPlanner {
+public:
+    static constexpr int kEvery = 2, kResend = 5, kReach = 2;
+    static constexpr int kFloorStart = 1, kFloorMost = 3, kFloorLook = 5, kFloorCalm = 30;
+    static constexpr double kStutters = 1.0;
+    static constexpr double kJitterStep = 2.0;
+    static constexpr double kBetter = 0.05, kSlack = 8.0; // (kSlack: ms of a frame an input may come late unnoticed)
+
+    // A second's step. `work_ms`: this machine's own time a frame lately (its run, waits off), `window`: rollback's
+    // frames (0: none), `catches`, `late`: this second's catch-ups after going back, and those longer than a frame. Returns the delay to use (-1: none planned).
+    int64_t step(NetPlay& net, std::size_t me, std::size_t boards, uint64_t window, uint64_t late, uint64_t have, const char* tag) {
+        ++seconds_;
+        // (this machine's room: as far back as rollback keeps (its window), 0 without rollback. Not measured from its
+        // spare time: that swings second by second, and on a loaded PC came out 1 frame, which put the near players on
+        // delay (2026-11-26); a PC too slow for its guessing is the slow-player steps' (frame skip, one board, stepping
+        // aside), which act on it alone. The owner's choice for now: measured again once tried on separate PCs)
+        room_ = static_cast<int>(std::min<uint64_t>(window, RoomTiming::kWindow));
+        // This machine's delay floor (Status::floor; the plan never puts its delay under it): a re-run here is every
+        // cabinet's whole board, so a wrong guess is dear. With 0 delay everywhere every press of another player was
+        // guessed and re-run, catch-ups 32 ms on average, the owner's windows stuttering at each press (2026-11-26; a
+        // close player's frame of delay halved the stutters, measured 2026-11-11). From kFloorStart; a frame more while
+        // its catch-ups longer than a frame (`late`) come kStutters a second or more over kFloorLook seconds (up to
+        // kFloorMost), a frame less after kFloorCalm calm seconds. 0 without rollback (there inputs are waited for).
+        if (room_ == 0) {
+            floor_ = 0;
+        } else {
+            if (!floor_started_) floor_started_ = true, floor_ = kFloorStart, floor_moved_ = seconds_;
+            stutters_.push_back(late);
+            while (stutters_.size() > static_cast<std::size_t>(kFloorCalm)) stutters_.pop_front();
+            const auto rate = [&](int n) {
+                const std::size_t k = std::min<std::size_t>(stutters_.size(), static_cast<std::size_t>(n));
+                uint64_t sum = 0;
+                for (std::size_t i = stutters_.size() - k; i < stutters_.size(); ++i) sum += stutters_[i];
+                return k ? static_cast<double>(sum) / static_cast<double>(k) : 0.0;
+            };
+            if (floor_ < kFloorMost && seconds_ >= floor_moved_ + kFloorLook && rate(kFloorLook) >= kStutters) {
+                ++floor_, floor_moved_ = seconds_;
+                std::printf("%s: delay floor %d (re-runs stuttering %.1f times a second)\n", tag, floor_, rate(kFloorLook));
+            } else if (floor_ > 0 && seconds_ >= floor_moved_ + kFloorCalm && rate(kFloorCalm) < kStutters / 4) {
+                --floor_, floor_moved_ = seconds_;
+                std::printf("%s: delay floor %d (calm for %d s)\n", tag, floor_, kFloorCalm);
+            }
+        }
+        // (measured all the time in play: the jitter is the same whatever the plan and time sync are doing)
+        auto& session = net.session();
+        net.set_measuring(session.seated() && !session.stepped_aside());
+        static const bool debug = std::getenv("ROOM_PLAN_DEBUG") != nullptr;
+        if (debug && seconds_ % 5 == 0) {
+            std::printf("%s: room plan: room %d, delay %llu;", tag, room_, static_cast<unsigned long long>(have));
+            for (std::size_t s = 0; s < boards && s < ::net::kMaxSeats; ++s) {
+                if (s == me) continue;
+                const auto st = net.lateness_stats(s);
+                std::printf(" seat %zu late n %d p5 %d p50 %d p95 %d;", s + 1, st[0], st[1], st[2], st[3]);
+            }
+            std::printf("\n");
+        }
+        // (the authority: the plan)
+        if (session.authority_here() && seconds_ % kEvery == 0) plan_here(net, me, boards, tag);
+        const auto plan = session.plan();
+        if (!plan || me >= ::net::kMaxSeats) return -1;
+        const int64_t want = std::max<int64_t>(0, plan->delay[me]);
+        return want > static_cast<int64_t>(have) ? static_cast<int64_t>(have) + 1 : want < static_cast<int64_t>(have) ? static_cast<int64_t>(have) - 1 : want;
+    }
+    // This machine's rollback room as measured (for its status).
+    int room() const { return room_; }
+    // And its delay floor (for its status: the plan's least delay for it)
+    int floor() const { return floor_; }
+    // For a network game's report (the window's game stats; no names, no addresses): the plans this game had, the one
+    // in use at the end (each seat's delay and offset), and each other seat's lateness here (samples, median, 95th
+    // percentile, jitter): real players' lines, to tune the plan from (the owner, 2026-11-26).
+    std::string report_json(NetPlay& net, std::size_t me, std::size_t boards) const {
+        const auto plan = net.session().plan();
+        std::string j = "{\"plans\":" + std::to_string(plan ? plan->seq : 0) + ",\"room\":" + std::to_string(room_);
+        j += ",\"delay\":[", j.reserve(256);
+        for (std::size_t s = 0; s < boards && s < ::net::kMaxSeats; ++s) j += (s ? "," : "") + std::to_string(plan ? plan->delay[s] : -1);
+        j += "],\"ahead\":[";
+        for (std::size_t s = 0; s < boards && s < ::net::kMaxSeats; ++s) j += (s ? "," : "") + std::to_string(plan ? plan->offset[s] : 0);
+        j += "],\"late_ms\":[";
+        for (std::size_t s = 0; s < boards && s < ::net::kMaxSeats; ++s) {
+            const auto st = net.lateness_stats(s); // (samples, 5th, 50th, 95th)
+            j += std::string(s ? "," : "") + (s == me || st[0] == 0 ? "null"
+                                                                    : "{\"n\":" + std::to_string(st[0]) + ",\"p50\":" + std::to_string(st[2]) +
+                                                                          ",\"p95\":" + std::to_string(st[3]) + "}");
+        }
+        return j + "]}";
+    }
+    // Each seat's jitter here, ms (for its status: the margin the authority adds to that way; none: not measured yet)
+    static std::array<int16_t, ::net::kMaxSeats> jitter(const NetPlay& net, std::size_t me) {
+        std::array<int16_t, ::net::kMaxSeats> out;
+        out.fill(::net::Session::Status::kNoJitter);
+        for (std::size_t s = 0; s < out.size(); ++s)
+            if (s != me)
+                if (const auto j = net.jitter_ms(s)) out[s] = static_cast<int16_t>(std::clamp(*j, 0, 3000));
+        return out;
+    }
+    // Not in play (catching up, watching): nothing measured meanwhile
+    static void pause(NetPlay& net) { net.set_measuring(false); }
+
+private:
+    // The authority's part, every kEvery seconds: the room as it is (taken here, cheap), solved on a thread of its own
+    // (~15 ms: never on the game's or the window's thread), its answer acted on at the next turn.
+    void plan_here(NetPlay& net, std::size_t me, std::size_t boards, const char* tag) {
+        auto& session = net.session();
+        if (job_.valid() && job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) decide(session, job_.get(), tag);
+        if (job_.valid()) return; // (still solving the last)
+        Job j;
+        if (!room_now(net, me, boards, j)) return;
+        j.reach = j.now && j.room.in == planned_in_ ? kReach : 0; // (the players the same: a step at a time)
+        job_ = std::async(std::launch::async, [j]() mutable {
+            j.best = RoomTiming::solve(j.room, j.now ? &j.was : nullptr, j.reach);
+            return j;
+        });
+    }
+    struct Job {
+        RoomTiming::Room room;
+        RoomTiming::Plan was, best;
+        std::optional<::net::Session::Plan> now;
+        bool jitter = false; // (a jitter margin measured on every way)
+        int reach = 0;       // (no machine moved further than this from the plan in use: RoomTiming::solve)
+    };
+    // The room for the plan: who plays, how far back each can guess, and each way's frames: half the round trip, less
+    // kSlack, plus that way's jitter (Status::jitter: how much later than usual its late buttons come, measured where
+    // they arrive). Half the round trip is exact for how late buttons come on average, whatever the line's two ways:
+    // time sync goes by the same half, so the games sit apart by just what makes up the difference (worked out
+    // 2026-11-26: a way measured as it really is, its lateness minus how far apart the games run, comes back to half
+    // the round trip; a correction from raw lateness only chased the plan's own moves, the near players' delays rose to
+    // 5-9). What the average hides is the jitter: Wi-Fi's, a busy line's; it is the same whatever the plan.
+    bool room_now(NetPlay& net, std::size_t me, std::size_t boards, Job& j) {
+        auto& session = net.session();
+        using State = ::net::Session::SeatView::State;
+        const auto seats = session.seats();
+        RoomTiming::Room& r = j.room;
+        r.seats = std::min<std::size_t>(boards, RoomTiming::kSeats);
+        const std::size_t n = std::min<std::size_t>(r.seats, RoomTiming::kSeats); // (as r.seats: the bound the compiler can see)
+        const auto mine = session.round_trips();
+        const auto mine_jitter = jitter(net, me);
+        std::array<std::array<int, RoomTiming::kSeats>, RoomTiming::kSeats> trip{}, jit{};
+        for (auto& row : trip) row.fill(-1);
+        for (auto& row : jit) row.fill(::net::Session::Status::kNoJitter);
+        for (std::size_t s = 0; s < n && s < seats.size(); ++s) {
+            const auto& v = seats[s];
+            const bool playing = s == me || (v.state == State::playing && v.status.room >= 0);
+            if (!playing || (s != me && v.joining != ::net::Session::SeatView::Joining::none)) continue;
+            r.in[s] = true;
+            r.room[s] = s == me ? room_ : v.status.room;
+            r.floor[s] = s == me ? floor_ : std::max<int>(0, v.status.floor);
+            for (std::size_t k = 0; k < n; ++k) {
+                trip[s][k] = s == me ? (k < mine.size() ? mine[k] : -1) : v.status.trips[k];
+                jit[s][k] = s == me ? mine_jitter[k] : v.status.jitter[k]; // (seat k's buttons' jitter at s)
+            }
+        }
+        j.now = session.plan();
+        if (j.now) for (std::size_t s = 0; s < RoomTiming::kSeats; ++s) j.was.delay[s] = j.now->delay[s], j.was.offset[s] = j.now->offset[s];
+        constexpr double kFrameMs = 1000.0 / recomp::FrameTiming::kRefreshHz;
+        j.jitter = true;
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t k = 0; k < n; ++k) {
+                if (i == k || !r.in[i] || !r.in[k]) continue;
+                const int a = trip[i][k], b = trip[k][i];
+                const int ms = a >= 0 && b >= 0 ? (a + b) / 2 : std::max(a, b);
+                if (ms < 0) return false; // (a pair not measured yet: no plan this time)
+                const int jm = jit[k][i]; // (i's buttons at k)
+                if (jm == ::net::Session::Status::kNoJitter) j.jitter = false;
+                r.t[i][k] = std::max(0.0, (ms / 2.0 - kSlack) / kFrameMs);
+                // (kept inside the window only; the margin in use moved only when the measure differs by over kJitterStep frames:
+                // on one PC four games sharing its CPU read 100-180 ms on every way, swinging, and the far player's delay went
+                // 2 to 13 frames, the plan changing every few seconds, 2026-11-26)
+                double& used = jitter_used_[i][k];
+                if (jm != ::net::Session::Status::kNoJitter) {
+                    const double now = std::max(0, jm) / kFrameMs;
+                    if (used < 0 || std::abs(now - used) > kJitterStep) used = now;
+                }
+                // (measured, reported, not planned from yet: the owner's choice, 2026-11-26, until real players' reports and the
+                // internet tests show what it really is: on one PC, four windows read huge jitter on every way and the plan gave
+                // everyone 5-15 frames of delay (net-window-matrix auto x4: 2 frames a second at worst). ROOM_PLAN_JITTER=1 plans
+                // from it, for tests)
+                static const bool use_jitter = std::getenv("ROOM_PLAN_JITTER") != nullptr;
+                r.jitter[i][k] = use_jitter ? std::max(0.0, used) : 0.0;
+            }
+        if (std::getenv("ROOM_PLAN_DEBUG")) {
+            std::printf("room plan table:");
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t k = 0; k < n; ++k)
+                    if (i != k && r.in[i] && r.in[k]) std::printf(" %zu>%zu %.1f+%.1f (trip %d jitter %d)", i + 1, k + 1, r.t[i][k], r.jitter[i][k], trip[i][k], jit[k][i]);
+            for (std::size_t i = 0; i < n; ++i)
+                if (r.in[i]) std::printf("; room %zu: %d", i + 1, r.room[i]);
+            std::printf("\n");
+        }
+        return true;
+    }
+    void decide(::net::Session& session, const Job& j, const char* tag) {
+        const RoomTiming::Plan& best = j.best;
+        if (!best.ok()) return;
+        const auto now = session.plan();
+        if (now != j.now) return; // (a plan sent meanwhile: this one was for the last; the next turn's is for it)
+        const double cost_now = now ? RoomTiming::cost(j.room, j.was) : std::numeric_limits<double>::infinity();
+        std::array<int8_t, ::net::kMaxSeats> d{}, o{};
+        for (std::size_t s = 0; s < RoomTiming::kSeats; ++s) d[s] = static_cast<int8_t>(best.delay[s]), o[s] = static_cast<int8_t>(best.offset[s]);
+        const bool differs = !now || now->delay != d || now->offset != o;
+        const char* from = j.jitter ? "round trips, jitter measured" : "round trips";
+        // (no plan yet, or the room's players changed (a joiner, one gone): sent at once, no second look; a joiner's first
+        // seconds on the starting delay only)
+        if (!now || j.room.in != planned_in_) {
+            if (differs) std::printf("%s: the room's timing plan: cost %.2f (%s; %s)\n", tag, best.cost, from, now ? "the players changed" : "the first");
+            session.send_plan(d, o);
+            planned_in_ = j.room.in, candidate_.reset(), resent_ = seconds_;
+            return;
+        }
+        if (differs && best.cost < cost_now - kBetter) {
+            if (candidate_ && candidate_->first == d && candidate_->second == o) {
+                std::printf("%s: the room's timing plan: cost %.2f, was %.2f (%s)\n", tag, best.cost, cost_now, from);
+                session.send_plan(d, o);
+                candidate_.reset(), resent_ = seconds_;
+            } else {
+                candidate_ = std::make_pair(d, o); // (the same next time: then sent)
+            }
+            return;
+        }
+        candidate_.reset();
+        if (now && seconds_ >= resent_ + kResend) session.send_plan(now->delay, now->offset), resent_ = seconds_;
+    }
+
+    uint64_t seconds_ = 0, resent_ = 0;
+    int floor_ = 0;
+    bool floor_started_ = false;
+    uint64_t floor_moved_ = 0;
+    std::deque<uint64_t> stutters_; // (catch-ups longer than a frame, each second)
+    std::future<Job> job_; // (the authority's plan being solved)
+    int room_ = 0;
+    std::array<bool, RoomTiming::kSeats> planned_in_{}; // (the players the last plan sent was for)
+    std::array<std::array<double, RoomTiming::kSeats>, RoomTiming::kSeats> jitter_used_ = [] {
+        std::array<std::array<double, RoomTiming::kSeats>, RoomTiming::kSeats> a{};
+        for (auto& row : a) row.fill(-1);
+        return a;
+    }(); // (each way's jitter margin in use, frames; -1: none yet)
+    std::optional<std::pair<std::array<int8_t, ::net::kMaxSeats>, std::array<int8_t, ::net::kMaxSeats>>> candidate_;
+};
+
+// (tests: SPIKEOUT_TEST_PLAY_MS=FROM:MS[:UNTIL], each frame from FROM (to UNTIL) MS longer here: a PC slowed in play
+// (busy, hot), for step 7; the window's shown board and gamerun's own, before Auto's and SlowPlay's measure)
+inline void test_slow_play(uint64_t frame) {
+    static const auto spec = [] {
+        std::array<uint64_t, 3> v{~0ull, 0, ~0ull};
+        if (const char* s = std::getenv("SPIKEOUT_TEST_PLAY_MS"))
+            std::sscanf(s, "%llu:%llu:%llu", reinterpret_cast<unsigned long long*>(&v[0]), reinterpret_cast<unsigned long long*>(&v[1]),
+                        reinterpret_cast<unsigned long long*>(&v[2]));
+        return v;
+    }();
+    if (frame >= spec[0] && frame < spec[2] && spec[1] > 0) std::this_thread::sleep_for(std::chrono::milliseconds(spec[1]));
+}
+
 // (what Auto decided, in the log: the same words from the window and gamerun)
 inline void auto_board_said(AutoBoard::Verdict v, double ms, double every_ms, const char* tag) {
     const double budget = 1000.0 / recomp::FrameTiming::kRefreshHz;
@@ -649,8 +1126,13 @@ struct CatchUp {
         static const int test_catchup_ms = std::getenv("SPIKEOUT_TEST_CATCHUP_MS") ? std::atoi(std::getenv("SPIKEOUT_TEST_CATCHUP_MS")) : 0;
         if (test_catchup_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_catchup_ms));
         const auto now = std::chrono::steady_clock::now();
+        // (this PC's own speed: the frames that had the next frames' inputs here already, so none waited for the wire)
+        if (from && last_end != std::chrono::steady_clock::time_point{} && last_free)
+            work_s += std::chrono::duration<double>(now - last_end).count(), ++work_frames;
+        last_end = now, last_free = frame + 2 < least && least != ~0ull;
         if (!from) { // (how long it takes: from the first frame run here to the others)
             from = frame, at = now, start_behind = behind, said_waiting = false;
+            work_s = 0, work_frames = 0;
             said_at = now, said_frame = frame, stuck_said = false, waiting = "";
             JoinLog::get().started();
             std::printf("%s: catching up from frame %llu, the others at %llu, as %s %zu\n", tag, static_cast<unsigned long long>(frame),
@@ -670,7 +1152,7 @@ struct CatchUp {
                           static_cast<unsigned long long>(behind), rate, secs, rate / recomp::FrameTiming::kRefreshHz,
                           waiting.empty() ? "nothing yet" : waiting.c_str());
             std::printf("%s: still catching up %s\n", tag, line);
-            if (so_far >= kStuckSeconds && !stuck_said) {
+            if (so_far >= kStuckSeconds && !stuck_said && !watching) { // (watching: on purpose, not stuck)
                 stuck_said = true;
                 if (on_stuck) on_stuck(std::string("catching up ") + line, frame);
             }
@@ -693,7 +1175,17 @@ struct CatchUp {
             return false;
         }
         take_at = 0, take_frame = 0, take_rate = 0;
-        if (!running) running = true, run_from = frame, run_at = now; // (its speed: from the first frame it could run)
+        if (!running) running = true, run_from = frame, run_at = now, samples.clear(); // (its speed: from the first frame it could run)
+        // A player, the room's frame known (the players' own datagrams: NetPlay::room_frame): judged against where the
+        // room really is (docs/slow-players.md, step 2; it replaces the rules below, fix A's 1 s and 30 frames among
+        // them, which judged by the inputs received: those come seconds late while the backlog pours in, so a joiner
+        // gaining on the room looked like it was falling behind, and a slow room's furthest input was never reached).
+        if (!spectating) {
+            if (const auto room = net.room_frame(me)) return by_room(net, *room, least, frame, now, so_far, tag);
+            // (watching, the room's frame not to be had a moment (nobody heard from for a second): watching on, never
+            // the old rules' "taken anyway", which took the cabinet 37 s into a watch, 2026-11-25)
+            if (watching) return false;
+        }
         if (frame + 4 >= front) { // caught up
             std::printf("%s: caught up at frame %llu: %llu frames in %.1f s (%.2fx the game's speed)\n", tag,
                         static_cast<unsigned long long>(frame), static_cast<unsigned long long>(frame - from), so_far,
@@ -777,7 +1269,120 @@ struct CatchUp {
     // (frames: the most the seats' inputs may be apart for "as far as every input is in" to count as caught up)
     static constexpr uint64_t kSpreadMost = 30;
 
+    // (frames: "caught up" leaves this much: a datagram's few frames, the inputs' arrival jitter)
+    static constexpr uint64_t kNear = 4;
+    // (seconds: the window the speed is measured over; the gain on the room over it, not since the start: a slow stretch
+    // (the state unpacked, the disk) no longer marks a joiner slow for good)
+    static constexpr double kSpeedWindow = 3;
+    // (seconds of the room's frames: a watching joiner further behind asks for every board's state again)
+    static constexpr double kFreshBehind = 10;
+    // A player that couldn't gain on the room, watching it (shown, its seat kept): its status says so (the seat lists,
+    // the notices). Cleared once it takes its seat (finish).
+    bool watching = false;
+    // A new catch-up for a watcher run on from a fresh state (the window makes its boards, and so this, anew there):
+    // watching on (else "stopped watching" and again 5 s later, the seat lists and the host's notice flickering each
+    // fresh state, 2026-11-26), the next fresh state asked a further kFreshBehind from where this one left it.
+    void keep_watching() { watching = true, fresh_from_pending = true; }
+    // Once finished: this PC's speed while catching up (the game's speed = 1; drawing nothing), 0 when too short to
+    // measure (a joiner that was near the room). Step 3 of docs/slow-players.md: one board at once for a slow PC.
+    double speed = 0;
+    // Catching up draws nothing, ~1.5x less work than playing (AutoBoard::kPlayCost): an every-board PC that caught up
+    // slower than this would play under the game's speed (a 5% margin) on every board.
+    static constexpr double kEveryBoardSpeed = 1.05 * AutoBoard::kPlayCost;
+
 private:
+    // Judged against the room's frame (a player): caught up once nothing is still on its way (each player's backlog
+    // in) and every frame with its inputs in has been run, so all that's left is the wire; else, after kSpeedWindow of
+    // running, the gain on the room over the last kSpeedWindow: gaining 5% of the game's speed or more, the cabinet
+    // asked for from where we'll meet the room (it plays on); not gaining after 5 s, taken anyway as before (step 4
+    // replaces that with watching).
+    bool by_room(NetPlay& net, const NetPlay::Room& room, uint64_t least, uint64_t frame, std::chrono::steady_clock::time_point now,
+                 double so_far, const char* tag) {
+        constexpr double game = recomp::FrameTiming::kRefreshHz;
+        behind = room.game > frame ? room.game - frame : 0;
+        if (fresh_from_pending) fresh_from = behind, fresh_from_pending = false;
+        // (a fresh state loaded (watching, far behind): run on from much further on; its speed measured from there)
+        if (!samples.empty() && (frame < samples.back().frame || frame > samples.back().frame + 60)) {
+            std::printf("%s: run on from frame %llu (a fresh state), the room at %llu\n", tag, static_cast<unsigned long long>(frame),
+                        static_cast<unsigned long long>(room.game));
+            samples.clear(), run_from = frame, run_at = now, fresh_asked = false;
+            // (the next asked only once a further kFreshBehind behind from here: the state is seconds old when it comes (a
+            // one-board host makes every board whole first: the room 545 frames past it, 2026-11-25), so asking again
+            // at once went round for good)
+            fresh_from = behind;
+        }
+        if (room.backlog <= kNear && frame + 1 + kNear >= least) {
+            std::printf("%s: caught up at frame %llu, the room at %llu (%llu frames on the way): %llu frames in %.1f s (%.2fx the "
+                        "game's speed)\n",
+                        tag, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(room.game),
+                        static_cast<unsigned long long>(behind), static_cast<unsigned long long>(frame - from), so_far,
+                        so_far > 0 ? static_cast<double>(frame - from) / so_far / game : 0.0);
+            return finish("caught", false, frame, so_far);
+        }
+        // (the speed over the last kSpeedWindow: one sample a frame, the oldest kept the last one past the window)
+        samples.push_back({now, frame, room.game});
+        while (samples.size() > 2 && std::chrono::duration<double>(now - samples[1].at).count() >= kSpeedWindow) samples.pop_front();
+        const Sample& old = samples.front();
+        const double window = std::chrono::duration<double>(now - old.at).count();
+        if (window < kSpeedWindow) {
+            waiting = room.backlog > kNear ? "the backlog still coming; the speed's first 3 s" : "the speed's first 3 s";
+            return false;
+        }
+        const double rate = static_cast<double>(frame - old.frame) / window; // (frames a second)
+        const double room_rate = static_cast<double>(room.game > old.room ? room.game - old.room : 0) / window;
+        const double gain = rate - room_rate;
+        if (gain >= 0.05 * game) {
+            const double seconds = static_cast<double>(behind) / gain;
+            if (seconds > kMeetMost) { // (too far yet: on catching up, nobody waits)
+                waiting = "gaining on the room, but the meeting over 20 s off yet";
+                return false;
+            }
+            // (the room goes on at its own measured pace meanwhile, not the game's: a room slowed by a slow player ran at
+            // 0.70x in a test, and the game's pace asked for a meeting ~6 s further than needed)
+            take_at = room.inputs + static_cast<uint64_t>((seconds + 1.0) * room_rate);
+            take_frame = frame, take_rate = rate; // (for the authority's own sum)
+            std::printf("%s: catching up at %.2fx (the room at %.2fx), %llu frames behind the room after %.0f s: our cabinet asked "
+                        "for from frame %llu, where we'll be in %.0f s (the others play on)\n",
+                        tag, rate / game, room_rate / game, static_cast<unsigned long long>(behind), so_far,
+                        static_cast<unsigned long long>(take_at), seconds + 1.0);
+            return finish("asked", false, frame, so_far);
+        }
+        if (std::chrono::duration<double>(now - run_at).count() <= 5) {
+            waiting = "not gaining on the room yet; its first 5 s of running";
+            return false;
+        }
+        // Not gaining after 5 s: watching (step 4; it was "taken anyway", the room then standing still 1.6-2.4 s for
+        // it, 2026-11-25's tests). The seat stays ours and open (the authority fills its inputs: our character idle),
+        // the room plays on; we run on behind it, shown, and take the seat by the rule above once we gain on it (a fresh
+        // state brings us near it again).
+        if (!watching) {
+            watching = true;
+            std::printf("%s: not gaining on the room (%llu frames behind it, %.2fx against its %.2fx over the last %.0f s): "
+                        "watching until this PC keeps up (the seat kept, the room plays on)\n",
+                        tag, static_cast<unsigned long long>(behind), rate / game, room_rate / game, window);
+        }
+        waiting = "watching: not gaining on the room";
+        // (fallen far behind: every board's state asked for again, rather than every input since kept and run)
+        if (behind > fresh_from + static_cast<uint64_t>(kFreshBehind * game) && !fresh_asked) {
+            fresh_asked = true;
+            std::printf("%s: watching, %llu frames (%.0f s) behind the room: its boards asked for again\n", tag,
+                        static_cast<unsigned long long>(behind), static_cast<double>(behind) / game);
+            net.session().ask_fresh_state();
+        }
+        return false;
+    }
+    struct Sample {
+        std::chrono::steady_clock::time_point at;
+        uint64_t frame, room;
+    };
+    std::deque<Sample> samples;
+    std::chrono::steady_clock::time_point last_end{}; // (the last frame's end, and whether the next had its inputs then)
+    bool last_free = false;
+    double work_s = 0;
+    uint64_t work_frames = 0;
+    bool fresh_asked = false; // (every board's state asked for again, watching: once until it comes)
+    uint64_t fresh_from = 0;  // (frames behind the room just after the last fresh state: the next asked kFreshBehind past it)
+    bool fresh_from_pending = false; // (keep_watching: fresh_from taken at the next frame)
     std::chrono::steady_clock::time_point bound_since{}; // (since when every input in has been run, the spread small)
     bool running = false;
     uint64_t run_from = 0;
@@ -798,7 +1403,15 @@ private:
                       seconds > 0 ? static_cast<double>(frame - from) / seconds / recomp::FrameTiming::kRefreshHz : 0.0,
                       JoinLog::get().ended());
         JoinLog::get().add(j);
+        // (this PC's speed catching up, drawing nothing, over the frames that didn't wait for inputs; 0 if under 2 s of them)
+        speed = work_frames >= 120 && work_s > 0 ? static_cast<double>(work_frames) / work_s / recomp::FrameTiming::kRefreshHz : 0.0;
+        if (speed > 0)
+            std::printf("this PC catching up, drawing nothing: %.2fx the game's speed over %llu frames that had their inputs\n",
+                        speed, static_cast<unsigned long long>(work_frames));
+        last_end = {}, last_free = false;
         from = 0, said_waiting = false, running = false, bound_since = {};
+        if (watching) std::printf("watching ended: the seat asked for (%s)\n", ended);
+        watching = false, fresh_asked = false, fresh_from = 0, fresh_from_pending = false;
         return true;
     }
 };
@@ -898,8 +1511,11 @@ inline uint64_t set_up_one_board(one_board::Game& game, const OneBoardSetUp& u) 
         const bool backup = board && board->state.empty();
         if (backup) { // ("my backup of that frame": from the copy kept here)
             auto copy = net->backup_at(static_cast<uint8_t>(seat), frame);
-            if (!copy) {
-                std::printf("%s: board %zu's backup of frame %llu not here\n", tag, seat, (unsigned long long)frame);
+            if (!copy) { // (our copy of it not from that machine's backups (a base we didn't have): its whole board asked
+                         // for with its next backup, so the next "my backup" answer is one we can load)
+                std::printf("%s: board %zu's backup of frame %llu not here: its whole board asked for next\n", tag, seat,
+                            (unsigned long long)frame);
+                net->session().want_backup(static_cast<uint8_t>(seat));
                 return std::nullopt;
             }
             board->regions = std::move(copy->regions), board->small = std::move(copy->small);
@@ -941,6 +1557,7 @@ inline uint64_t set_up_one_board(one_board::Game& game, const OneBoardSetUp& u) 
                              [net, seat](uint64_t frame) { return net->keeper().inputs(seat, frame); }, std::move(live),
                              std::move(each_frame)};
             try {
+                const SlowPlay::OneOff one_off; // (this PC slow meanwhile on purpose: not a slow player)
                 auto result = r.run(until);
                 if (!result) return std::nullopt;
                 std::printf("%s: board %zu run on from its backup at frame %llu to %llu in %.1f s\n", tag, seat,
@@ -974,20 +1591,45 @@ inline uint64_t set_up_one_board(one_board::Game& game, const OneBoardSetUp& u) 
     // its own, its network board in this one's snapshots; the module's state kept and put back with this board's)
     if (rollback::Linked* rb = u.rollback) {
         s.guess_ahead = u.guess_ahead;
+        s.history = rb->depth();
+        s.quiet_ahead = rollback::quiet_ahead(s.history);
         InputTable* table = u.inputs;
-        s.settled = [table, boards](uint64_t frame) { return table->all_set(frame, boards) && table->wrong_from() > frame; };
-        s.wait_settled = [table, boards, stays = u.local](uint64_t frame) { // (this machine's own never guessed)
-            return table->wait_all(frame, boards, stays) && table->wrong_from() > frame;
+        // (this machine's own inputs not waited for: never guessed, and at input delay 0 set only at the frame's end, after
+        // the rules ask about it: no hand-back on a frame then, as backup_due, 2026-11-29)
+        // (a spectator's `local` is the watched seat, whose inputs come from its machine: none left out then)
+        s.settled = [table, boards, own = u.spectating ? ~std::size_t{0} : u.local](uint64_t frame) {
+            return table->all_set(frame, boards, own) && table->wrong_from() > frame;
         };
-        s.part_whole = [rb](std::size_t board, bool whole, uint64_t) { rb->set_active(board, whole); };
+        s.part_whole = [rb](std::size_t board, bool whole, uint64_t frame) { rb->set_active(board, whole, frame); };
         s.rewound = [rb](std::size_t board) { return rb->rewound_to(board); };
         s.pin = [rb](uint64_t frame) { rb->pin(frame); };
         s.has_board = [net](std::size_t seat, uint64_t frame, uint32_t ms) {
             return net->has_board(static_cast<uint8_t>(seat), frame, std::chrono::milliseconds(ms));
         };
         s.run_again_from = [table](uint64_t frame) { table->run_again_from(frame); };
+        // Step 5, option 3 (docs/slow-players.md): a cabinet out of the team spoken for by its machine, its real packets
+        // put in as they leave (NodeCheck::patch) and gone back for when one comes late and differs in what is read: only
+        // while they come (one in the last second's packets), every frame kept while any is (a correction's frame).
+        static const bool no_speak = std::getenv("ONEBOARD_NO_SPEAK") != nullptr; // (tests: as before, never spoken)
+        if (!u.spectating && u.ring && !no_speak) {
+            static const bool safety = [] {
+                const char* v = std::getenv("NODE_CORRECT");
+                return v && v[0] == '1';
+            }();
+            s.speakable = [net](std::size_t seat) {
+                const uint64_t now = net->node_check().last_seq(seat);
+                return now != 0 && net->node_check().hearing(seat, now, 3 * 60);
+            };
+            s.on_spoken = [net, rb](std::size_t seat, bool on) {
+                net->node_check().set_spoken(seat, on);
+                rb->keep_every(safety || net->node_check().any_spoken());
+            };
+        }
     }
     game.set_up(u.parts, std::move(s));
+    // (a state asked for a frame to be run again here for a shadow's state still to come late: kept for that run, not told
+    // "too late" (NetPlay::set_late_rerun; net-cases g24o, 2026-11-29). The window clears it before this game goes)
+    if (net && u.rollback) net->set_late_rerun([&game] { return game.late_rerun_from(); });
     for (std::size_t b = 0; b < boards; ++b)
         if (b != u.local) game.hand_over(*u.parts[b], true);
     if (rollback::Linked* rb = u.rollback) {
@@ -997,7 +1639,7 @@ inline uint64_t set_up_one_board(one_board::Game& game, const OneBoardSetUp& u) 
             [cab](const void* k) { cab->put_back(*static_cast<const remote::Cabinets::Kept*>(k)); });
         // (a switch: set up only on a settled frame, no guesses through the next, nothing gone back to before that one:
         // the module's state kept from its save on)
-        game.hold_guesses(stays.timing.frames() + 1);
+        game.hold_guesses(stays.timing.frames() + 1 + one_board::Game::kAfterPin);
         rb->pin(stays.timing.frames() + 1);
         // The safety net (2026-11-11, docs/netplay.md "The safety net: the real packets put in"): each other cabinet's
         // real node (its machine sends it once its frame is settled there) put in for the made one as it leaves, if it
@@ -1032,15 +1674,37 @@ inline uint64_t set_up_one_board(one_board::Game& game, const OneBoardSetUp& u) 
             std::atomic<std::size_t> from{0};
         };
         static Spoiled spoiled;
-        if (u.ring && u.inputs && !u.spectating && (!off || spoil)) {
-            if (!off) {
-                rb->keep_every(true);
-                InputTable* table = u.inputs;
-                one_board::Board* staying = &stays;
-                net->node_check().set_correcting([table](uint64_t frame) { table->run_again_from(frame); },
-                                                 [staying] { return staying->timing.frames(); });
-                std::printf("%s: one board: the other cabinets' real packets put in as they come (the safety net)\n", tag);
-            }
+        // Corrections are wanted for cabinets out of the team too (step 5, option 3: NodeCheck::set_spoken), whose packets
+        // are their real ones or guesses: so with rollback always set; the safety net's (cabinets in play) only on.
+        if (u.ring && u.inputs && !u.spectating && rb) {
+            if (!off) rb->keep_every(true);
+            InputTable* table = u.inputs;
+            one_board::Board* staying = &stays;
+            net->node_check().set_correct_all(!off);
+            net->node_check().set_correcting([table](uint64_t frame) { table->run_again_from(frame); },
+                                             [staying] { return staying->timing.frames(); });
+            net->node_check().set_guess_settling([table](uint64_t frame) { table->packet_guessed(frame); },
+                                                 [table](uint64_t frame) { table->packet_confirmed(frame); });
+            // (a spoken seat's buttons as its record has them: its guessed idle records, NodeCheck::guess)
+            net->node_check().set_buttons([table](std::size_t seat, uint64_t frame) -> std::optional<uint32_t> {
+                const auto in = table->get(seat, frame);
+                if (!in) return std::nullopt;
+                return tools::remote::held_word(in->bank0, in->controls, in->controls2);
+            });
+            if (!off) std::printf("%s: one board: the other cabinets' real packets put in as they come (the safety net)\n", tag);
+            u.ring->on_patch([net, local = u.local, at = &stays](std::size_t from, uint64_t seq, std::vector<uint8_t>& data) {
+                if (spoil && from != local && data.size() >= NodeCheck::kNodeBytes && !m3::link_extra(data)) {
+                    if (spoiled.seq.load() == 0 && at->timing.frames() >= spoil) spoiled.from = from, spoiled.seq = seq;
+                    const uint64_t first = spoiled.seq.load();
+                    if (first && seq >= first && seq < first + 3 * spoil_count && from == spoiled.from.load()) {
+                        data[0x10B] ^= 0x40;
+                        std::printf("node spoil: board %zu's packet %llu spoiled (frame %llu)\n", from, (unsigned long long)seq,
+                                    (unsigned long long)at->timing.frames());
+                    }
+                }
+                net->node_check().patch(from, seq, data);
+            });
+        } else if (u.ring && u.inputs && !u.spectating && spoil) {
             u.ring->on_patch([net, local = u.local, at = &stays](std::size_t from, uint64_t seq, std::vector<uint8_t>& data) {
                 if (spoil && from != local && data.size() >= NodeCheck::kNodeBytes && !m3::link_extra(data)) {
                     if (spoiled.seq.load() == 0 && at->timing.frames() >= spoil) spoiled.from = from, spoiled.seq = seq;

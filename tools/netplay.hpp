@@ -10,9 +10,11 @@
 #include "node_check.hpp"
 #include "net/lobby.hpp"
 #include "net/session.hpp"
+#include "recomp/frame_timing.hpp"
 #include "runtime/commboard.hpp"
 #include "runtime/rom.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -168,14 +171,38 @@ public:
         cb.input = [this](uint8_t seat, uint64_t frame, const net::InputBytes& in) {
             table_.set(seat, frame, {in[0], in[1], in[2], in[3]});
             keeper_.input(seat, frame, {in[0], in[1], in[2], in[3]});
+            // (the room timing plan: how late this seat's buttons come here, in ms against the time this machine's own
+            // schedule ran (or will run) their frame: frame_due's; not in whole frames against how far our game had got,
+            // which our own stalls and catch-ups moved, and 17 ms steps hid what matters)
+            if (measuring_.load(std::memory_order_relaxed) && seat < lateness_.size()) {
+                const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::lock_guard guard(late_lock_);
+                if (due_anchor_frame_) {
+                    constexpr double kTick = 1e9 / recomp::FrameTiming::kRefreshHz; // (a frame, ns)
+                    const double due = static_cast<double>(due_anchor_ns_) +
+                                       (static_cast<double>(frame) - static_cast<double>(due_anchor_frame_)) * kTick;
+                    const double ms = (static_cast<double>(now) - due) / 1e6;
+                    auto& ring = lateness_[seat];
+                    ring.push_back(static_cast<int16_t>(std::clamp(ms, -3000.0, 3000.0)));
+                    if (ring.size() > kLateKept) ring.pop_front();
+                }
+            }
         };
         // (a quiet player: guessed as far as the long window meanwhile, standing still: the game goes on)
         cb.quiet = [this](uint8_t seat, bool quiet) { table_.set_quiet(seat, quiet); };
         cb.idle = [this](uint8_t seat, uint64_t frame) { // (its inputs none from there come as anyone's)
             // (and are none here at once: they come as far as the authority's own, and one board a PC reads the other
             // cabinets' a frame or so ahead of its own: with no input delay, a wait for frames made only as ours are)
-            table_.hold_from(seat, frame, {});
-            keeper_.hold_from(seat, frame);
+            // (a player vanished: its last input held net::kDropHeld frames first, as the session fills it and as every
+            // guess had it; one whose parting said its inputs end: none at once, as its parting has them already)
+            bool ended = false;
+            {
+                std::lock_guard guard(lock_);
+                ended = seat < inputs_ended_.size() && inputs_ended_[seat];
+            }
+            const uint64_t last_frames = ended ? 0 : ::net::kDropHeld;
+            table_.hold_from(seat, frame, {}, last_frames);
+            keeper_.hold_from(seat, frame, last_frames);
             {
                 std::lock_guard guard(lock_);
                 gone_.push_back({seat, frame});
@@ -184,6 +211,10 @@ public:
             changed_.notify_all(); // (a wait for its board ends)
         };
         cb.taken = [this](uint8_t seat, uint64_t frame) { // (a player's again: its board asked of its machine as any)
+            {
+                std::lock_guard guard(lock_);
+                if (seat < inputs_ended_.size()) inputs_ended_[seat] = false;
+            }
             table_.hold_until(seat, frame);
             keeper_.hold_until(seat, frame);
             node_check_.seat_taken(seat, frame);
@@ -222,6 +253,15 @@ public:
             // before), not at the game thread's next frame end: that thread can stand waiting for the asker's inputs while
             // the asker stands waiting for this answer; the two stood 30 s, 2026-11-22, a player just seated 30+ frames
             // ahead of the host, which wanted its board whole for the next joiner's state)
+            // (but a frame to be run again here, rollback's, a guess wrong at or before it: kept for its run again, as
+            // a wrong guess's request is (board_request_again): answered "too late", the asker waited for a later
+            // frame, 30 frames more on side runs, and said "no state of it came" (net-cases g15o g24o g28o g29o,
+            // 2026-11-29: the request came a frame after the board had run it on a guess found wrong))
+            if (frame && frame < frame_now_.load() && rerun_from() <= frame) {
+                board_trace("kept: frame " + std::to_string(frame) + " to be run again here");
+                board_request_again(seat, frame);
+                return;
+            }
             if (frame < frame_now_.load()) {
                 std::printf("net: seat %u asked for this board's state at frame %llu, gone by here (frame %llu): told so at once\n",
                             seat + 1u, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(frame_now_.load()));
@@ -232,9 +272,33 @@ public:
             std::lock_guard guard(lock_);
             boards_wanted_.push_back({seat, frame});
         };
-        cb.parting = [this](uint8_t seat, uint64_t frame) {
-            std::lock_guard guard(lock_);
-            partings_.push_back({seat, frame});
+        cb.parting = [this](uint8_t seat, uint64_t frame, bool inputs_end) {
+            if (inputs_end) { // (its inputs end there: none from the next frame at once, as a step aside's, not after its goodbye)
+                {
+                    std::lock_guard guard(lock_);
+                    if (seat < inputs_ended_.size()) inputs_ended_[seat] = true;
+                }
+                table_.hold_from(seat, frame + 1, {});
+                keeper_.hold_from(seat, frame + 1);
+            }
+            {
+                std::lock_guard guard(lock_);
+                partings_.push_back({seat, frame});
+            }
+            if (inputs_end) changed_.notify_all(); // (a wait for its inputs ends)
+        };
+        // (a player stepped aside, step 7: its inputs none from the next frame at once (as a drop's, cb.idle), its board
+        // whole here from its state at that frame (as a parting's); its player still here, its seat kept: no drop)
+        cb.aside = [this](uint8_t seat, uint64_t frame) {
+            node_check_.seat_aside(seat, frame);
+            table_.hold_from(seat, frame + 1, {});
+            keeper_.hold_from(seat, frame + 1);
+            {
+                std::lock_guard guard(lock_);
+                partings_.push_back({seat, frame});
+                asides_.push_back({seat, frame});
+            }
+            changed_.notify_all();
         };
         cb.board = [this](uint8_t seat, uint64_t frame, std::vector<uint8_t> state) {
             board_trace("board of seat " + std::to_string(seat + 1) + " for frame " + std::to_string(frame) + " came, " + std::to_string(state.size()) + " bytes");
@@ -297,6 +361,14 @@ public:
     // One board a PC's check: the packets made here for the other cabinets against their real ones (tools/
     // node_check.hpp): the ring's on_departure gives it every packet; set() once the game's seats are known.
     NodeCheck& node_check() { return node_check_; }
+    // States of this board asked for whose frames weren't final yet (tools::net_frame::later_state / answer_later): kept
+    // with its packet counts then, sent once settled. This board's thread only.
+    struct LaterState {
+        std::vector<uint8_t> seats;
+        std::vector<uint8_t> state; // (this board's state at that frame, as board_whole takes it: taken again if it runs again)
+        uint64_t taken = 0, sent = 0;
+    };
+    std::map<uint64_t, LaterState> later_states;
 
     // One board a PC: every other board's last backup, the packets to it and its player's inputs since
     // (tools::backup); and the seats wanting this machine's own board's next backup whole, since the last asked.
@@ -429,17 +501,23 @@ public:
     // (each frame's: the backups to be asked for whole are asked for here, not from the session's own thread)
     std::vector<uint8_t> take_board_requests(uint64_t frame, std::size_t boards = 0) {
         frame_now_.store(frame); // (the frame this machine's board is at: a request for one before it is late on arrival)
+
         std::vector<uint8_t> missing;
         {
             std::lock_guard guard(lock_);
             missing = std::exchange(backup_missing_, {});
         }
         for (const uint8_t seat : missing) session_->want_backup(seat);
+        const uint64_t rerun = rerun_from(); // (before the lock: see set_late_rerun)
         std::lock_guard guard(lock_);
         std::vector<uint8_t> seats;
         for (auto it = boards_wanted_.begin(); it != boards_wanted_.end();)
             if (it->second <= frame) {
                 if (it->second == frame) seats.push_back(it->first);
+                // (a frame gone by but to be run again here (rollback, a guess wrong at or before it): kept for that run,
+                // as board_wanted does with one come after it (net-cases g29o, 2026-11-29: come between that frame's end
+                // and the next, it was told "too late" as that frame was about to be run again))
+                else if (it->second > 0 && rerun <= it->second) boards_again_.push_back(*it);
                 else late_requests_.push_back(*it); // (one asked for a frame gone by: too late, answered with nothing)
                 it = boards_wanted_.erase(it);
             } else {
@@ -449,7 +527,7 @@ public:
             if (it->second == frame || it->second + kAgainFrames < frame ||
                 // (or its frame not to be run again after all: every input up to it in, none guessed wrong back there)
                 (boards && it->second < frame && it->second > 0 && table_.all_set(it->second - 1, boards) &&
-                 table_.wrong_from() > it->second)) {
+                 rerun > it->second)) {
                 if (it->second == frame) seats.push_back(it->first);
                 // (not run again: answered "too late", the asker asking again for a later frame. Dropped unanswered, it waited
                 // 30 s for it, its game held for it and this machine for its inputs, 2026-11-23)
@@ -484,11 +562,85 @@ public:
         const auto h = late_hint_.find(seat);
         return h == late_hint_.end() ? frame : std::max(frame, h->second + kAskMargin);
     }
+    // One board here (rollback): the first frame to be run again for a shadow's state still to come late
+    // (one_board::Game::late_rerun_from), asked without this one's lock held (the game's lock is held when it asks
+    // things of this one); none (nullptr): no one-board game. With a guess wrong at or before it, a frame gone by here
+    // may still be run again: a state asked for it is kept for that run (boards_again_), not told "too late".
+    void set_late_rerun(std::function<uint64_t()> from) {
+        std::lock_guard guard(rerun_lock_);
+        late_rerun_ = std::move(from);
+    }
+    uint64_t rerun_from() {
+        uint64_t from = table_.wrong_from();
+        std::lock_guard guard(rerun_lock_);
+        if (late_rerun_) from = std::min(from, late_rerun_());
+        return from;
+    }
     // (rollback: one taken for a frame run on a wrong guess: asked again, for when that frame is run again: kept that
     // long, not dropped as gone by at the next frame)
     void board_request_again(uint8_t seat, uint64_t frame) {
         std::lock_guard guard(lock_);
         boards_again_.push_back({seat, frame});
+    }
+    // The room timing plan's measure: how late each seat's buttons come here (`on`: measuring; turning it off, or
+    // reset(): what was measured let go, as after a new plan: only what comes once it has settled counts).
+    void set_measuring(bool on) {
+        if (measuring_.exchange(on) == on || on) return;
+        reset_measures();
+    }
+    void reset_measures() {
+        std::lock_guard guard(late_lock_);
+        for (auto& ring : lateness_) ring.clear();
+        due_anchor_frame_ = 0;
+    }
+    // This machine's schedule: `frame` runs at `due` (its pace's; each paced frame). The time each seat's buttons are
+    // measured against.
+    void frame_due(uint64_t frame, std::chrono::steady_clock::time_point due) {
+        std::lock_guard guard(late_lock_);
+        due_anchor_frame_ = frame, due_anchor_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(due.time_since_epoch()).count();
+    }
+    // Seat `seat`'s jitter here, ms: how much later than usual its late buttons come (the 95th percentile of their
+    // lateness over the last ~10 s less its median: the same whatever the plan and time sync do, which only move both).
+    // None: too few measured.
+    // (tests: ROOM_PLAN_DEBUG: a seat's lateness here, ms: samples, 5th, 50th and 95th percentiles)
+    std::array<int, 4> lateness_stats(std::size_t seat) const {
+        std::vector<int16_t> v;
+        {
+            std::lock_guard guard(late_lock_);
+            if (seat < lateness_.size()) v.assign(lateness_[seat].begin(), lateness_[seat].end());
+        }
+        if (v.empty()) return {0, 0, 0, 0};
+        std::sort(v.begin(), v.end());
+        return {static_cast<int>(v.size()), v[v.size() * 5 / 100], v[v.size() / 2], v[v.size() * 95 / 100]};
+    }
+    std::optional<int> jitter_ms(std::size_t seat) const {
+        std::vector<int16_t> v;
+        {
+            std::lock_guard guard(late_lock_);
+            if (seat >= lateness_.size() || lateness_[seat].size() < 300) return std::nullopt;
+            v.assign(lateness_[seat].begin(), lateness_[seat].end());
+        }
+        const auto at = [&](std::size_t pct) {
+            const auto it = v.begin() + static_cast<std::ptrdiff_t>(v.size() * pct / 100);
+            std::nth_element(v.begin(), it, v.end());
+            return static_cast<int>(*it);
+        };
+        const int median = at(50), late = at(95);
+        return std::max(0, late - median);
+    }
+    // The players who stepped aside (step 7), each after a frame, since the last asked (for the notices).
+    std::vector<std::pair<uint8_t, uint64_t>> take_asides() {
+        std::lock_guard guard(lock_);
+        return std::exchange(asides_, {});
+    }
+    // This machine stepping aside after `frame` (step 7: Session::step_aside): our own cabinet's inputs none from the next
+    // here too at once (the authority's from there, as any open seat's), until it is ours again (cb.taken). True: done.
+    bool step_aside(std::size_t me, uint64_t frame) {
+        if (!session_->step_aside(frame)) return false;
+        table_.hold_from(me, frame + 1, {});
+        node_check_.seat_aside(me, frame);
+        keeper_.hold_from(me, frame + 1);
+        return true;
     }
     // The seats leaving, each after a frame, their boards' states at its end to come (Session::announce_parting); and
     // those whose player has gone (left or dropped), since the last asked.
@@ -596,13 +748,17 @@ public:
         // its own (tools::DelayTuner): a machine with a longer one looked ahead as far, and was slowed for nothing)
         const bool delays = t[me].delay >= 0;
         const int64_t mine = static_cast<int64_t>(t[me].next) - (delays ? t[me].delay : 0);
+        // (the room timing plan: each machine aims to run its offset ahead of the room's clock, so the others are measured
+        // against where they should be from us, not level: docs/room-timing.md)
+        const auto plan = session_->plan();
+        const auto offset = [&](std::size_t s) -> int64_t { return plan && s < plan->offset.size() ? plan->offset[s] : 0; };
         Lead l;
         bool any = false;
         for (std::size_t s = 0; s < t.size(); ++s) {
             if (s == me || t[s].quiet_ms < 0 || t[s].quiet_ms > 300 || t[s].next == 0) continue;
             const int64_t transit = t[s].rtt > 0 ? static_cast<int64_t>(t[s].rtt / 2 / 17.4 + 0.5) : 0;
             const int64_t theirs = static_cast<int64_t>(t[s].next) - (delays && t[s].delay >= 0 ? t[s].delay : delays ? t[me].delay : 0);
-            const int64_t d = mine - (theirs + transit);
+            const int64_t d = mine - (theirs + transit) - (offset(me) - offset(s));
             l.ahead = any ? std::max(l.ahead, d) : d;
             l.behind = any ? std::min(l.behind, d) : d;
             any = true;
@@ -610,10 +766,45 @@ public:
         return l;
     }
 
+    // Where the room's game is now, in game frames (seat `me` left out), as the players' own datagrams say: each
+    // one's own input frame, its input delay off, half the round trip and the time since it came added (both at the
+    // game's pace). Not the inputs received: a joiner gets those seconds late, its backlog still pouring in, so the
+    // received ones said a joiner gaining on the room was falling behind (docs/slow-players.md, step 2). The furthest of
+    // the players (an open seat, a machine not heard from for a second or itself still catching up behind them
+    // doesn't hold it back); none to go by: nothing. `inputs`: the same moment in the input streams' frames (the
+    // furthest player's own input frame now, its delay on: what a seat frame such as Session::take_seat's is in).
+    // `backlog`: the most frames of a player's inputs that exist (its last datagram said so) but haven't come here in
+    // order yet: a joiner's backlog still on its way. 0 (or the few of one datagram): nothing left to come but the live
+    // frames, so whatever we can't run yet is only the wire.
+    struct Room {
+        uint64_t game = 0, inputs = 0, backlog = 0;
+    };
+    std::optional<Room> room_frame(std::size_t me) const {
+        const auto t = session_->timing();
+        constexpr double kFrameMs = 1000.0 / recomp::FrameTiming::kRefreshHz;
+        std::optional<Room> room;
+        // (the room timing plan: each machine runs its offset ahead of the room's clock: its frame taken to where ours
+        // should be beside it, docs/room-timing.md)
+        const auto plan = session_->plan();
+        const auto offset = [&](std::size_t s) -> double { return plan && s < plan->offset.size() ? plan->offset[s] : 0; };
+        for (std::size_t s = 0; s < t.size(); ++s) {
+            if (s == me || !t[s].playing || t[s].own == 0 || t[s].own_age_ms < 0 || t[s].quiet_ms < 0 || t[s].quiet_ms > 1000) continue;
+            const double transit = t[s].rtt > 0 ? t[s].rtt / 2.0 : 0.0;
+            const double inputs = static_cast<double>(t[s].own) + (transit + t[s].own_age_ms) / kFrameMs;
+            const double game = inputs - (t[s].delay > 0 ? t[s].delay : 0) - offset(s) + offset(me);
+            const uint64_t backlog = t[s].own > t[s].next ? t[s].own - t[s].next : 0;
+            const Room r{game > 0 ? static_cast<uint64_t>(game + 0.5) : 0, static_cast<uint64_t>(inputs + 0.5), 0};
+            const uint64_t most = room ? std::max(room->backlog, backlog) : backlog;
+            if (!room || r.game > room->game) room = r;
+            room->backlog = most;
+        }
+        return room;
+    }
+
     // Until the game starts (the host's start, or ours), or the time is up.
     std::optional<net::StartInfo> wait_start(std::chrono::milliseconds timeout) {
         std::unique_lock guard(lock_);
-        changed_.wait_for(guard, timeout, [&] { return start_.has_value(); });
+        if (timeout.count() > 0) changed_.wait_for(guard, timeout, [&] { return start_.has_value(); }); // (0: a look; a wait of 0 slept a timer tick, net::LobbyClient::next)
         return start_;
     }
 
@@ -649,9 +840,21 @@ private:
     std::condition_variable changed_;
     std::optional<net::StartInfo> start_, resync_;
     std::vector<std::pair<uint8_t, uint64_t>> boards_wanted_, partings_;     // (seat, frame)
+    std::vector<std::pair<uint8_t, uint64_t>> asides_;                       // (seat, frame: stepped aside after it, take_asides)
     std::vector<std::pair<uint8_t, uint64_t>> boards_again_;                 // (seat, frame: rollback's, board_request_again)
     std::vector<std::pair<uint8_t, uint64_t>> late_requests_;                // (seat, frame: asked too late, take_late_requests)
     std::atomic<uint64_t> frame_now_{0}; // (the frame this machine's board last ended: take_board_requests)
+    std::array<bool, ::net::kMaxSeats> inputs_ended_{}; // (seats whose parting said their inputs end: cb.idle, none held)
+    static_assert(InputTable::kGuessHeld == ::net::kDropHeld, "a vanished player's drop must be what was guessed for it");
+    std::mutex rerun_lock_; // (late_rerun_'s: never with lock_ held)
+    std::function<uint64_t()> late_rerun_;
+    // The room timing plan's measure (cb.input): how late each seat's buttons came, the last kLateKept, while measuring
+    static constexpr std::size_t kLateKept = 3600; // (~60 s: the jitter measured over a minute, not 10 s)
+    uint64_t due_anchor_frame_ = 0; // (frame_due: 0 none)
+    int64_t due_anchor_ns_ = 0;
+    std::atomic<bool> measuring_{false};
+    mutable std::mutex late_lock_;
+    std::array<std::deque<int16_t>, net::kMaxSeats> lateness_{};
     std::map<uint8_t, uint64_t> late_hint_; // (each seat's machine's frame, as its last "too late" said)
     static constexpr uint64_t kAgainFrames = 256;                             // (longer than rollback's window)
     std::vector<std::pair<uint8_t, uint64_t>> gone_;

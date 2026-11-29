@@ -237,12 +237,14 @@
 #include "net_arrivals.hpp" // (--net-arrivals: a reported game's timing)
 #include "net_record.hpp"
 #include "report_lock.hpp"
+#include "player_report.hpp" // (GAMERUN_CRASH_DIR: tools::catch_crashes)
 #include "recording.hpp"
 #include "one_board.hpp"
 #include "rollback.hpp"
 #include "delay_tuner.hpp"
 #include "speed_report.hpp"
 #include "remote_cabinet.hpp"
+#include "self_spoken.hpp"
 #include "png_write.hpp"
 #include "wav_write.hpp"
 #ifdef SPIKEOUT_JIT
@@ -437,6 +439,8 @@ struct Options {
     uint64_t drop_frame = 0;
     const char* drop_buttons = nullptr; // --drop-buttons DUMP
     int one_board = -1;                 // --one-board B@FRAME (and --one-board-camera FILE)
+    int self_spoken = -1;               // --self-spoken N@FROM (node N out of the team seen by the others by what they read)
+    uint64_t self_spoken_from = 0;
     int one_board_stays = -1;           // --one-board-stays B (tests: the board that stays, not the first not going)
     std::vector<std::size_t> one_board_also; // (--one-board repeated: more boards made by the one that stays, from the same FRAME)
     uint64_t one_board_frame = 0;
@@ -699,6 +703,8 @@ struct Machine {
     uint64_t parting_frame = 0; // (--net-leave-at: this player leaving after this frame; its state sent, the goodbye next)
     bool leave_next = false;
     bool leave_plain = false; // (every board here: leaving as the window does, at once, no state sent first)
+    uint64_t aside_frame = 0;  // (step 7: stepping aside after this frame, our board's state sent then; 0: none)
+    double last_work_ms = 0;   // (step 7: this frame's own work, SlowPlay's measure)
     tools::backup::Maker backups;   // (--net-one-board: this board's backups on the other machines, tools::backup)
     tools::net_frame::Hashes hashes; // (the RAM hashes for the others; --net-rollback: once their frames are settled)
     bool one_board_handed = false; // (--one-board: handed over already)
@@ -715,6 +721,7 @@ struct Machine {
     double frame_waits = 0; // (this frame's waits at the meetings, ms)
     uint64_t sync_waits = 0;   // (--net-rollback: frames held back by the time sync)
     uint64_t input_waits_long = 0; // (network play: frames that waited over a frame's time for inputs)
+    double input_wait_ms = 0;      // (and all of them, ms: FRAME_GAP_LOG)
     std::set<uint8_t> backup_bases; // (the seats sent one: changes from it next)
     uint64_t watch_from = 0, watch_to = 0; // --watch-write: the frames whose writes are printed
     // --replay: the next recorded inputs and hash, hashes matched, the first frame not
@@ -873,15 +880,20 @@ m3::LinkRing* g_ring = nullptr; // (linked boards' ring: one board a PC's shadow
 std::atomic<uint64_t> g_parted_after{0}; // (--net-leave-at: this player gone after this frame; every board here stops there)
 std::atomic<bool> g_catching_up{false}; // (--net-catch-up: joined in progress, not yet with the others)
 std::atomic<int> g_catch_percent{0};    // (and how far caught up, percent)
+std::atomic<bool> g_watching{false};    // (and too slow to meet the room yet: watching it, the seat kept (docs/slow-players.md, step 4))
 std::atomic<uint64_t> g_rollback_from{0}; // (--net-rollback: snapshots and guesses from this frame on: a joiner's, once caught up, as the window)
 // (--input-delay N, or auto: tools::DelayTuner once a second in network play, as the window's Auto; read each frame)
 std::atomic<uint64_t> g_input_delay{0};
+tools::net_frame::RoomPlanner g_room_planner; // (the room timing plan: docs/room-timing.md, as the window)
 bool g_input_delay_auto = false;
 std::atomic<bool> g_capture_armed{false}; // (every board's state wanted, at a frame whose inputs are all in already)
 std::chrono::steady_clock::time_point g_capture_armed_at{};
 struct Pace { // --pace: how well it kept to the arcade's speed (the end says)
     uint64_t frames = 0, late = 0;
     double seconds = 0, worst = 0;
+    // (its steady speed: each 300 frames' own, so that a few pauses at a join or a shadow's load don't make a whole run's
+    // average look slow, nor hide a slow stretch: net-cases.ps1 judges the median and the longest pause, 2026-11-28)
+    std::vector<double> windows;
 } g_pace;
 tools::SpeedReport g_speed; // (--pace: the window's measure, lines and summary: tools/speed_report.hpp)
 const m3::RomSet* g_roms = nullptr; // (one board a PC: a board whose player went run on from its backup)
@@ -1109,8 +1121,8 @@ void set_up_one_board(std::vector<std::unique_ptr<Machine>>& machines, const Opt
                 for (uint64_t f = t->next(seat); f <= frame; ++f) t->set(seat, f, press_inputs(seat, f));
             };
         }
-        s.part_whole = [](std::size_t board, bool whole, uint64_t) {
-            if (g_net_rb) g_net_rb->set_active(board, whole);
+        s.part_whole = [](std::size_t board, bool whole, uint64_t frame) {
+            if (g_net_rb) g_net_rb->set_active(board, whole, frame);
         };
         s.rewound = [](std::size_t board) { return g_net_rb ? g_net_rb->rewound_to(board) : 0; };
         s.pin = [](uint64_t frame) {
@@ -1202,6 +1214,33 @@ void net_set_up_one_board(std::vector<std::unique_ptr<Machine>>& machines, const
     // (the safety net, real packets put in for made ones: in the set-up itself, the window's and this alike)
     std::printf("net: one board set up at frame %llu, line %u: the other cabinets held whole until the game is calm\n",
                 (unsigned long long)g_one_board_frame.load(), machines[o.local_seat]->line);
+}
+// --self-spoken N@FROM (docs/slow-players.md, step 5, option 3): from frame FROM, each other board sees node N, while
+// it is out of its team and sync, only through what its code reads of N's records (every other byte of them zeroed
+// as they are copied in, at the link's handshake 0x6DCB0). Its game must run on as with N's whole packets: compared
+// by --ram-hashes with RAM_HASH_IGNORE over those bytes (printed here as they start and stop).
+struct SelfSpoken {
+    Machine* m;
+    uint32_t node;
+    uint64_t from;
+    bool on = false;
+};
+void self_spoken_hook(recomp::Context& c, uint32_t pc, void* user) {
+    m3::games::spikeout_hook(c, pc, nullptr);
+    if (pc != 0x6DCB0) return;
+    SelfSpoken& s = *static_cast<SelfSpoken*>(user);
+    const uint64_t frame = s.m->timing.frames();
+    const bool out = frame >= s.from && tools::self_spoken::out_of_team(s.m->bus, s.node);
+    if (out != s.on) {
+        s.on = out;
+        std::printf("self-spoken: board %zu frame %llu: node %u %s", s.m->index, static_cast<unsigned long long>(frame), s.node,
+                    out ? "out of the team, seen by what is read; unread:" : "back in the team\n");
+        if (out) {
+            for (const auto& [lo, hi] : tools::self_spoken::unread(s.m->bus, s.node)) std::printf(" %x-%x", lo, hi);
+            std::printf("\n");
+        }
+    }
+    if (out) tools::self_spoken::reduce(s.m->bus, s.node);
 }
 void camera_hook(recomp::Context& c, uint32_t pc, void* user) {
     Machine& m = *static_cast<Machine*>(user);
@@ -1844,7 +1883,20 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             }
             if (m.recording_host) m.host_log.push_back({HostCall::Pass, 0, 0, 0, m.c.cycles()});
             m.line = line;
+            // (tests, MEET_TRACE=FROM-TO: at each meeting of those frames, the time since the last meeting (this board's own
+            // run of the lines between), one board's own work here (Game::meet), and the wait for the others; each over 20 ms)
+            static const std::pair<uint64_t, uint64_t> meet_trace = [] {
+                unsigned long long a = 0, b = 0;
+                if (const char* v = std::getenv("MEET_TRACE")) std::sscanf(v, "%llu-%llu", &a, &b);
+                return std::pair<uint64_t, uint64_t>{a, b};
+            }();
+            const uint64_t frame_here = m.timing.frames();
+            const bool tracing = meet_trace.second && frame_here >= meet_trace.first && frame_here <= meet_trace.second;
+            static thread_local auto last_meeting = std::chrono::steady_clock::now();
+            const auto meeting_at = std::chrono::steady_clock::now();
+            const double ran_ms = std::chrono::duration<double, std::milli>(meeting_at - last_meeting).count();
             tools::one_board::Game::meet(m.ob, line); // (--one-board: the other cabinets' blocks due)
+            const double meet_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - meeting_at).count();
             if (m.ob.skip_meeting) { // (a shadow started before this meeting, passed already as it waited: one pass a meeting)
                 m.ob.skip_meeting = false;
                 return;
@@ -1853,6 +1905,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             turns.pass(m.index, !m.ob.cabinets); // (a board running its frame, every board here: spun on a while at the meeting)
             const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - passing).count();
             m.frame_waits += waited; // (GAMERUN_RB_PROFILE)
+            if (tracing && (ran_ms > 20 || meet_ms > 20 || waited > 20))
+                std::printf("meet trace: board %zu frame %llu line %u: ran %.0f ms, one board's work %.0f, waited %.0f\n", m.index,
+                            static_cast<unsigned long long>(frame_here), line, ran_ms, meet_ms, waited);
+            last_meeting = std::chrono::steady_clock::now();
             if (g_auto_board) g_auto_board->wait(m.index, waited); // (--net-auto-board: a meeting's wait isn't this board's work, as the window)
             if (g_net_rb && g_net_rb->rewind(m.index)) throw tools::rollback::Rewound{}; // (--net-rollback: gone back, with the others)
             if (m.rb.rewind) { // (--rollback-test: put back at the meeting, with the others)
@@ -1878,6 +1934,33 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             std::printf("board %zu: the 3D frame dump of frame %llu -> %s (%zu bytes)\n", m.index, (unsigned long long)frame,
                         o.dump_3d.c_str(), dump.size());
         }
+        // (tests: GAMERUN_COST_EVERY=N, every N frames board 0's time a frame since the last (every board's work, in turns),
+        // and board 0's game mode (0x10400A, 7 playing) and players (0x140128): what running every board costs in each
+        // part of the game, a join's screens against play; docs/slow-players.md step 5)
+        // (tests: GAMERUN_MODES_EVERY=N, every N frames each board's game mode (0x10400A: 3 attract, 5 select, 7 playing,
+        // 13 ranking, 15 game over, 22-23 a join's) and players (0x140128): how long the room as a whole is out of play,
+        // and how long one cabinet alone (docs/slow-players.md step 5))
+        static std::array<std::atomic<uint32_t>, 4> board_mode{};
+        static const uint64_t modes_every = std::getenv("GAMERUN_MODES_EVERY") ? std::strtoull(std::getenv("GAMERUN_MODES_EVERY"), nullptr, 10) : 0;
+        if (modes_every && m.index < board_mode.size())
+            board_mode[m.index] = (static_cast<uint32_t>(m.bus.read8(0x10400A)) << 24) | (m.bus.read32(0x140128) >> 8);
+        if (modes_every && m.index == 0 && frame % modes_every == 0) {
+            std::printf("modes: frame %llu:", (unsigned long long)frame);
+            for (std::size_t b = 0; b < board_mode.size() && b < static_cast<std::size_t>(o.boards); ++b) {
+                const uint32_t v = board_mode[b];
+                std::printf(" %u/%02x", v >> 24, (v >> 16) & 0xFF);
+            }
+            std::printf("\n");
+        }
+        static const uint64_t cost_every = std::getenv("GAMERUN_COST_EVERY") ? std::strtoull(std::getenv("GAMERUN_COST_EVERY"), nullptr, 10) : 0;
+        if (cost_every && m.index == 0 && frame % cost_every == 0) {
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            std::printf("cost: frame %llu: %.2f ms a frame, mode %u, players %08x\n", (unsigned long long)frame,
+                        std::chrono::duration<double, std::milli>(now - last).count() / static_cast<double>(cost_every),
+                        m.bus.read8(0x10400A), m.bus.read32(0x140128));
+            last = now;
+        }
         static const bool rb_profile = std::getenv("GAMERUN_RB_PROFILE") != nullptr;
         if (rb_profile && m.index == o.local_seat) { // (GAMERUN_RB_PROFILE: this frame's own work, by kind)
             auto& p = m.rb_profile;
@@ -1891,6 +1974,11 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 p.last_side = side, p.last_net = net, p.last_wait = wait, p.last_hand = hand;
             }
         }
+        // (step 7: this frame's own work, its run less its waits at the meetings (its inputs are read after it): SlowPlay's)
+        if (o.netplay && m.index == o.local_seat && !(g_net_rb && g_net_rb->quiet(m.index, frame)))
+            tools::net_frame::test_slow_play(frame); // (tests: SPIKEOUT_TEST_PLAY_MS, as the window)
+        m.last_work_ms =
+            std::max(0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m.auto_run_started).count() - m.frame_waits);
         m.frame_waits = 0;
         if (g_auto_board) { // (--net-auto-board: as the window's Auto, tools/net_frame.hpp)
             g_auto_board->frame_end(m.index, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m.auto_run_started).count());
@@ -2612,23 +2700,52 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                                          static_cast<double>(frame - first) / recomp::FrameTiming::kRefreshHz));
                 if (clock::now() - due > std::chrono::milliseconds(250)) // (too far behind: not caught up, as the window)
                     started = clock::now(), first = frame, due = started;
+                if (o.netplay) o.netplay->frame_due(frame, due); // (the room timing plan: lateness measured against it, as the window)
                 // (waited out busy, as the window: Windows' sleeps end up to 15 ms late; elsewhere asleep to 2 ms before)
 #ifndef _WIN32
                 std::this_thread::sleep_until(due - std::chrono::milliseconds(2));
 #endif
+                const auto pace_from = clock::now(); // (FRAME_GAP_LOG: the pace's own wait)
                 while (clock::now() < due) std::this_thread::yield();
+                const double paced_ms = std::chrono::duration<double, std::milli>(clock::now() - pace_from).count();
                 g_speed.frame_end(frame); // (the window's measure and its lines: tools/speed_report.hpp)
                 // (how smoothly: the time from the last frame, a stutter when over 1.5 frames (as a player would see
                 // it); a stall puts one frame late, the frames after it run again at the arcade's speed)
                 const auto now = clock::now();
                 const double gap = std::chrono::duration<double, std::milli>(now - last).count();
                 last = now;
+                // (tests, FRAME_GAP_LOG=MS: a paced frame over MS ms after the last, where that time went: this board's waits
+                // for its inputs, the side runs' for their cabinets' buttons and for their workers and hand-overs, their
+                // own run, the frames rollback ran again)
+                if (static const double gap_log = std::getenv("FRAME_GAP_LOG") ? std::atof(std::getenv("FRAME_GAP_LOG")) : 0; gap_log > 0) {
+                    static double inputs_was = 0, held_was = 0, wait_was = 0, hand_was = 0, side_was = 0;
+                    static uint64_t again_was = 0;
+                    const auto& cab = m.ob.cabinets;
+                    const double inputs = m.input_wait_ms, held = 1000 * g_one_board.held_wait_seconds();
+                    const double wait = cab ? 1000 * cab->worker_wait() : 0, hand = cab ? 1000 * cab->worker_hand() : 0;
+                    const double side = cab ? 1000 * cab->whole_seconds() : 0;
+                    const uint64_t again = g_net_rb ? g_net_rb->frames_again() : 0;
+                    if (gap > gap_log)
+                        std::printf("frame gap: frame %llu, %.0f ms after the last: inputs waited %.0f ms, side runs' buttons %.0f, "
+                                    "their workers %.0f, hand-overs %.0f, side runs %.0f; %llu frames run again; the pace held it %.0f ms (time sync %s)\n",
+                                    static_cast<unsigned long long>(frame), gap, inputs - inputs_was, held - held_was, wait - wait_was,
+                                    hand - hand_was, side - side_was, static_cast<unsigned long long>(again - again_was), paced_ms,
+                                    g_capture_armed ? "and a capture armed" : "only");
+                    inputs_was = inputs, held_was = held, wait_was = wait, hand_was = hand, side_was = side, again_was = again;
+                }
                 static const auto paced_at = now; // (the totals: from the first paced frame, through stalls)
                 static const uint64_t paced_from = frame;
                 g_pace.frames = frame - paced_from;
                 g_pace.seconds = std::chrono::duration<double>(now - paced_at).count();
                 if (gap > 1.5 * 1000.0 / recomp::FrameTiming::kRefreshHz) ++g_pace.late;
                 g_pace.worst = std::max(g_pace.worst, gap);
+                static auto window_at = now;
+                static uint64_t window_from = frame;
+                if (frame - window_from >= 300) {
+                    const double s = std::chrono::duration<double>(now - window_at).count();
+                    if (s > 0) g_pace.windows.push_back(static_cast<double>(frame - window_from) / s);
+                    window_at = now, window_from = frame;
+                }
                 // (SPIKEOUT_NET_DEBUG: each 300 frames' share, to see when: a join, a stall)
                 static const bool debug = std::getenv("SPIKEOUT_NET_DEBUG") != nullptr;
                 static uint64_t late_before = 0;
@@ -2658,7 +2775,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                             (unsigned long long)at, sent.changes / 1024, sent.whole / 1024);
         };
         if (o.netplay && m.index == o.local_seat && o.real_netboard &&
-            tools::net_frame::backup_due(*o.netplay, m.backups, *m.inputs, g_net_rb != nullptr, o.boards, frame))
+            tools::net_frame::backup_due(*o.netplay, m.backups, *m.inputs, g_net_rb != nullptr, o.boards, m.index, frame))
             m.c.request_snapshot([backup_now, frame](uint32_t) { backup_now(frame); });
         // (a player joining in progress: every machine's copies of the boards as at its seat's frame, as the window)
         if (o.netplay && o.real_netboard) {
@@ -2709,23 +2826,63 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         }
         // One board a PC: another machine's shadow of this board wants its state at the end of this frame (taken where
         // a save state is, without the sound board; sent compressed); or every other machine, this player leaving.
+        // Too slow for the room in play (step 7, tools/net_frame.hpp SlowPlay, as the window): stepping aside, told a little
+        // ahead, this board's state to the others at that frame's end; then watching as a joiner of our own seat.
+        if (o.netplay && m.index == o.local_seat && !m.aside_frame) {
+            static tools::net_frame::SlowPlay slow_play;
+            auto& session = o.netplay->session();
+            const bool playing = !o.net_spectate && !g_catching_up && session.seated() && !session.stepped_aside() &&
+                                 !tools::net_frame::behind_own_seat(*o.netplay, frame);
+            const bool alone_now = g_one_board_frame != ~0ull;
+            const bool board_left = g_auto_board && !alone_now && !g_one_board_wanted && g_auto_board->may_switch();
+            const double ran = !alone_now && g_auto_board ? g_auto_board->busiest_last_ms() : m.last_work_ms;
+            const auto room = o.netplay->room_frame(m.index);
+            if (slow_play.frame_end(frame, playing, ran, room ? std::optional<uint64_t>(room->game) : std::nullopt, board_left, session.room_signature(), "net")) {
+                const uint64_t at = frame + std::max<uint64_t>(tools::one_board::Game::kAskAhead, g_input_delay + 2);
+                if (o.netplay->step_aside(m.index, at)) {
+                    m.aside_frame = at;
+                    std::printf("net: stepping aside after frame %llu%s\n", static_cast<unsigned long long>(at), net_time_said().c_str());
+                }
+            }
+        }
         if (o.netplay && m.index == o.local_seat) {
-            const bool parting = m.parting_frame && frame == m.parting_frame && !m.leave_plain; // (every board: no state to send)
-            if (parting) m.leave_next = true;
+            if (!o.netplay->later_states.empty()) tools::net_frame::answer_later(*o.netplay, g_net_rb.get(), frame, "net");
+            if (tools::net_frame::later_state_again(*o.netplay, frame)) // (a frame kept for later, run again: its state taken anew)
+                m.c.request_snapshot([&m, &o, board_walk, frame](uint32_t) {
+                    tools::net_frame::later_state(*o.netplay, frame, {}, g_ring, m.index, board_walk, "net");
+                });
+            const bool aside_now = m.aside_frame && frame == m.aside_frame; // (our board's state to all, as leaving: not leaving)
+            const bool parting = (m.parting_frame && frame == m.parting_frame && !m.leave_plain) || aside_now; // (every board: no state to send)
+            if (parting && !aside_now) m.leave_next = true;
+            if (aside_now) { // (watching from the next frame: a joiner of our own seat, the catch-up's rules asking for it again)
+                m.aside_frame = 0;
+                g_catching_up = true, g_watching = true, m.took_seat = false;
+                std::printf("net: stepped aside at frame %llu: watching, the seat kept%s\n", static_cast<unsigned long long>(frame),
+                            net_time_said().c_str());
+            }
             const std::vector<uint8_t> seats = tools::net_frame::board_requests(*o.netplay, o.boards, m.index, frame, parting);
             // (as its backup of this frame, or the whole state: leaving; tests and the old way: ONEBOARD_WHOLE_STATES=1)
             static const bool whole_states = std::getenv("ONEBOARD_WHOLE_STATES") != nullptr;
             if (!seats.empty()) // (one state for all who asked)
                 m.c.request_snapshot([&m, &o, backup_now, board_walk, seats, frame, parting](uint32_t) {
-                    if (!tools::net_frame::board_state_now(*o.netplay, *m.inputs, g_net_rb != nullptr, o.boards, m.index, frame, seats,
-                                                           parting, &g_one_board)) {
+                    const auto when = tools::net_frame::board_state_when(*o.netplay, *m.inputs, g_net_rb != nullptr, o.boards, m.index,
+                                                                         frame, seats, parting, &g_one_board);
+                    if (when == tools::net_frame::StateNow::later) { // (not final yet: sent once it is, answer_later)
+                        tools::net_frame::later_state(*o.netplay, frame, seats, g_ring, m.index, board_walk, "net");
+                        return;
+                    }
+                    if (when == tools::net_frame::StateNow::again) {
                         std::printf("board %zu: frame %llu guessed wrong or to be run again: its state taken when it is\n", m.index,
                                     static_cast<unsigned long long>(frame));
                         return;
                     }
-                    if (!parting && o.real_netboard && !whole_states) {
-                        backup_now(frame, seats);
-                        tools::net_frame::board_by_backup(*o.netplay, frame, seats, "net");
+                    if (!parting && o.real_netboard && !whole_states) { // (by backup to those that get them; whole to the rest)
+                        const auto [by_backup, whole] = tools::net_frame::backup_or_whole(*o.netplay, seats);
+                        if (!by_backup.empty()) {
+                            backup_now(frame, by_backup);
+                            tools::net_frame::board_by_backup(*o.netplay, frame, by_backup, "net");
+                        }
+                        if (!whole.empty()) tools::net_frame::board_whole(*o.netplay, g_ring, m.index, frame, whole, board_walk, "net");
                         return;
                     }
                     tools::net_frame::board_whole(*o.netplay, g_ring, m.index, frame, seats, board_walk, "net");
@@ -2768,18 +2925,24 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             double take_rate = 0;
             if (g_catching_up) { // (the window's step, tools/net_frame.hpp)
                 static tools::net_frame::CatchUp catch_up;
+                if (g_watching && !catch_up.watching && !catch_up.from) catch_up.keep_watching(); // (stepped aside, step 7: watching)
                 take = catch_up.frame_end(*o.netplay, o.boards, m.index, o.net_spectate, frame, "net");
                 take_at = catch_up.take_at, take_frame = catch_up.take_frame, take_rate = catch_up.take_rate;
                 const uint64_t behind = catch_up.behind, behind_first = catch_up.start_behind; // (how far caught up, for the status: by fives)
                 g_catch_percent = behind_first && behind <= behind_first
                                       ? static_cast<int>(100 * (behind_first - behind) / behind_first) / 5 * 5
                                       : 0;
+                g_watching = catch_up.watching;
                 if (take) {
                     // (rollback: snapshots and guesses again, every board from there, as the window; tests:
                     // GAMERUN_ROLLBACK_AT_SEAT=1, from the cabinet's frame instead (below))
                     static const bool at_seat = std::getenv("GAMERUN_ROLLBACK_AT_SEAT") != nullptr;
                     g_rollback_from = at_seat && take_at ? ~0ull : frame + 2;
                     g_catching_up = false;
+                    // (--net-auto-board, as the window's Auto: too slow catching up for every board, one board at once)
+                    if (g_auto_board && !o.net_spectate && g_one_board_frame == ~0ull && !g_one_board_wanted &&
+                        g_auto_board->slow_catch_up(catch_up.speed, tools::net_frame::CatchUp::kEveryBoardSpeed, "net"))
+                        g_one_board_wanted = true;
                 }
             }
             if (take) {
@@ -2852,8 +3015,9 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             me.boards = g_one_board_frame != ~0ull ? Status::Boards::one : Status::Boards::every;
             me.net = g_net_rb ? Status::Net::rollback : Status::Net::delay;
             if (g_input_delay_auto) { // (--input-delay auto: once a second, the window's rule: tools::DelayTuner::step)
-                static tools::DelayTuner tuner;
+
                 static auto checked = std::chrono::steady_clock::now();
+                if (g_catching_up) tools::net_frame::RoomPlanner::pause(*o.netplay); // (nothing measured while catching up)
                 if (const auto now = std::chrono::steady_clock::now(); now - checked >= std::chrono::seconds(1) && !g_catching_up) {
                     checked = now;
                     int one_way = -1;
@@ -2861,7 +3025,11 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                     for (std::size_t s = 0; s < o.boards && s < trips.size(); ++s)
                         if (s != o.local_seat && trips[s] >= 0) one_way = std::max(one_way, trips[s] / 2);
                     const auto [catches, late] = g_net_rb ? g_net_rb->take_catches() : std::pair<uint64_t, uint64_t>{0, 0};
-                    const uint64_t have = g_input_delay, want = tuner.step(one_way, g_net_rb != nullptr, late, have);
+                    const uint64_t have = g_input_delay;
+                    // (the room timing plan's delay once the authority has sent one: as the window)
+                    const int64_t planned = g_room_planner.step(*o.netplay, m.index, o.boards, g_net_rb ? o.net_rollback : 0, late, have, "net");
+                    // (no plan yet: the starting delay, as the window's)
+                    const uint64_t want = planned >= 0 ? static_cast<uint64_t>(planned) : std::clamp<uint64_t>(tools::DelayTuner::base(one_way, g_net_rb != nullptr), have ? have - 1 : 0, have + 1); // (a frame at a time)
                     if (want != have) {
                         g_input_delay = want;
                         net::events::add(net::events::Kind::delay, 0xFF, 0xFF, want, frame); // (the timeline, as the window's)
@@ -2874,7 +3042,11 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             }
             me.delay = static_cast<int16_t>(g_input_delay.load());
             me.auto_delay = g_input_delay_auto;
+            me.room = static_cast<int8_t>(g_input_delay_auto ? g_room_planner.room() : -1); // (the room timing plan: only with Auto)
+            me.floor = static_cast<int8_t>(g_room_planner.floor());
+            me.jitter = tools::net_frame::RoomPlanner::jitter(*o.netplay, m.index); // (and each seat's jitter here)
             if (g_catching_up) me.catch_up = static_cast<int8_t>(g_catch_percent.load());
+            me.watching = g_catching_up && g_watching;
             o.netplay->session().set_status(me);
         }
         // Into the board's input table (--input-delay frames on), and the
@@ -2988,7 +3160,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         if (o.net_replay && frame % tools::net_record::kHashEvery == 0 && m.index < 4) {
             static std::atomic<uint64_t> same[4], differ[4], first_differ[4];
             if (const uint64_t want = o.net_replay->hash(m.index, frame)) {
-                if (tools::Recording::ram_hash(m.bus.ram()) == want) ++same[m.index];
+                if (tools::self_spoken::net_hash(m.bus.ram()) == want) ++same[m.index];
                 else if (differ[m.index]++ == 0) {
                     first_differ[m.index] = frame;
                     std::printf("net replay: board %zu parts from the recorded game at frame %llu (its RAM hash differs; %llu checks the "
@@ -3010,6 +3182,32 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                         static_cast<unsigned long long>(state_hash([&m](m3::State& s) { m.sound.board.music()->state(s); })),
                         p.playing ? "playing" : "stopped", p.start, p.end, p.pos, p.volume_left, p.volume_right);
         }
+        // (tests: LONG_FRAME_LOG=1, a frame this board's main loop didn't finish in: its own frame counter (0x1000A4, its
+        // header's +0) not moved since the last frame's end, no block written, its link held a frame: a long frame)
+        if (static const bool long_log = std::getenv("LONG_FRAME_LOG") != nullptr; long_log) {
+            static std::array<uint32_t, 8> last{};
+            static std::array<uint64_t, 8> last_frame{};
+            if (m.index < last.size()) {
+                const uint32_t now = m.bus.read32(0x100004);
+                if (last_frame[m.index] + 1 == frame && now == last[m.index])
+                    std::printf("long frame: board %zu frame %llu (its frames %u, logic %u, mode %u, link step %u, vblanks %u/%u)\n",
+                                m.index, static_cast<unsigned long long>(frame), now, m.bus.read32(0x1000A8), m.bus.read8(0x10400A),
+                                m.bus.read8(0x10628D), m.bus.read8(0x100038), m.bus.read8(0x1061B7));
+                last[m.index] = now, last_frame[m.index] = frame;
+            }
+        }
+        if (static const bool own_log = std::getenv("OWN_2D_LOG") != nullptr; own_log) { // (tests: as tools::remote's own2d made)
+            std::string line = "own2d real board " + std::to_string(m.index) + " count " + std::to_string(m.bus.read32(0x1000A8)) + ":";
+            const auto ram = m.bus.ram();
+            for (uint32_t k = 0; k < 16; ++k) {
+                uint64_t h = 0xCBF29CE484222325ull;
+                for (uint32_t i = 0x180000 + k * 0x2000; i < 0x180000 + (k + 1) * 0x2000; ++i) h = (h ^ ram[i]) * 0x100000001B3ull;
+                char b[8];
+                std::snprintf(b, sizeof b, " %04x", static_cast<unsigned>(h & 0xFFFF));
+                line += b;
+            }
+            std::printf("%s\n", line.c_str()); // (one call: the boards' threads print at once)
+        }
         if ((o.link_record || o.link_standin || o.camera_test || o.drop_frame || o.clone_frame || o.one_board >= 0 || o.frame_hashes) &&
             !o.no_frame_hashes) { // (each frame's main RAM, and every 100th the whole board's, to compare the two runs)
             // (tests: GAMERUN_PARTS_FRAMES=FROM:TO, every frame there: its state's parts hashed, the CPU, the frame timing,
@@ -3024,8 +3222,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                                 m.index, static_cast<unsigned long long>(frame), at, h([&](m3::State& s) { m.c.state(s); }),
                                 h([&](m3::State& s) { m.timing.state(s); }), h([&](m3::State& s) { m.bus.netboard().state(s); }),
                                 h([&](m3::State& s) { m.bus.state(s); }),
-                                static_cast<unsigned long long>(tools::Recording::ram_hash(m.bus.ram())));
-                    if (g_ring) g_ring->abandon_cut(m.index); // (the network board's part saved alone: no cut under way)
+                                static_cast<unsigned long long>(tools::Recording::ram_hash(m.bus.ram())));                    if (g_ring) g_ring->abandon_cut(m.index); // (the network board's part saved alone: no cut under way)
                 });
             std::printf("board %zu frame %llu: RAM %016llx\n", m.index, static_cast<unsigned long long>(frame),
                         static_cast<unsigned long long>(tools::Recording::ram_hash(m.bus.ram())));
@@ -3082,6 +3279,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             if (o.netplay) { // (network play: the longest a frame waited for inputs, and how often over a frame, at the end)
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
                 m.input_wait_max = std::max(m.input_wait_max, ms);
+                m.input_wait_ms += ms;
                 if (ms > 1000.0 / recomp::FrameTiming::kRefreshHz) ++m.input_waits_long;
                 if (ms > 500) // (a long one: when, and whether guesses were allowed then (a hand-back's switch stops them))
                     std::printf("net: board %zu frame %llu waited %.0f ms for its inputs (%s)%s\n", m.index,
@@ -3091,11 +3289,12 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             }
             if (!got) throw recomp::OutOfBudget(m.c.cpu.pc); // (the session ended)
             const tools::InputTable::Inputs in_table = *got;
-            // (tests: NET_INPUT_LOG=B:FROM-TO, board B's inputs as read each time a frame in that range runs)
+            // (tests: NET_INPUT_LOG=B:FROM-TO, board B's inputs as read each time a frame in that range runs; B * for every board)
             if (static const char* spec = std::getenv("NET_INPUT_LOG"); spec) {
                 unsigned b = 0;
                 unsigned long long lo = 0, hi = 0;
-                if (std::sscanf(spec, "%u:%llu-%llu", &b, &lo, &hi) == 3 && m.index == b && frame >= lo && frame <= hi)
+                const bool all = spec[0] == '*' && std::sscanf(spec, "*:%llu-%llu", &lo, &hi) == 2;
+                if ((all || (std::sscanf(spec, "%u:%llu-%llu", &b, &lo, &hi) == 3 && m.index == b)) && frame >= lo && frame <= hi)
                     std::printf("input: board %zu frame %llu: %02x %02x %02x %02x (next set %llu)\n", m.index,
                                 static_cast<unsigned long long>(frame), in_table.bank0, in_table.bank1, in_table.controls,
                                 in_table.controls2, static_cast<unsigned long long>(m.inputs->next(m.index)));
@@ -3106,6 +3305,16 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             m.bus.inputs.controls2 = in_table.controls2;
         }
         if (o.max_frames && frame >= o.max_frames) throw recomp::OutOfBudget(m.c.cpu.pc); // --frames
+        // (tests: GAMERUN_TEST_FAIL=BOARD@FRAME, that board failing there: the game stops for every board, said, nobody
+        // left waiting (tools::Turns::abort))
+        static const std::pair<long long, unsigned long long> test_fail = [] {
+            long long b = -1;
+            unsigned long long f = 0;
+            if (const char* s = std::getenv("GAMERUN_TEST_FAIL")) std::sscanf(s, "%lld@%llu", &b, &f);
+            return std::pair{b, f};
+        }();
+        if (test_fail.first == static_cast<long long>(m.index) && frame == test_fail.second)
+            throw std::runtime_error("GAMERUN_TEST_FAIL: this board failing on purpose");
         // --net-watch: the network board's status registers, when they change.
         if (o.net_watch && m.comm) {
             const uint16_t s0 = m.comm->io(0x88), s1 = m.comm->io(0x8A);
@@ -3431,8 +3640,15 @@ void wait_seat(Machine& m, tools::Turns& turns, const Frozen& z) {
                 (unsigned long long)first, (unsigned long long)z.until, (unsigned long long)m.timing.frames());
 }
 
-void run(Machine& m, tools::Turns& turns) {
-    turns.wait(m.index);
+void run_board(Machine& m, tools::Turns& turns) {
+    bool failed = false;
+    try {
+        turns.wait(m.index);
+    } catch (const tools::Turns::Aborted& a) {
+        m.why = "the game stopped: " + a.reason;
+        turns.finish(m.index);
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     for (bool resume = m.loaded;;) {
         try {
@@ -3478,17 +3694,52 @@ void run(Machine& m, tools::Turns& turns) {
             continue;
         } catch (const recomp::OutOfBudget&) {
             m.why = "block limit reached";
+        } catch (const tools::Turns::Aborted& a) { // (another board failed: the game stopped for every board)
+            m.why = "the game stopped: " + a.reason;
         } catch (const recomp::MissingCode& e) {
-            m.why = e.what();
+            m.why = e.what(), failed = true;
         } catch (const recomp::GuestError& e) {
-            m.why = e.what();
+            m.why = e.what(), failed = true;
         } catch (const std::exception& e) {
-            m.why = std::string("error: ") + e.what();
+            m.why = std::string("error: ") + e.what(), failed = true;
         }
         break;
     }
+    if (failed) { // (a board failed: every board stopped with it, said, rather than the others waiting for it for good)
+        std::fprintf(stderr, "gamerun: board %zu failed at frame %llu: %s: the game stops\n", m.index,
+                     static_cast<unsigned long long>(m.timing.frames()), m.why.c_str());
+        std::printf("board %zu failed at frame %llu: %s: the game stops\n", m.index, static_cast<unsigned long long>(m.timing.frames()),
+                    m.why.c_str());
+        turns.abort("board " + std::to_string(m.index) + " failed: " + m.why);
+    }
     tools::one_board::Game::stopped(m.ob); // (--net-one-board: this machine's own board's shadows stop with it)
     m.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    // (said at once, not only in the end's summary: a board gone in the middle of a game is found from this line)
+    std::printf("board %zu: its run ended at frame %llu: %s\n", m.index, static_cast<unsigned long long>(m.timing.frames()),
+                m.why.c_str());
+    std::fflush(stdout);
+    turns.finish(m.index);
+}
+
+// A board's run, whatever ends it: the game stopped for every board (another failed, Turns::abort) from anywhere in
+// it (a shadow's wait between runs included) ends this one too, said, its part of the meetings let go.
+void run(Machine& m, tools::Turns& turns) {
+    try {
+        run_board(m, turns);
+        return;
+    } catch (const tools::Turns::Aborted& a) {
+        m.why = "the game stopped: " + a.reason;
+    } catch (const std::exception& e) { // (thrown between its runs: a shadow's state loaded in its wait, say)
+        m.why = std::string("error: ") + e.what();
+        std::fprintf(stderr, "gamerun: board %zu failed at frame %llu: %s: the game stops\n", m.index,
+                     static_cast<unsigned long long>(m.timing.frames()), m.why.c_str());
+        std::printf("board %zu failed at frame %llu: %s: the game stops\n", m.index, static_cast<unsigned long long>(m.timing.frames()),
+                    m.why.c_str());
+        turns.abort("board " + std::to_string(m.index) + " failed: " + m.why);
+    }
+    tools::one_board::Game::stopped(m.ob);
+    std::printf("board %zu: its run ended at frame %llu: %s\n", m.index, static_cast<unsigned long long>(m.timing.frames()), m.why.c_str());
+    std::fflush(stdout);
     turns.finish(m.index);
 }
 
@@ -4221,6 +4472,12 @@ int main(int argc_given, char** argv_given) {
         std::thread([] {
             for (;;) std::this_thread::sleep_for(std::chrono::seconds(2)), std::fflush(stdout);
         }).detach();
+    // (tests: GAMERUN_CRASH_DIR=DIR, a crash's report there (what, the stack, a dump), as the window keeps one: a test
+    // machine gone without a word found from it, net-cases sets it, 2026-11-27)
+    if (const char* dir = std::getenv("GAMERUN_CRASH_DIR")) {
+        std::filesystem::create_directories(dir);
+        tools::report::catch_crashes(std::string(dir) + "/", "gamerun");
+    }
     // (an argument @FILE: the file's words in its place: a long --press list, Windows' command line being 32 KB)
     std::deque<std::string> words; // (a deque: its strings stay where they are as it grows)
     std::vector<char*> args;
@@ -4631,6 +4888,15 @@ int main(int argc_given, char** argv_given) {
         else if (arg == "--one-board-late") o.one_board_late = true;
         else if (arg == "--one-board-whole" && i + 1 < argc) o.one_board_whole = std::strtoull(argv[++i], nullptr, 0);
         else if (arg == "--camera-events") o.camera_events = true;
+        else if (arg == "--self-spoken" && i + 1 < argc) { // N@FROM: docs/slow-players.md, step 5, option 3's proof
+            unsigned n = 0;
+            unsigned long long from = 0;
+            if (std::sscanf(argv[++i], "%u@%llu", &n, &from) != 2) {
+                std::fprintf(stderr, "gamerun: --self-spoken N@FROM\n");
+                return 2;
+            }
+            o.self_spoken = static_cast<int>(n), o.self_spoken_from = from;
+        }
         else if (arg == "--script-actions") o.script_actions = true;
         else if (arg == "--map-trace" && i + 1 < argc) { // FROM:N
             char* end = nullptr;
@@ -4799,6 +5065,7 @@ int main(int argc_given, char** argv_given) {
     // hashes printed, to compare with a machine of the game
     if (o.net_replay) {
         o.boards = o.net_replay->boards, o.parallel = true, o.frame_hashes = true;
+        if (std::getenv("GAMERUN_COST_EVERY")) o.parallel = false; // (measuring every board's cost: in turns, one after another)
         if (!o.load_state) o.load_state = net_replay_state.c_str();
         if (!blocks_given) o.blocks = INT64_MAX / 2;
         if (!o.max_frames) o.max_frames = o.net_replay->end();
@@ -5220,7 +5487,9 @@ int main(int argc_given, char** argv_given) {
             join_state = std::move(*state);
             // (--net-catch-up: the cabinet once caught up; a spectator catches up too, as the window's does (since issue
             // 9), only taking no cabinet: gamerun's spectators left it out, the window's code untested by them)
-            g_catching_up = o.net_catch_up;
+            // (the line below had only the first: a spectator joined in progress ran paced from the state at once, into
+            // its 2 s lag, and stood half a second, net-cases g16e/g16o, 2026-11-29)
+            g_catching_up = o.net_catch_up || o.net_spectate;
             std::printf("net: running on from the host's frame %llu (%zu KB, %zu KB packed)\n",
                         static_cast<unsigned long long>(*start->state_frame), join_state.size() / 1024, start->state.size() / 1024);
         }
@@ -5460,6 +5729,7 @@ int main(int argc_given, char** argv_given) {
 #endif
   for (;;) { // (network play: again from the host's state, a machine out of step)
     tools::Turns& turns = *turns_ptr;
+    if (o.netplay) o.netplay->node_check().one_board_gone(); // (its one board's set-up, pointing at the boards, goes now)
     machines.clear();
     if (o.netplay && o.net_one_board) { // (--net-one-board: wanted again, as the window's game started again; set up anew)
         if (g_one_board_frame != ~0ull) {
@@ -5475,6 +5745,12 @@ int main(int argc_given, char** argv_given) {
         machines.push_back(std::make_unique<Machine>(i, roms, functions));
         machines.back()->c.set_blocks(blocks);
         m3::games::install_spikeout_hooks(machines.back()->c);
+        if (o.self_spoken >= 0 && static_cast<int>(i) != o.self_spoken) { // --self-spoken N@FROM: the other boards
+            static std::vector<std::unique_ptr<SelfSpoken>> spoken;
+            spoken.push_back(std::make_unique<SelfSpoken>(
+                SelfSpoken{machines.back().get(), static_cast<uint32_t>(o.self_spoken), o.self_spoken_from}));
+            machines.back()->c.set_hook(self_spoken_hook, spoken.back().get());
+        }
         if ((o.camera_trace && i == 0) || o.camera_events || o.script_actions) { // (--camera-events, --script-actions: every board)
             Machine& m = *machines.back();
             m.camera.trace_left = i == 0 ? o.camera_trace : 0;
@@ -5799,6 +6075,13 @@ int main(int argc_given, char** argv_given) {
                     static_cast<unsigned long long>(g_pace.frames), g_pace.seconds,
                     static_cast<double>(g_pace.frames) / g_pace.seconds, recomp::FrameTiming::kRefreshHz,
                     static_cast<unsigned long long>(g_pace.late), g_pace.worst);
+    if (!g_pace.windows.empty()) { // (each 300 frames' speed: the median, the slowest, how many under 55)
+        std::vector<double> w = g_pace.windows;
+        std::sort(w.begin(), w.end());
+        std::printf("Pace steady: each 300 frames' speed: median %.2f a second, the slowest %.2f, %zu of %zu under 55\n",
+                    w[w.size() / 2], w.front(), static_cast<std::size_t>(std::lower_bound(w.begin(), w.end(), 55.0) - w.begin()),
+                    w.size());
+    }
     if (g_speed.measured()) std::printf("%s\n", g_speed.summary().c_str()); // (the window's: tools/speed_report.hpp)
     std::printf("CPU time: %.2f s (the whole process, every thread)\n", m3::process_cpu_seconds());
     return 0;

@@ -50,6 +50,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -111,7 +112,10 @@ constexpr uint32_t kTasksReturn = 0x11AE0, kWakeFlag = 0x10004B;
 // In 0x36E94, its frames pushed and its time taken, its wait while the decrementer is negative (0x36F24; just
 // after, it reads the wake flag for its idle wait): the decrementer's interrupt (0x900) bumps the flag, the
 // board's wake-up.
-constexpr uint32_t kBeforeIdle = 0x36F24;
+constexpr uint32_t kBeforeIdle = 0x36F24, kIdleLoop = 0x36F44; // (and its wait for any interrupt, -32709(r13) changing)
+// The 2D picture queue's wait for a free slot (fn_00008948: 0x1878A0 +904 the read index, +906 the write index, 32 slots):
+// the video interrupt's 2D jobs (0xB4AC) free them.
+constexpr uint32_t kPictureQueueWait = 0x8954;
 // The vblank wait's loop (0x36E08, until -32712(r13), the vblank count, changes) and a transfer's (0x4DD8, the OS
 // waiting for 0x7100B4 to clear when the transfer is done): in a side run that goes through the drawing, no
 // vblank comes and no transfer is made (device writes held), so each is let through there.
@@ -435,7 +439,37 @@ public:
     void stop_making(std::size_t seat) {
         settle();
         if (Remote* r = find(seat))
-            r->making = false, r->shadowed = true, r->pending = ~0ull, r->camera.clear(), r->hand_back_asked = false, r->stop_after = 0;
+            r->making = false, r->shadowed = true, r->pending = ~0ull, r->camera.clear(), r->hand_back_asked = false, r->stop_after = 0,
+            r->spoken = false, r->speak_asked = false;
+    }
+    // Step 5, option 3 (docs/slow-players.md): a cabinet out of the team spoken for by its own machine (its real packets
+    // put in as they leave, tools::NodeCheck): one made here stops its side runs now; one run whole (a shadow) is handed
+    // back as that (ask_hand_back's stop, no seed: nothing goes on from it). Back to a board by a shadow as any (stop_making).
+    void speak(std::size_t seat) {
+        settle();
+        Remote* r = find(seat);
+        if (!r) return;
+        if (r->making) r->spoken = true, r->camera.clear(), r->pending = ~0ull;
+        else if (r->shadowed && !r->hand_back_asked) r->speak_asked = true, r->hand_back_asked = true, r->stop_after = 0;
+    }
+    bool spoken(std::size_t seat) const {
+        for (const Remote& r : remotes_)
+            if (r.seat == seat) return r.spoken;
+        return false;
+    }
+    // A made cabinet's own game mode (0x10400A, game_mode: kept as its own, kCabinetOwn), as its last side run left it;
+    // none known: 0xFF.
+    uint8_t own_game_mode(std::size_t seat) const {
+        for (const Remote& r : remotes_)
+            if (r.seat == seat && r.making)
+                for (std::size_t i = 0; i < own_.size() && i < r.own.size(); ++i)
+                    if (own_[i] == 0x10400A) return r.own[i];
+        return 0xFF;
+    }
+    bool speak_asked(std::size_t seat) const {
+        for (const Remote& r : remotes_)
+            if (r.seat == seat) return r.speak_asked;
+        return false;
     }
     // Its main board still running, about to go (its network board `netboard`): taken as its shadow, so that
     // ask_hand_back hands it over as a shadow's (where it stops, a slave's next count caught up here).
@@ -627,6 +661,9 @@ private:
         // its dispatcher of the count after that started, to run that count on as it once handed back; the first
         // link run then takes its working record as its shadow left it)
         bool hand_back_asked = false, catch_up = false, first_link_working = false;
+        // (step 5, option 3: out of the team, its packets its real ones (tools::NodeCheck::set_spoken): nothing run for it
+        // here but its network board; speak_asked: its shadow handed back as that, no seed wanted)
+        bool spoken = false, speak_asked = false;
         uint32_t stop_after = 0, saved_count = 0;
         std::shared_ptr<const std::vector<uint8_t>> saved_world, view_world; // (this board's world before its tasks of that count, and after it: shared, so a rollback's copy of the module each frame copies a pointer, not 8 MB)
         std::vector<uint8_t> regions; // (its characters' pose buffers, kPoses-, from its animation steps run here)
@@ -720,6 +757,26 @@ private:
     // and the other reads the newest record once).
     bool ready(const Remote& r) const;
     void merge_own(const std::vector<uint8_t>& own);
+    // Its frame's interrupt, which side runs never take (the decrementer's, 0x4878, once a frame at its vblank, while its
+    // drawing waits for it): its cabinet buttons read as 0x5114 reads them (0x100110 held, +4 pressed, +8 released, +0xC
+    // toggled; the same ports as its main buttons, `now`), then its hook (-32744(r13), 0x11D54 in the game): its 2D jobs
+    // (0xB4AC: its pictures' slots aged, without which its picture manager runs out and halts the game, 0x8704: a made
+    // cabinet on a continue screen, 2026-11-27), its coin meters, and outside the test modes start_buttons (a START on the
+    // continue screen or in attract: a credit spent, a continue, a join), the statistics, PLEASE WAIT / LINKING NOW. Its
+    // writes kept as its side run's are (its own variables, its own areas). Step 5 (docs/slow-players.md): one board
+    // through a cabinet's continues and joins without a shadow. Tests: ONEBOARD_NO_INTERRUPT=1, as before (none).
+    static void frame_interrupt(Exec& e, uint32_t now, const recomp::Context::Aside& aside) {
+        static const bool off = std::getenv("ONEBOARD_NO_INTERRUPT") != nullptr;
+        if (off) return;
+        const uint32_t was = e.bus.read32(0x100110);
+        e.bus.write32(0x100110, now), e.bus.write32(0x100114, now & ~was), e.bus.write32(0x100118, was & ~now);
+        e.bus.write32(0x10011C, e.bus.read32(0x10011C) ^ (now & ~was));
+        const uint32_t hook = e.bus.read32(0x100018);
+        if (!hook) return;
+        e.c.cpu = aside.cpu;
+        e.c.cpu.msr &= ~recomp::Context::kMsrEE;
+        e.c.call(hook);
+    }
     // (a cabinet's own areas written in, through the bus (journalled), those of the link's players left as they are)
     void put_regions(const std::vector<uint8_t>& regions) { put_regions(bus_, regions); }
     void put_regions(m3::Bus& bus, const std::vector<uint8_t>& regions) {
@@ -836,7 +893,8 @@ private:
         std::map<uint32_t, Prof> profile;
         std::string failed;
         std::vector<uint32_t> ahead;
-        std::vector<std::pair<Remote*, uint32_t>> lost; // (counts whose world step ran long: their cabinet's next frame lost)
+        std::vector<std::tuple<Remote*, uint32_t, uint32_t>> lost; // (counts whose world step ran long or whose flow waited
+                                                                 // frames: their cabinet's next frames lost, how many)
     };
     // A count's world step (its tasks) that ran over 4/5 of a frame: its cabinet's main board would have run past its
     // next wake-up (its link, flow and drawing besides), so its frame after the one it reached the count in is lost
@@ -844,11 +902,13 @@ private:
     // too (2026-11-07: an area's set-up at count 0xC5C, 2.87 M cycles against ~160 k: the master held at 4132, this
     // board at 4133; 0x265D's 1.71 M, no frame lost: half a frame (1.44 M) was too few; tools/onepc-diff.ps1). A
     // guess from the step alone (the drawing's share unknown here): a wrong one shows in the real-block check.
-    void lose_after(Remote& r, uint32_t count) const {
-        const uint64_t frame = frame_for(r, count) + 1; // (a slave's step comes before its link reaches the count)
-        if (!missed(r, frame)) r.missed.push_back(frame);
-        if (std::getenv("ONEBOARD_LOST_LOG"))
-            std::printf("seat %zu: count %u's world step long: its frame %llu lost\n", r.seat, count, static_cast<unsigned long long>(frame));
+    void lose_after(Remote& r, uint32_t count, uint32_t frames = 1) const {
+        for (uint32_t k = 1; k <= frames; ++k) {
+            const uint64_t frame = frame_for(r, count) + k; // (a slave's step comes before its link reaches the count)
+            if (!missed(r, frame)) r.missed.push_back(frame);
+            if (std::getenv("ONEBOARD_LOST_LOG"))
+                std::printf("seat %zu: count %u: its frame %llu lost\n", r.seat, count, static_cast<unsigned long long>(frame));
+        }
     }
     struct Exec {
         recomp::Context& c;
@@ -856,6 +916,9 @@ private:
         double& whole;
         int& depth;
         bool inside = false, in_tasks = false, in_drawing = false;
+        // (its flow's waits for a vblank this side run (the mode's own code, in the middle of its frame: a mode change's): each
+        // a frame its real board spends waiting, which no side run gets (no vblank comes to one): mid_wait)
+        uint32_t mid_waits = 0;
         bool given = false; // (a worker's: its buttons and frames given it, worked out on this board's thread)
         Worker* paged = nullptr; // (a worker's: its RAM put back as the pages it marked, no journal)
         Stats* stats = nullptr;  // (a worker's: its counts, not this board's)
@@ -1014,9 +1077,48 @@ private:
                 }
         }
     };
+    // A side run of a cabinet's flow (not its tasks, not a capture's drawing) reaching the vblank wait (0x36E04): the mode's
+    // own code waiting for the next vblank in the middle of its frame (a mode change's: the continue's end, mode 15). Its
+    // real board spends the rest of that frame there; its pass ends a frame late, its next frame lost (side_run: lose_after).
+    // Counted, and let through (no vblank comes to a side run: its count moved on, as a capture's drawing has it). Before,
+    // the run went round the wait until its budget ran out, the made cabinet a frame ahead of its real one for good
+    // (tools/onepc-diff.ps1 from build/onepc/mash-10890.state: the games apart at 20036, 2026-11-28). Exact, no cycles
+    // guessed: in this emulator a frame isn't long for its work (a CPU four times as fast, the same long frames).
+    // The set-ups (mode_sel_int 0x4A630, mode_over_int ...) run frames of their own this way, no link step between them:
+    // the vblank waits (0x36E08 going round: the count -32712(r13) as its r3 had it) and the main loop's end (0x36E94: its
+    // decrementer wait 0x36F24 while DEC is negative, then 0x36F44 for any interrupt, -32709(r13)). Each vblank that
+    // would end such a wait is made here as the real one is (inner_vblank): one frame of its real board's.
+    static bool inner_frames() { static const bool on = std::getenv("ONEBOARD_INNER_FRAMES") != nullptr; return on; } // (tests, unproved: off)
+    static void mid_wait(Exec& e, uint32_t pc) {
+        if (!inner_frames()) return;
+        constexpr uint32_t kAnyInterrupt = 0x10003B;
+        if (pc == kVblankLoop && e.bus.read8(kVblankCount) == static_cast<uint8_t>(e.c.cpu.gpr[3])) inner_vblank(e);
+        else if (pc == kBeforeIdle && static_cast<int32_t>(e.c.read_dec()) < 0) inner_vblank(e);
+        else if (pc == kIdleLoop && e.bus.read8(kAnyInterrupt) == static_cast<uint8_t>(e.c.cpu.gpr[3]))
+            e.bus.write8(kAnyInterrupt, static_cast<uint8_t>(e.bus.read8(kAnyInterrupt) + 1)); // (its decrementer's, that frame)
+        else if (pc == kPictureQueueWait) { // (the 2D picture queue not yet done: the next vblank's 2D jobs go on with it)
+            constexpr uint32_t kQueue = 0x1878A0;
+            // (fn_00008948 goes round until +904 is +906 + 1 (of 32): every job queued done)
+            if (e.bus.read16(kQueue + 904) != (e.bus.read16(kQueue + 906) + 1u) % 32u) inner_vblank(e);
+        }
+    }
+    // A vblank in a side run's own frame: as the video interrupt (0x4878): DEC loaded from -32716(r13), the vblank count
+    // and the any-interrupt count raised, then its hook (frame_interrupt's), the run's CPU put back after.
+    static void inner_vblank(Exec& e) {
+        if (++e.mid_waits > 600) throw std::runtime_error("a wait of its own over 600 vblanks"); // (never ending: as before)
+        const ppc::CpuState saved = e.c.cpu;
+        e.c.write_dec(e.bus.read32(0x100034));
+        e.bus.write8(kVblankCount, static_cast<uint8_t>(e.bus.read8(kVblankCount) + 1));
+        e.bus.write8(0x10003B, static_cast<uint8_t>(e.bus.read8(0x10003B) + 1));
+        recomp::Context::Aside aside{};
+        aside.cpu = saved;
+        frame_interrupt(e, e.now, aside);
+        e.c.cpu = saved;
+    }
     static void worker_hook(recomp::Context&, uint32_t pc, void* user) {
         Exec& e = *static_cast<Exec*>(user);
         if (e.in_tasks && pc == kVblankWait) throw TasksDrawing{};
+        if (e.inside && !e.in_drawing) mid_wait(e, pc); // (its tasks too: a 2D task's picture queue)
         if (e.inside && pc == kTransferLoop) e.bus.write8(kTransferBusy, 0);
         if (e.inside) handshake_hook(e, pc);
     }
@@ -1141,7 +1243,7 @@ private:
                 if (!heavy_frames_ || s.first_heavy < first_heavy_) first_heavy_ = s.first_heavy;
                 heavy_frames_ += s.heavy;
             }
-            for (const auto& [r, count] : s.lost) lose_after(*r, count);
+            for (const auto& [r, count, frames] : s.lost) lose_after(*r, count, frames);
             s.lost.clear();
             if (failed_.empty() && !s.failed.empty()) failed_ = s.failed;
             if (w->net->misses && failed_.empty())
@@ -1203,7 +1305,7 @@ private:
 
 
 inline bool Cabinets::started(Remote& r, uint32_t logic) {
-    if (r.shadowed) return false;
+    if (r.shadowed || r.spoken) return false; // (spoken: nothing run for it, speak)
     if (!r.camera.empty()) return true;
     Seed s;
     if (!r.seeder || !r.seeder(r.seat, logic, s) || s.camera.size() != kCameraBytes || s.own.size() != own_.size()) return false;
@@ -1248,6 +1350,7 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
     // (its buttons, 0x5094's words, for its frame of this count; its toggles flipped once a frame)
     const uint64_t frame = e.given ? e.frame : frame_for(r, logic); // (a worker's: given it, worked out on this board's thread)
     const uint32_t now = e.given ? e.now : held_(r.seat, frame), was = e.given ? e.was : held_(r.seat, frame - 1);
+    if (!e.given) e.now = now, e.was = was; // (its buttons for an inner vblank's interrupt: inner_vblank)
     e.bus.write32(0x100100, now), e.bus.write32(0x100104, now & ~was), e.bus.write32(0x100108, was & ~now);
     if (r.toggled_at != frame) e.bus.write32(0x10010C, e.bus.read32(0x10010C) ^ (now & ~was)), r.toggled_at = frame;
     // (its local player, its number, its time's entry: as 0x11C3C sets them)
@@ -1283,7 +1386,18 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
             e.c.cpu.gpr[12] = kCamera;
             e.c.call(kCameraView);
         } else {
+            e.mid_waits = 0;
+            const uint64_t flow_t0 = e.c.cycles();
             e.c.call(pc);
+            // (its flow's own cycles: a mode's work (a picture unpacked at a mode change: 0x8EFC, 2 frames at 20034 from
+            // mash-10890) is its frame's as much as its tasks' are; judged with them below. Its waits' frames counted apart)
+            const uint64_t flow_cycles = !inner_frames() || e.mid_waits ? 0 : e.c.cycles() - flow_t0;
+            if (pc == kModeDispatch && e.mid_waits && count) { // (its flow waited for a vblank: its next frame lost, mid_wait)
+                if (std::getenv("ONEBOARD_LOST_LOG"))
+                    std::printf("seat %zu: count %u's flow waited for %u vblank(s)\n", r.seat, count, e.mid_waits);
+                if (e.stats) e.stats->lost.emplace_back(&r, count, e.mid_waits);
+                else lose_after(r, count, e.mid_waits);
+            }
             if (pc == kModeDispatch && tasks) { // (and its frame's tasks, up to the drawing: the world's step)
                 e.c.cpu = aside.cpu;
                 e.c.cpu.msr &= ~recomp::Context::kMsrEE;
@@ -1310,6 +1424,8 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                         for (uint32_t a : {0x150u, 0x151u, 0x152u, 0x153u, 0x15Cu, 0x15Du, 0x15Eu, 0x15Fu}) e.bus.write8(kLinkMemory + a, r.link[a]);
                     e.in_tasks = true;
                     const uint64_t t0 = e.c.cycles();
+                    const uint32_t waits_from = e.mid_waits; // (its tasks' own waits for a vblank: mid_wait)
+                    uint64_t irq = 0; // (its interrupt's cycles: not its world step's, which its lost frames are judged by)
                     const uint32_t task_count = e.bus.read32(kTaskCount);
                     uint32_t entry = kTaskList;
                     for (uint32_t i = 0; i < task_count && i < 1024; ++i) {
@@ -1320,7 +1436,11 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                             try {
                                 e.c.call(e.bus.read32(entry + 12));
                             } catch (const TasksDrawing&) {
-                                // (its vblank wait (0x36E04): the vblank comes, the wait clears its count; this frame's taken)
+                                // (its vblank wait (0x36E04): its interrupt comes, then the wait clears its count; this
+                                // frame's taken)
+                                const uint64_t c0 = e.c.cycles();
+                                frame_interrupt(e, now, aside);
+                                irq += e.c.cycles() - c0;
                                 e.bus.write8(kVblankCount, 0);
                                 r.vblank_taken = true;
                             }
@@ -1328,14 +1448,28 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                         entry += e.bus.read32(entry + 8);
                     }
                     e.in_tasks = false;
-                    if (e.c.cycles() - t0 > 400'000 && std::getenv("ONEBOARD_LOST_LOG"))
-                        std::printf("seat %zu: count %u's world step %llu cycles\n", r.seat, count,
-                                    static_cast<unsigned long long>(e.c.cycles() - t0));
-                    if (e.c.cycles() - t0 > timing_.frame_cycles() * 4 / 5) {
-                        if (e.stats) e.stats->lost.emplace_back(&r, count);
+                    if (const uint32_t waited = e.mid_waits - waits_from; waited && count) {
+                        if (std::getenv("ONEBOARD_LOST_LOG"))
+                            std::printf("seat %zu: count %u's tasks waited for %u vblank(s)\n", r.seat, count, waited);
+                        if (e.stats) e.stats->lost.emplace_back(&r, count, waited);
+                        else lose_after(r, count, waited);
+                    }
+                    // (its interrupt comes every frame: one past its vblank wait for good (most frames) takes it after
+                    // its frame's work)
+                    if (!r.vblank_taken) {
+                        const uint64_t c0 = e.c.cycles();
+                        frame_interrupt(e, now, aside);
+                        irq += e.c.cycles() - c0;
+                    }
+                    const uint64_t step = e.c.cycles() - t0 - irq + flow_cycles;
+                    if ((step > 400'000 || irq > 200'000) && std::getenv("ONEBOARD_LOST_LOG"))
+                        std::printf("seat %zu: count %u's world step %llu cycles, its interrupt %llu\n", r.seat, count,
+                                    static_cast<unsigned long long>(step), static_cast<unsigned long long>(irq));
+                    if (step > timing_.frame_cycles() * 4 / 5) {
+                        if (e.stats) e.stats->lost.emplace_back(&r, count, 1u);
                         else lose_after(r, count);
                     }
-                    if (e.c.cycles() - t0 > kHeavyWork) {
+                    if (step > kHeavyWork) {
                         if (e.stats) { if (!e.stats->heavy++) e.stats->first_heavy = e.at_frame; }
                         else if (!heavy_frames_++) first_heavy_ = timing_.frames();
                     }
@@ -1383,6 +1517,19 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
         for (uint32_t i = 0; i < kCameraBytes; ++i) r.camera[i] = e.bus.read8(kCamera + i);
     for (std::size_t k = 0; k < own_.size(); ++k) r.own[k] = e.bus.read8(own_[k]);
     if ((pc == kAnimationStep || tasks) && r.regions.size() == kRegionBytes) regather(r.regions, e.bus.ram());
+    // (tests: OWN_2D_LOG=1, its own 2D area (0x180000-0x19FFFF) after its frame's tasks, 16 chunks' hashes, by its count:
+    // gamerun's LONG_FRAME_LOG... OWN_2D_LOG prints the real board's the same way, to find where a made cabinet drifts)
+    if (static const bool own_log = std::getenv("OWN_2D_LOG") != nullptr; own_log && tasks && pc == kModeDispatch && r.regions.size() == kRegionBytes) {
+        std::string line = "own2d made seat " + std::to_string(r.seat) + " count " + std::to_string(count) + ":";
+        for (uint32_t k = 0; k < 16; ++k) {
+            uint64_t h = 0xCBF29CE484222325ull;
+            for (uint32_t i = k * 0x2000; i < (k + 1) * 0x2000; ++i) h = (h ^ r.regions[i]) * 0x100000001B3ull;
+            char b[8];
+            std::snprintf(b, sizeof b, " %04x", static_cast<unsigned>(h & 0xFFFF));
+            line += b;
+        }
+        std::printf("%s\n", line.c_str());
+    }
     if (flags) *flags = e.bus.read32(character ? character : aside.cpu.gpr[14]);
     if (pc == kModeDispatch) {
         std::vector<uint32_t>& ahead = e.stats ? e.stats->ahead : ahead_record_;
@@ -1433,6 +1580,7 @@ inline bool Cabinets::hook(uint32_t pc) {
     if (in_link_ && pc == kLinkSkipped) throw LinkSkipped{};
     if (main_.in_tasks && pc == kVblankWait) throw TasksDrawing{};
     if (main_.inside) { // (a transfer its tasks wait for (a banner's tiles): done at once, its device writes held)
+        if (!main_.in_drawing) mid_wait(main_, pc);
         if (pc == kTransferLoop) bus_.write8(kTransferBusy, 0);
         handshake_hook(main_, pc);
         return true;
@@ -2005,6 +2153,12 @@ inline void Cabinets::hand_back(std::size_t seat, const Seed& seed, std::span<co
     if (!r || !r->netboard) return;
     m3::NetBoardDevice& netboard = *r->netboard;
     start_making(seat, netboard, ram, last);
+    if (r->speak_asked) { // (handed back as spoken: its network board on, nothing else; no seed used)
+        r->shadowed = false, r->hand_back_asked = false, r->stop_after = 0, r->catch_up = false;
+        r->spoken = true, r->speak_asked = false, r->camera.clear(), r->pending = ~0ull;
+        r->saved_world.reset(), r->view_world.reset();
+        return;
+    }
     if (std::getenv("HANDBACK_LOG")) { // (tests: what a hand-back starts its side runs from)
         const auto own_at = [&](uint32_t a) {
             const auto it = std::find(own_.begin(), own_.end(), a);
@@ -2112,7 +2266,7 @@ inline void Cabinets::meet(uint64_t frame, uint64_t t) {
             }
             r.written_frame = frame;
             settle(); // (its link run wants its side runs' results)
-            if (!missed(r, frame)) {
+            if (!missed(r, frame) && !r.spoken) { // (spoken: its packets put in as they leave, NodeCheck::patch)
                 if (ready(r)) link_run(r, frame);
                 else r.pending = frame;
             }

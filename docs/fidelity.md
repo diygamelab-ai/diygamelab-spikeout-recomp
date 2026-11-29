@@ -413,6 +413,25 @@ Only a real Model 3 could still differ, where the two emulators agree.
 The dumps hold the ROM's models and textures: kept outside the repository
 (Z:\Emu\tmp\van), never committed.
 
+### Quads drawn whole: their corners once a quad (2026-11-28)
+
+The owner's window dropped to 60-90 pictures a second on stage 1's way out
+of Spiker's camp (render scale 4, smooth motion, quads on), every other
+place fine; the game itself at 57.52 throughout, the GPU 91% busy. Off,
+quads: 36% and 100 a second. The view (the owner's F9 at 6119) has ~4,000
+quads drawn whole (the coast road ~1,800); each pixel of each re-read the
+quad (192 bytes) and re-projected its four corners to the screen, the same
+for every pixel of it: gamerun --gpu-time 4 --wide 93 --quads, 10.2 ms of
+the GPU a frame, 3.2 with that arithmetic left out, 3.0 with quads off.
+Now scene.vert works out the corners on the screen and their 1 / distance
+once a vertex (flat outputs) and scene.frag only does what depends on the
+pixel: 4.1 ms; the window 45% busy at a steady 100. The same arithmetic in
+the same order: the GPU pictures hash the same as before (stage 1's way
+out, the coast road, the shipyard, the reception hall; 60 frames each, at
+render scale 1 and 4). The window's GPU drawing only: nothing in the game
+or the network changes. (SPIKEOUT_BATCH_KINDS, triangles with their own
+pipeline: 9.0 ms then, not the cause.)
+
 ## Sound board
 
 `m3::SoundBoard` and `m3::Scsp` are adapted from Supermodel's SCSP (ElSemi's,

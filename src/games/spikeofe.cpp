@@ -150,11 +150,16 @@ constexpr std::array kCodeEntries = {
 // wait's loop (0x36E08), gone round at once (m3::games::set_idle_skip).
 // And the cabinets' handshake (0x6F434, called from the mode dispatch's mode 5; its two ends meet at 0x6F504): run on the
 // side for another cabinet, it reads the other nodes through that cabinet's own node table, put in for it there.
+// And the link's handshake (0x6DCB0), called each frame right after the nodes' headers and records are copied in
+// (0x6EFD8, 0x6F0A0) and before anything reads them: a cabinet out of the team seen by the others only through the
+// parts of its packet they read (docs/slow-players.md, step 5, option 3; gamerun --self-spoken).
+// And the 2D picture queue's wait for a free slot (0x8954, fn_00008948), which the video interrupt's 2D jobs free: a
+// side run of a cabinet's flow (a set-up's own frames: tools::remote::Cabinets::mid_wait) has its vblank come there.
 constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795Cu, 0x0002C4DCu,
                                0x00033A6Cu, 0x00032578u, 0x0000C670u, 0x0005AB18u, 0x0005A874u,
                                0x0006DA90u, 0x00021C88u, 0x00022750u, 0x00026070u, 0x000492ACu, 0x00036E94u,
                                0x00036E04u, 0x00062AF4u, 0x00036E08u, 0x00004DD8u, 0x00036F24u,
-                               0x00036EF8u, 0x00036F44u, 0x000118ACu, 0x0006F434u, 0x0006F504u};
+                               0x00036EF8u, 0x00036F44u, 0x000118ACu, 0x0006F434u, 0x0006F504u, 0x0006DCB0u, 0x00008954u};
 
 } // namespace
 

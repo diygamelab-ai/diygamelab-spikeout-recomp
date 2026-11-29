@@ -22,6 +22,14 @@ layout(location = 1) out float shade;
 layout(location = 2) out vec3 normal;
 layout(location = 3) flat out uint polygon;
 layout(location = 4) flat out uint quad;
+// A quad drawn whole: its corners on the screen (screen pixels) and their 1 / distance, the same at every pixel of
+// it, so worked out here once a vertex rather than at each pixel (scene.frag's quad_attributes re-read and
+// re-projected the four corners at every pixel: stage 1's way out of Spiker's camp, ~4,000 quads drawn whole, took
+// the GPU 10.2 ms a frame at render scale 4, 4.1 now, the pictures the same by their hashes; the owner's window
+// dropped to 60-90 pictures a second there with smooth motion, 2026-11-28)
+layout(location = 5) flat out vec4 quad_x;
+layout(location = 6) flat out vec4 quad_y;
+layout(location = 7) flat out vec4 quad_iw;
 
 void main() {
     const Polygon p = polygons[polygon_in];
@@ -41,4 +49,15 @@ void main() {
     normal = normal_in;
     polygon = polygon_in;
     quad = quad_in;
+    quad_x = quad_y = quad_iw = vec4(0.0);
+    if (quad_in != kNoQuad) { // (as the pixels did it: the same arithmetic, in the same order)
+        const Quad q = quads[quad_in];
+        const Viewport V = viewports[p.flags.z];
+        for (int i = 0; i < 4; ++i) {
+            const float qw = -q.position[i].z;
+            quad_iw[i] = 1.0 / qw;
+            quad_x[i] = V.rect.x + ((q.position[i].x / qw) - V.frustum.x) / (V.frustum.y - V.frustum.x) * V.rect.z;
+            quad_y[i] = V.rect.y + (V.frustum.w - (q.position[i].y / qw)) / (V.frustum.w - V.frustum.z) * V.rect.w;
+        }
+    }
 }

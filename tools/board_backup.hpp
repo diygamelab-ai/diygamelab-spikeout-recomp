@@ -302,7 +302,14 @@ public:
     };
     void add(uint64_t seq, uint64_t at, const std::vector<uint8_t>& data) {
         std::lock_guard guard(lock_);
-        if (!packets_.empty() && seq != packets_.back().seq + 1) packets_.clear(); // (numbered again: a load; from here)
+        // (a frame run again (rollback) sends its packets again, the same numbers: those from it on replaced. Taken for a
+        // load (all let go), every going back emptied the log, and a gone player's board run on from its backup took no
+        // packet at all: the ring then wound back ~3,900 packets to it, every board on 19 frames a second for good,
+        // net-cases g20o, 2026-11-28. Numbered past the end or before the first kept: a load, from here)
+        if (!packets_.empty() && seq >= packets_.front().seq && seq <= packets_.back().seq)
+            packets_.resize(static_cast<std::size_t>(seq - packets_.front().seq));
+        else if (!packets_.empty() && seq != packets_.back().seq + 1)
+            packets_.clear();
         packets_.push_back({seq, at, data});
     }
     void forget_before(uint64_t seq) {
@@ -415,8 +422,8 @@ public:
     void input(std::size_t seat, uint64_t frame, const InputTable::Inputs& in) {
         if (seat < copies_.size()) history_.set(seat, frame, in);
     }
-    void hold_from(std::size_t seat, uint64_t frame) { // (its player gone: none, as InputTable::hold_from)
-        if (seat < copies_.size()) history_.hold_from(seat, frame, {});
+    void hold_from(std::size_t seat, uint64_t frame, uint64_t last_frames = 0) { // (its player gone: as InputTable::hold_from)
+        if (seat < copies_.size()) history_.hold_from(seat, frame, {}, last_frames);
     }
     void hold_until(std::size_t seat, uint64_t frame) {
         if (seat < copies_.size()) history_.hold_until(seat, frame);

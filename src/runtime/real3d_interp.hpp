@@ -145,6 +145,11 @@ constexpr float kCameraTurnJump = 20.0f; // degrees in a frame
 constexpr float kModelMatch = 3.0f;      // world units in a frame (the docks' birds fly 1.6)
 constexpr float kModelSame = 0.01f;      // world units: the same place
 constexpr float kMaxModelTurn = 120.0f;  // degrees in a frame (a helicopter's rotor turns 48)
+// A bone's turn relative to its parent in a frame beyond which it isn't blended (its newer turn at once, the rest of
+// the body between as before, joined): a pose the game snaps to, not a swing; halfway put the limb 45 degrees and more
+// from where either frame has it (the owner, 2026-11-28: "it moves a little too much"). Stage 1's fights: 197 of
+// 80,929 bodies' frames turn a bone further (punches 60-90).
+constexpr float kMaxBoneTurn = 90.0f;
 constexpr float kPlacedRadius = 2.5f;    // world units round a body put down in one jump: its limbs, its shadow
 constexpr float kSkinReach = 1.0f;       // a skin's limb: the nearest with its turn, this near (seen 0.01-0.2)
 constexpr float kBoneTurn = 1e-3f;       // a model on a body's bone: its turn the bone's, this near (each entry)

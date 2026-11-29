@@ -125,7 +125,8 @@ judge() { # NAME FILE-TEXT [MAX_GAP_MS]
 }
 cs_text() { cs "$1" "grep -E '^Network|^Pace|^speed:|caught up|seat [0-9] taken|^Rollback: went' ~/$2.log"; }
 
-rb="--net-rollback 12 --input-delay auto" # (as the window's Auto: tools::DelayTuner)
+rb="--net-rollback 12 --input-delay auto${NET_EXTRA:+ $NET_EXTRA}" # (as the window's Auto: tools::DelayTuner;
+# NET_EXTRA: more options for every machine, e.g. NET_EXTRA="--net-cut-through off" to compare the old link)
 run_case() {
     local name=$1
     say "== $name"

@@ -162,6 +162,7 @@ public:
         if (helpers && !std::getenv("ROLLBACK_SERIAL")) crew_ = std::make_unique<Crew>(helpers);
     }
     uint64_t depth() const { return depth_; }
+    uint64_t frames_again() const { return frames_again_; } // (frames run again so far: tests' FRAME_GAP_LOG)
     // Each board's state as its snapshots walk it (tools::board_state, without the sound board: it hears a frame once).
     void attach(std::size_t board, std::function<void(m3::State&)> walk) { parts_[board].walk = std::move(walk); }
     // And state of its own beside the board's (one board a PC: the cabinet module's), kept with each kept frame and put
@@ -174,10 +175,10 @@ public:
     // network board is in the staying board's walk; its thread asks rewound_to() as it takes its turns. Made whole
     // again (a shadow), a part from its next frame on (its history from there). Called where that board's thread is
     // (no meeting under way).
-    void set_active(std::size_t board, bool on) {
+    void set_active(std::size_t board, bool on, uint64_t frame = 0) {
         Part& p = parts_[board];
         if (p.active == on) return;
-        p.active = on, p.fresh = on; // (made whole: a part once it has saved a frame)
+        p.active = on, p.fresh = on, p.since = on ? frame : 0; // (made whole: a part once it has saved a frame)
         p.snaps = std::make_unique<m3::Snapshots>(depth_ + 1);
         if (!std::getenv("ROLLBACK_EVERY_FRAME")) p.snaps->set_sparse(kDense, kEvery);
         p.kept.clear();
@@ -327,6 +328,26 @@ public:
             table_.take_wrong();
             return 0;
         }
+        { // (its own rule checked: never back past a switch (pin) already passed (a board made whole or put on side runs
+          // there has nothing kept before it: restored, the process crashed, 2026-11-27). Said, with both frames, and not
+          // gone back: as "too far back to go", this machine out of step at worst, which the hash checks find and the host's
+          // state puts right)
+            // (a switch: a board made active again at `since`, its history from there only. Pins alone aren't switches:
+            // a frame is pinned too just to be kept for a shadow's state coming late, gone back past freely)
+            bool past = false;
+            for (std::size_t b = 0; b < parts_.size() && !past; ++b)
+                if (parts_[b].active && parts_[b].since && back < parts_[b].since) {
+                    std::fprintf(stderr, "rollback: going back to frame %llu, past board %zu's switch at frame %llu (wrong from %llu, "
+                                         "at %llu): a guess before the switch wasn't settled; not gone back\n",
+                                 (unsigned long long)back, b, (unsigned long long)parts_[b].since, (unsigned long long)wrong,
+                                 (unsigned long long)frame);
+                    past = true;
+                }
+            if (past) {
+                table_.take_wrong();
+                return 0;
+            }
+        }
         const auto t0 = std::chrono::steady_clock::now();
         // (the boards' snapshots put back at once, by the crew: 1.8 ms against 2.8 one after another for three boards,
         // 2026-11-06. Dropped then for a heap found damaged as a thread ended (freeing its thread_local buffers), in
@@ -360,10 +381,10 @@ public:
             // `back` are still as run on guesses (redoing): the table alone would call them settled meanwhile)
             std::lock_guard guard(catch_lock_);
             catch_t0_ = t0, catch_to_ = frame, catch_back_ = back, catching_ = true; // (quiet(): the time from here to the frame after `frame`)
+            frames_again_ += frame - back;
         }
         table_.forget_guesses_after(back); // (and the wrong guesses after `back`: one before it, found meanwhile, kept)
         ++backs_;
-        frames_again_ += frame - back;
         back_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (std::getenv("ROLLBACK_LOG")) std::printf("rollback: at frame %llu, wrong from %llu: back to %llu\n", (unsigned long long)frame,
                                                     (unsigned long long)wrong, (unsigned long long)back);
@@ -427,6 +448,7 @@ private:
         uint64_t saved = 0, quiet_through = 0, saves = 0;
         bool rewind = false;
         bool active = true, fresh = false;
+        uint64_t since = 0; // (the frame it became active again (set_active): it has nothing kept before it)
         uint64_t back_to = 0;
         std::function<std::shared_ptr<const void>()> keep;
         std::function<void(const void*)> put_back;

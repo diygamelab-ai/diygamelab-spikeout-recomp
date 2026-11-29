@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -143,9 +144,34 @@ public:
     bool all_set(uint64_t frame, std::size_t boards, std::size_t but = ~std::size_t{0}) const { // (the first `boards`: those
                                                                                            // in the game; `but`: ours)
         std::lock_guard guard(lock_);
+        if (packet_guessed_through(frame)) return false;
         for (std::size_t i = 0; i < boards && i < boards_.size(); ++i)
             if (i != but && !find(boards_[i], frame)) return false;
         return true;
+    }
+    // Packets guessed too (tools::NodeCheck: a cabinet out of the team spoken for, its packet guessed until its real one
+    // comes, docs/slow-players.md step 5): a frame with one guessed and not yet confirmed (right or wrong) isn't settled
+    // either, as a frame with a guessed input isn't. Without, a switch (a shadow loaded, pinned) came on a frame
+    // thought settled, a guess before it then found wrong, and rollback went back past the switch to a frame with no
+    // save of that board ("save state: expected spikeout save state 1", the board's thread gone, the room stood still,
+    // 2026-11-27).
+    // (not waited for, ever: a guess is confirmed by the other machine's board running on, which may itself be waiting
+    // the same way (wait_all did: every pair of machines stood still at once, 2026-11-27); those who need a settled
+    // frame ask this and try again later)
+    bool packets_unconfirmed_through(uint64_t frame) const {
+        std::lock_guard guard(lock_);
+        return packet_guessed_through(frame);
+    }
+    void packet_guessed(uint64_t frame) {
+        std::lock_guard guard(lock_);
+        packets_guessed_.insert(frame);
+    }
+    void packet_confirmed(uint64_t frame) {
+        {
+            std::lock_guard guard(lock_);
+            if (const auto it = packets_guessed_.find(frame); it != packets_guessed_.end()) packets_guessed_.erase(it);
+        }
+        changed_.notify_all();
     }
     // And waited for (nothing: the table closed).
     bool wait_all(uint64_t frame, std::size_t boards, std::size_t but = ~std::size_t{0}) { // (`but`: this machine's own, set after)
@@ -190,8 +216,11 @@ public:
     }
 
     // From `frame` on, every frame's inputs are `in` (a player who has
-    // dropped: none held, the character standing idle).
-    void hold_from(std::size_t board, uint64_t frame, const Inputs& in) {
+    // dropped: none held, the character standing idle). `last_frames`: the
+    // first that many the input of the frame before `frame` instead (a
+    // player vanished: what it held, as guess() has it, net::kDropHeld; then
+    // none), taken once that frame's is in.
+    void hold_from(std::size_t board, uint64_t frame, const Inputs& in, uint64_t last_frames = 0) {
         {
             std::lock_guard guard(lock_);
             Board& b = boards_[board];
@@ -199,8 +228,14 @@ public:
             b.hold_until.reset();
             b.held = in;
             b.held_read_to = 0;
-            for (auto it = b.guesses.lower_bound(frame); it != b.guesses.end(); it = b.guesses.erase(it)) // (guessed: held now)
-                if (!same(it->second, in)) wrong_ = std::min(wrong_, it->first);
+            b.hold_last_until = frame + last_frames;
+            b.held_last = last_frames ? raw(b, frame - 1) : std::nullopt; // (kept here: the frames it's read from are let go)
+            for (auto it = b.guesses.lower_bound(frame); it != b.guesses.end();) { // (guessed: held now)
+                const auto want = held_at(b, it->first);
+                if (!want) { ++it; continue; } // (the input before the hold not in yet: checked when it comes, settle)
+                if (!same(it->second, *want)) wrong_ = std::min(wrong_, it->first);
+                it = b.guesses.erase(it);
+            }
         }
         changed_.notify_all();
     }
@@ -222,10 +257,12 @@ public:
         static const bool old = std::getenv("INPUTS_HOLD_OLD") != nullptr; // (tests: as before, those frames unchecked)
         if (old) return;
         for (uint64_t f = std::max(frame, *b.hold_from); f <= b.held_read_to; ++f) {
+            const auto was = held_at(b, f); // (what was read for it, held)
+            if (!was) continue;
             if (b.known && f >= b.first && f < b.next) {
-                if (!same(b.frames[static_cast<std::size_t>(f - b.first)], b.held)) wrong_ = std::min(wrong_, f);
+                if (!same(b.frames[static_cast<std::size_t>(f - b.first)], *was)) wrong_ = std::min(wrong_, f);
             } else if (!b.known || f >= b.next) {
-                b.guesses.emplace(f, b.held);
+                b.guesses.emplace(f, *was);
             }
         }
     }
@@ -294,6 +331,9 @@ private:
         bool known = false; // any set yet
         std::optional<uint64_t> hold_from, hold_until;
         Inputs held;
+        uint64_t hold_last_until = 0; // (hold_from's last_frames: to there, the input before the hold)
+        std::optional<Inputs> held_last; // (that input, once in)
+        uint64_t wrong_pending = ~0ull; // (push's: a wrong guess found there, taken into wrong_ by settle)
         mutable uint64_t held_read_to = 0; // (the furthest frame read as held: hold_until's guesses)
         std::map<uint64_t, Inputs> guesses; // (rollback: frames read before they were set, as guessed)
         bool quiet = false; // (its player's machine not heard from for a while: guessed as far as the long window)
@@ -319,20 +359,40 @@ private:
             b.guesses.erase(it);
         }
         push(b, in);
+        wrong_ = std::min(wrong_, std::exchange(b.wrong_pending, ~0ull)); // (push's finding, a last-held frame guessed wrong)
     }
     static void push(Board& b, const Inputs& in) {
         if (!b.known) b.first = b.next;
         b.known = true;
         b.frames.push_back(in);
         ++b.next;
+        // (the input before a hold's last-held frames come now: what was guessed for those frames checked against it)
+        if (b.hold_from && b.next == *b.hold_from && b.hold_last_until > *b.hold_from) {
+            b.held_last = in;
+            for (auto it = b.guesses.lower_bound(*b.hold_from); it != b.guesses.end() && it->first < b.hold_last_until;) {
+                if (!same(it->second, in)) b.wrong_pending = std::min(b.wrong_pending, it->first);
+                it = b.guesses.erase(it);
+            }
+        }
+    }
+    // A held frame's inputs (`frame` in the hold): the input before the hold for its last-held frames (nothing while that
+    // isn't in), else the held ones. (Kept as it was set or came, held_last: read from the frames at each read, it was gone
+    // once the table let old frames go, and a vanished host's board waited for good, spectate-tests migrate, 2026-11-29)
+    static std::optional<Inputs> held_at(const Board& b, uint64_t frame) {
+        if (frame < b.hold_last_until) return b.held_last;
+        return b.held;
+    }
+    static std::optional<Inputs> raw(const Board& b, uint64_t frame) {
+        if (!b.known || frame >= b.next || frame < b.first) return std::nullopt;
+        return b.frames[static_cast<std::size_t>(frame - b.first)];
     }
     static std::optional<Inputs> find(const Board& b, uint64_t frame) {
         if (b.hold_from && frame >= *b.hold_from && (!b.hold_until || frame < *b.hold_until)) {
-            b.held_read_to = std::max(b.held_read_to, frame);
-            return b.held;
+            const auto in = held_at(b, frame);
+            if (in) b.held_read_to = std::max(b.held_read_to, frame);
+            return in;
         }
-        if (!b.known || frame >= b.next || frame < b.first) return std::nullopt;
-        return b.frames[static_cast<std::size_t>(frame - b.first)];
+        return raw(b, frame);
     }
 
     mutable std::mutex lock_;
@@ -340,6 +400,8 @@ private:
     std::vector<Board> boards_;
     bool closed_ = false;
     uint64_t wrong_ = ~0ull; // (rollback: the first frame guessed wrong)
+    std::multiset<uint64_t> packets_guessed_; // (packet_guessed: the frames of packets guessed, not yet confirmed)
+    bool packet_guessed_through(uint64_t frame) const { return !packets_guessed_.empty() && *packets_guessed_.begin() <= frame; }
 };
 
 } // namespace tools
