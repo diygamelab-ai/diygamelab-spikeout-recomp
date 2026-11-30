@@ -19,6 +19,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX // (windows.h's min and max macros broke std::max here under MSVC: CI's Windows build, 2026-11-30)
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <timeapi.h>
 #endif

@@ -456,7 +456,7 @@ struct JoinBases {
         // (our first backup at S, as the others' copies of our board: taken at the end of S if S is final when run, else
         // read out of rollback once it is (S a multiple of kEvery: kept). Not waited for: waiting there for every input
         // of S held the joiner's first frames of play ~220 ms, 2026-11-24's internet tests)
-        const auto own_taken = [&net, &bases, boards, local, from]() {
+        const auto own_taken = [&net, &bases, boards, local]() {
             const auto seats = net.session().seats();
             for (uint8_t s = 0; s < boards && s < seats.size(); ++s)
                 if (s != local && seats[s].state == ::net::Session::SeatView::State::playing) bases.insert(s);
