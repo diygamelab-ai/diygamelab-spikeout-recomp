@@ -455,3 +455,25 @@ saved under half its time (backed off 10 s, doubled up to ~2.8 min), or if the d
 slowness passed); the label cleared on leaving the room. Tested: tests/test_delay.cpp, tools/frame-skip-window-test.ps1
 (fs1-fs3). Drawing only: nothing sent, the network game unchanged. To do: the network test's busy-bit poll gone round
 at once (exact, as the vblank waits), which would make every room's start ~1.5 s faster.
+
+## Frame skip stuck on for a joiner (2026-11-29)
+
+The owner's two windows, an internet room of four, the second joining: FRAME SKIP from 60 frames after its catch-up to
+the game's end, the game at 57.7 frames a second all along. Reproduced at once (a gamerun host with rollback, the
+window joining with none, every board). Two faults:
+- **The measure took waits for the other players as this PC's work.** Only the shown board's own wait for inputs was
+  taken off; its boards wait for each other at the meetings, and the other boards there were waiting for the host's
+  inputs: ~13 ms of the shown board's 17.4 a frame, its own run ~2.5. Now the frame's run is counted as the busiest
+  board's own work (its run less its meetings' waits: AutoBoard's measure, SlowPlay's too), the rest of the frame (its
+  end, drawing) as measured. That joiner: ~4 ms a frame, frame skip never on. A board really slow on this PC still
+  counts (the busiest's own work).
+- **Once on, it went off only if the frames still drawn came under kOff** (85% of a frame). A PC at ~16 ms a frame,
+  under a frame's time when drawing all of them, never got there: on for good. Now a trial every kTry frames (~21 s):
+  off, every frame drawn, its average from the trial's own frames; still over a frame, on again at once and the next
+  trial twice as far (to ~2.8 min); kept up for kTrialFrames drawn frames, off. Log: "frame skip off at frame N for a
+  trial", "frame skip stays off at frame N".
+Not a fixed wait after a join: those frames' slowness was the measure's fault, and real one-offs are left out already
+(over kSpike frames). Tests: tests/test_delay.cpp (a PC a little faster since it came on: off at its trial; still too
+slow: on again, the next trial twice as far); tools/frame-skip-window-test.ps1 fs5 (a joiner in the owner's room:
+never on), fs6 (slow to draw to frame 1500, then ~16 ms: off at its trial), fs2 (still slow: its trial back on).
+Drawing only: nothing sent, the network game unchanged.

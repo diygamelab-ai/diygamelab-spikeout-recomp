@@ -1303,7 +1303,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     // (frame skip's measure, tools/frame_skip.hpp: the wall clock from one pace's end to the next's start, less the wait
     // for the other players' inputs in it (read_inputs, below): this PC's own time for the frame)
     auto after_pace = clock::now();
-    double inputs_waited_ms = 0, frame_work_ms = 0;
+    double inputs_waited_ms = 0, frame_work_ms = 0, frame_ran_ms = 0;
     auto pace = [&] { // (timed for SPIKEOUT_FRAME_SPLIT: the frame's spare time, what a slower PC would use up first)
         const auto waiting = clock::now();
         frame_work_ms = std::chrono::duration<double, std::milli>(waiting - after_pace).count() - inputs_waited_ms;
@@ -1372,7 +1372,12 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         static const bool early_inputs = std::getenv("SPIKEOUT_EARLY_INPUTS") != nullptr;
         tools::one_board::Game::end_frame(part); // (one board: the other cabinet's frame ends with this board's)
         if (networked && index == shown && !quiet) tools::net_frame::test_slow_play(timing.frames()); // (tests: SPIKEOUT_TEST_PLAY_MS)
-        auto_board.frame_end(index, std::chrono::duration<double, std::milli>(clock::now() - run_started).count()); // (Auto)
+        const double ran_ms = std::chrono::duration<double, std::milli>(clock::now() - run_started).count();
+        auto_board.frame_end(index, ran_ms); // (Auto)
+        // (frame skip's measure, below: the frame's run as this PC's own work, the busiest board's, not this board's run
+        // with its waits at the meetings, where the others wait for the other players' inputs: an every-board joiner with
+        // no rollback, a host at delay 0 with it, waited ~13 ms of its 17 there, frame skip on for good, 2026-11-29)
+        frame_ran_ms = ran_ms;
         // (One board, Auto: tools/net_frame.hpp's AutoBoard, below, as gamerun --net-auto-board)
         // (a spectator on one board switching players: every other cabinet whole first, from their backups; set up
         // again around the new one once the module is gone, in the turns' meeting)
@@ -1473,9 +1478,15 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const m3::Real3d& mem = bus.real3d();
             const auto building = clock::now();
             build_gpu_frame();
-            // (tests: SPIKEOUT_TEST_DRAW_MS=N, each drawn frame N ms longer, as a PC slow to draw: frame skip's test)
-            static const long test_draw_ms = std::getenv("SPIKEOUT_TEST_DRAW_MS") ? std::atol(std::getenv("SPIKEOUT_TEST_DRAW_MS")) : 0;
-            if (test_draw_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_draw_ms));
+            // (tests: SPIKEOUT_TEST_DRAW_MS=N[@UNTIL[:M]], each drawn frame N ms longer (to frame UNTIL, M ms from there), as
+            // a PC slow to draw: frame skip's test; @UNTIL:M, one that gets a little faster: its trial's)
+            static const char* test_draw = std::getenv("SPIKEOUT_TEST_DRAW_MS");
+            static const long test_draw_ms = test_draw ? std::atol(test_draw) : 0;
+            static const char* test_draw_at = test_draw ? std::strchr(test_draw, '@') : nullptr;
+            static const uint64_t test_draw_until = test_draw_at ? std::strtoull(test_draw_at + 1, nullptr, 0) : ~0ull;
+            static const long test_draw_after = test_draw_at && std::strchr(test_draw_at, ':') ? std::atol(std::strchr(test_draw_at, ':') + 1) : 0;
+            if (const long ms = timing.frames() < test_draw_until ? test_draw_ms : test_draw_after; ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             if (split_on) split_build_ms += std::chrono::duration<double, std::milli>(clock::now() - building).count();
             // The texture RAM rows written since the last frame, copied for
             // the window (all of them the first time, or after the software 3D).
@@ -1532,17 +1543,23 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             } else if (paced_known) {
                 // (its work: from the last pace to this one, the wait for the others' inputs off (pace, above); its drawing)
                 if (static const bool dbg = std::getenv("FRAME_SKIP_DEBUG") != nullptr; dbg && timing.frames() % 10 < 2) // (tests: its parts)
-                    std::printf("frame skip measure: frame %llu: work %.2f ms, drawing %.2f; skipped %d\n",
-                                static_cast<unsigned long long>(timing.frames()), frame_work_ms, draw_ms, skip_this ? 1 : 0);
+                    std::printf("frame skip measure: frame %llu: work %.2f ms (the run %.2f of it, the busiest board's own %.2f), "
+                                "drawing %.2f; skipped %d\n",
+                                static_cast<unsigned long long>(timing.frames()), frame_work_ms, frame_ran_ms,
+                                auto_board.busiest_last_ms(), draw_ms, skip_this ? 1 : 0);
                 using Change = tools::FrameSkip::Change;
-                const Change change = frame_skip.frame_end(frame_work_ms, draw_ms, skip_this);
+                // (this PC's own: the run's part taken as the busiest board's own work (its run less its meetings'
+                // waits, AutoBoard's), the rest of the frame (its end, drawing) as measured)
+                const double own_ms = std::max(0.0, frame_work_ms - frame_ran_ms) + auto_board.busiest_last_ms();
+                const Change change = frame_skip.frame_end(own_ms, draw_ms, skip_this);
                 switch (change) {
                 case Change::none: break;
                 case Change::on:
                     std::printf("spikeout: frame skip on at frame %llu (this PC's work %.1f ms a frame on average, %.1f of it drawing; "
-                                "%llu frames skipped so far)\n",
+                                "%llu frames skipped so far; tried without again in %llu frames)\n",
                                 static_cast<unsigned long long>(timing.frames()), frame_skip.average_ms(), frame_skip.draw_ms(),
-                                static_cast<unsigned long long>(frame_skip.skipped()));
+                                static_cast<unsigned long long>(frame_skip.skipped()),
+                                static_cast<unsigned long long>(frame_skip.next_trial_in()));
                     break;
                 case Change::off:
                     std::printf("spikeout: frame skip off at frame %llu (this PC's work %.1f ms a frame on average; %llu frames "
@@ -1555,6 +1572,16 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                                 "left out a frame; the time goes elsewhere); not tried again for %llu frames\n",
                                 static_cast<unsigned long long>(timing.frames()), frame_skip.saved_ms(), frame_skip.draw_ms() / 2,
                                 static_cast<unsigned long long>(frame_skip.retry_in()));
+                    break;
+                case Change::trial:
+                    std::printf("spikeout: frame skip off at frame %llu for a trial: every frame drawn again, to see if this PC "
+                                "keeps up now\n",
+                                static_cast<unsigned long long>(timing.frames()));
+                    break;
+                case Change::kept_off:
+                    std::printf("spikeout: frame skip stays off at frame %llu: every frame drawn keeps up (%.1f ms a frame on "
+                                "average)\n",
+                                static_cast<unsigned long long>(timing.frames()), frame_skip.average_ms());
                     break;
                 }
                 if (change != Change::none) std::fflush(stdout);
@@ -4095,6 +4122,7 @@ int main(int argc, char** argv) {
             m3::Bus probe(roms);
             info.clock = tools::set_rtc_to_host(probe);
         }
+        info.internet = netgame->internet; // (the room's kind, to every player: rollback on each, net_begin)
         netgame->session().start(info);
         if (netgame->internet) { // (the seats with players: a game started alone has free ones to join)
             std::size_t taken = 0;
@@ -4114,8 +4142,11 @@ int main(int argc, char** argv) {
         // --net-rollback N force them, for tests.)
         const bool spectator = start.my_seat >= start.seats;
         const int one_way = furthest_one_way(start.my_seat, start.seats);
+        // (the room's kind as its host made it, not how this machine came in: a joiner from the nearby list of an internet
+        // room took none, its host 1 ms away, while the host had rollback (and a far player joining later would have been
+        // waited for every frame by it), the owner's two windows, 2026-11-29)
         if (!net_rollback_forced)
-            shared.rollback_wanted = !spectator && (netgame->internet || one_way > kLanOneWayMs) ? kAutoRollback : 0;
+            shared.rollback_wanted = !spectator && (start.internet || netgame->internet || one_way > kLanOneWayMs) ? kAutoRollback : 0;
         const uint64_t delay = net_delay >= 0 ? static_cast<uint64_t>(net_delay) : auto_delay(one_way, shared.rollback_wanted > 0);
         std::printf("spikeout: network settings: %s, input delay %llu (the furthest player %d ms away one way)\n",
                     shared.rollback_wanted ? ("rollback over " + std::to_string(shared.rollback_wanted) + " frames").c_str()

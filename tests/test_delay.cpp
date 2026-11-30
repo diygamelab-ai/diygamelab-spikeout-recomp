@@ -165,6 +165,43 @@ TEST_CASE("frame skip: kept on when leaving drawing out does save its time") {
     CHECK_EQ(s.no_help(), uint64_t{0});
     CHECK(s.skipped() > 400);
 }
+TEST_CASE("frame skip: a PC a little faster since it came on: off at its trial, and it stays off") {
+    // (drawn frames 22 ms, then 16: under a frame's 17.4, every frame drawn keeps up, but never under kOff's 14.8, so
+    // without a trial it stayed on for good)
+    tools::FrameSkip s;
+    int on_at = -1, trial_at = -1, kept_at = -1;
+    for (int f = 0; f < 3000; ++f) {
+        const bool skip = s.skip_next();
+        const bool slow = f < 300;
+        const auto change = s.frame_end(skip ? 10.0 : slow ? 22.0 : 16.0, skip ? 0.0 : 6.0, skip);
+        if (change == tools::FrameSkip::Change::on && on_at < 0) on_at = f;
+        if (change == tools::FrameSkip::Change::trial && trial_at < 0) trial_at = f;
+        if (change == tools::FrameSkip::Change::kept_off && kept_at < 0) kept_at = f;
+    }
+    CHECK(on_at >= 0);
+    CHECK_EQ(trial_at - on_at, static_cast<int>(tools::FrameSkip::kTry));
+    CHECK(kept_at > trial_at);
+    CHECK_EQ(kept_at - trial_at, static_cast<int>(tools::FrameSkip::kTrialFrames)); // (its drawn frames: every one after it)
+    CHECK(!s.on());
+}
+TEST_CASE("frame skip: still too slow at its trial: on again at once, the next trial twice as far off") {
+    tools::FrameSkip s;
+    std::vector<int> ons, trials;
+    for (int f = 0; f < 6000; ++f) {
+        const bool skip = s.skip_next();
+        const auto change = s.frame_end(skip ? 12.0 : 22.0, skip ? 0.0 : 10.0, skip);
+        if (change == tools::FrameSkip::Change::on) ons.push_back(f);
+        if (change == tools::FrameSkip::Change::trial) trials.push_back(f);
+        CHECK(change != tools::FrameSkip::Change::kept_off);
+    }
+    CHECK(ons.size() >= 3);
+    CHECK(trials.size() >= 2);
+    if (ons.size() < 3 || trials.size() < 2) return;
+    CHECK_EQ(trials[0] - ons[0], static_cast<int>(tools::FrameSkip::kTry));
+    CHECK(ons[1] - trials[0] <= static_cast<int>(tools::FrameSkip::kAverage)); // (back on after its average's frames)
+    CHECK_EQ(trials[1] - ons[1], static_cast<int>(2 * tools::FrameSkip::kTry));
+    CHECK(s.skipped() > 2500);
+}
 // The room timing plan (tools::RoomTiming, docs/room-timing.md): made-up rooms, the plan each gets.
 #include "../tools/room_timing.hpp"
 

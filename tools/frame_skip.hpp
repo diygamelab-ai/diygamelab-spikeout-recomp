@@ -20,6 +20,12 @@
 // four boards each spinning on the network board's busy bit, ~20 ms a frame; frame skip came on there and the picture
 // halved for ~5 s while the game ran no faster: 41 frames a second skipping, 42 not)
 //
+// And tried without now and then: once on, every kTry frames it is off for a trial, every frame drawn, judged afresh
+// (its average from the trial's own frames). Still too slow: on again at once (the usual rule, after kAverage drawn
+// frames), the next trial twice as far off (to kTryMost). Keeping up for kTrialFrames drawn frames: off. On and off go by
+// kOn and kOff apart (so a frame or two doesn't switch it back and forth), and a PC at ~16 ms a frame drawing every frame
+// keeps up, but drawing half its frames never comes under kOff: without a trial it stayed on for good.
+//
 // At most one frame skipped in a row: 30 pictures a second at worst, the game at full speed. Drawing only: nothing
 // sent, nothing in the game, changes.
 #pragma once
@@ -40,8 +46,11 @@ public:
     static constexpr uint64_t kJudged = 60;              // frames (half of them drawn) after it came on, its help judged on
     static constexpr double kHelps = 0.5;                // of half the drawing's time: what it must save a frame
     static constexpr uint64_t kBackOff = 600, kBackOffMost = 9600; // frames before trying again when it didn't help (~10 s to ~2.8 min)
+    static constexpr uint64_t kTry = 1200, kTryMost = 9600; // frames on before a trial without it (~21 s to ~2.8 min)
+    static constexpr uint64_t kTrialFrames = 60;            // drawn frames a trial lasts, keeping up: off for good
 
-    enum class Change { none, on, off, off_no_help };
+    // (trial: off for a trial, every frame drawn; kept_off: the trial kept up, off)
+    enum class Change { none, on, off, off_no_help, trial, kept_off };
 
     // A shown frame done: `work_ms` its work (above), `draw_ms` the part of it spent drawing (0 when skipped),
     // `skipped` whether it was one left undrawn. What changed, if anything.
@@ -79,11 +88,20 @@ public:
             if (change == Change::none) {
                 if (!on_ && frames_ >= retry_at_ && drawn_ >= static_cast<uint64_t>(kAverage) && avg_ > kOn * budget) {
                     on_ = true, calm_ = 0, judged_ = 0, judged_ms_ = 0, judged_drawn_ms_ = 0, judged_drawn_ = 0, before_ms_ = avg_, before_draw_ms_ = draw_;
+                    if (trial_) try_every_ = std::min(try_every_ * 2, kTryMost), trial_ = false; // (still too slow)
+                    try_at_ = frames_ + try_every_;
                     change = Change::on;
+                } else if (!on_ && trial_ && drawn_ >= kTrialFrames) { // (every frame drawn and kept up: off it stays)
+                    trial_ = false, try_every_ = kTry;
+                    change = Change::kept_off;
+                } else if (on_ && judged_ >= kJudged && frames_ >= try_at_) { // (a trial: off, every frame drawn, judged afresh)
+                    on_ = false, calm_ = 0, trial_ = true;
+                    seen_ = false, drawn_ = 0; // (the trial's average from its own frames)
+                    change = Change::trial;
                 } else if (on_) {
                     calm_ = avg_ < kOff * budget ? calm_ + 1 : 0;
                     if (calm_ >= kCalmFrames) {
-                        on_ = false, calm_ = 0;
+                        on_ = false, calm_ = 0, try_every_ = kTry;
                         back_off_ = kBackOff; // (it helped: tried at once the next time)
                         change = Change::off;
                     }
@@ -103,13 +121,17 @@ public:
     uint64_t spikes() const { return spikes_; }
     uint64_t no_help() const { return no_help_; }
     uint64_t retry_in() const { return retry_at_ > frames_ ? retry_at_ - frames_ : 0; } // (frames before it may come on again)
+    uint64_t next_trial_in() const { return try_at_ > frames_ ? try_at_ - frames_ : 0; } // (on: frames before its next trial)
+    uint64_t try_every() const { return try_every_; }
     void reset() {
         on_ = false, skip_next_ = false, calm_ = 0, seen_ = false, avg_ = 0, draw_ = 0, drawn_ = 0;
         judged_ = 0, judged_ms_ = 0, judged_drawn_ms_ = 0, judged_drawn_ = 0, frames_ = 0, retry_at_ = 0, back_off_ = kBackOff;
+        trial_ = false, try_at_ = 0, try_every_ = kTry;
     }
 
 private:
-    bool on_ = false, skip_next_ = false, seen_ = false;
+    bool on_ = false, skip_next_ = false, seen_ = false, trial_ = false;
+    uint64_t try_at_ = 0, try_every_ = kTry;
     double avg_ = 0, draw_ = 0, judged_ms_ = 0, judged_drawn_ms_ = 0, before_ms_ = 0, before_draw_ms_ = 0, saved_ = 0;
     uint64_t calm_ = 0, skipped_ = 0, drawn_ = 0, spikes_ = 0, judged_ = 0, judged_drawn_ = 0, frames_ = 0, retry_at_ = 0;
     uint64_t back_off_ = kBackOff, no_help_ = 0;

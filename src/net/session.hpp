@@ -55,7 +55,7 @@
 namespace net {
 
 constexpr uint16_t kDiscoveryPort = 47326;
-constexpr uint8_t kProtocol = 10; // (10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
+constexpr uint8_t kProtocol = 11; // (11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
 constexpr std::size_t kMaxSeats = 4;
 constexpr std::chrono::milliseconds kDropAfter{3000};
 // A player in a game going on, heard nothing from for this long, is let go (its cabinet idle from the furthest of
@@ -121,6 +121,10 @@ struct StartInfo {
     std::vector<uint8_t> state;
     bool state_raw = false; // (`state` not packed: put together from chunks several players sent, Session's share)
     std::vector<std::string> names; // by seat
+    // The room is the internet's (hosted through the lobby), as its host made it: every machine in it plays with
+    // rollback, a joiner from the nearby list too (a far player may join it at any time, and rollback can't be switched
+    // on in a game: one without waited for that player's inputs every frame). The host's choice, sent with the start.
+    bool internet = false;
 };
 
 class Session {

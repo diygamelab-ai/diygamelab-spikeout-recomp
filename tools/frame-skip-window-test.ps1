@@ -10,6 +10,13 @@
 #   fs3  as fs2, then the room left (SPIKEOUT_TEST_LEAVE_AT): frame skip off in single play ("out of network play")
 #   fs4  an internet room with smooth motion on: a picture every refresh of the display (the median second's at least
 #        95% of its rate; an internet host's pass slept a timer tick each picture: ~64 a second on a 100 Hz screen)
+#   fs5  the window JOINING a room of four (gamerun hosting with rollback, the window with none, every board, render
+#        scale 4, smooth motion): frame skip never on (the owner's two windows, 2026-11-29: its boards' waits at the
+#        meetings, for the host's inputs, were taken for this PC's work; on after the join, and for good)
+#   fs6  slow to draw until frame 1500, then a little faster (SPIKEOUT_TEST_DRAW_MS=14@1500:6; 14@1500:12 was still over a
+#        frame here, on again rightly): on, then off by the end (by a trial, every frame drawn again, or calm), the game
+#        at full speed. The trial's own case (a PC kept in the band between kOff and kOn) is the unit test's, exactly
+#   (a trial's "off ... for a trial" lines are not counted as off: fs2's each go back on)
 # The windows open on the screen and run at the arcade's speed: leave them alone. Outputs in build/frame-skip-window.
 param([string[]]$Only)
 $ErrorActionPreference = 'Stop'
@@ -23,6 +30,8 @@ $cases = [ordered]@{
     'fs2' = @{ env = @{ SPIKEOUT_TEST_HOST = '4'; SPIKEOUT_TEST_HOST_LAN = '1'; SPIKEOUT_TEST_DRAW_MS = '14' }; frames = 2400 }
     'fs3' = @{ env = @{ SPIKEOUT_TEST_HOST = '4'; SPIKEOUT_TEST_HOST_LAN = '1'; SPIKEOUT_TEST_DRAW_MS = '14'; SPIKEOUT_TEST_LEAVE_AT = '900' }; frames = 2400 }
     'fs4' = @{ env = @{ SPIKEOUT_TEST_HOST = '2'; SPIKEOUT_SMOOTH_LOG = '1' }; frames = 1800; smooth = $true }
+    'fs5' = @{ env = @{ SPIKEOUT_MENU_KEYS = 'esc,down,enter' + (',F13' * 8) + ',enter,enter,enter'; SPIKEOUT_TEST_BOT = '402' }; frames = 3000; join = $true; smooth = $true; scale = 4 }
+    'fs6' = @{ env = @{ SPIKEOUT_TEST_HOST = '4'; SPIKEOUT_TEST_HOST_LAN = '1'; SPIKEOUT_TEST_DRAW_MS = '14@1500:6' }; frames = 4200 }
 }
 $failed = @()
 foreach ($case in $cases.Keys) {
@@ -33,19 +42,32 @@ foreach ($case in $cases.Keys) {
     Remove-Item "$d\*" -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item $window "$d\spikeout.exe" # (portable: portable.txt beside the exe, its settings and log there)
     Set-Content "$d\portable.txt" ''
-    "player_name = WINDOW`nshow_fps = 1`ncheck_updates = 0`nsend_reports = 0`nsmooth_motion = $(if ($c.smooth) { 1 } else { 0 })" | Set-Content "$d\settings.ini"
+    $scale = if ($c.scale) { "`nrender_scale = $($c.scale)" } else { '' }
+    "player_name = WINDOW`nshow_fps = 1`ncheck_updates = 0`nsend_reports = 0`nsmooth_motion = $(if ($c.smooth) { 1 } else { 0 })$scale" | Set-Content "$d\settings.ini"
+    $hostp = $null
+    if ($c.join) { # (a room of four hosted by gamerun with rollback, as the owner's internet host; the window joins it)
+        $hostp = Start-Process (Resolve-Path 'build/gamerun.exe').Path -ArgumentList @($roms, '--no-sound', '--no-2d', '--pace',
+            '--input-delay', 'auto', '--net-rollback', '12', '--frames', "$($c.frames + 1500)", '--blocks', '999999999999',
+            '--net-host', "fs-$case-$PID", '--seats', '4', '--net-start-alone', '--bot', '401') `
+            -RedirectStandardOutput "$d\host.txt" -RedirectStandardError "$d\host.err" -NoNewWindow -PassThru
+        Start-Sleep -Seconds 3
+    }
     foreach ($k in $c.env.Keys) { Set-Item "Env:$k" $c.env[$k] }
     $env:SPIKEOUT_NET_DEBUG = '1'
     $p = Start-Process "$d\spikeout.exe" -ArgumentList @($roms, '--frames', "$($c.frames)") -WorkingDirectory $d `
         -RedirectStandardOutput "$d\out.txt" -RedirectStandardError "$d\err.txt" -PassThru
     foreach ($k in $c.env.Keys) { Remove-Item "Env:$k" }
     Remove-Item Env:SPIKEOUT_NET_DEBUG
-    if (-not $p.WaitForExit(300000)) { $p.Kill(); $failed += "$case (didn't end)"; continue }
+    $ended = $p.WaitForExit(300000)
+    if ($hostp) { if (-not $hostp.WaitForExit(60000)) { Stop-Process -Id $hostp.Id -Force -ErrorAction SilentlyContinue } }
+    if (-not $ended) { $p.Kill(); $failed += "$case (didn't end)"; continue }
     $log = Get-Content "$d\out.txt"
     $why = @()
-    if (-not ($log -match 'network game, seat 1 of \d')) { $why += 'no room' }
+    if (-not ($log -match 'network game, seat \d of \d')) { $why += 'no room' }
     $ons = @($log | Select-String 'frame skip on at frame (\d+)' | % { [int]$_.Matches[0].Groups[1].Value })
-    $offs = @($log | Select-String 'frame skip off at frame (\d+)' | % { [int]$_.Matches[0].Groups[1].Value })
+    $offs = @($log | Select-String 'frame skip off at frame (\d+)(?!\d| for a trial)' | % { [int]$_.Matches[0].Groups[1].Value })
+    $trials = @($log | Select-String 'frame skip off at frame (\d+) for a trial' | % { [int]$_.Matches[0].Groups[1].Value })
+    $kept = @($log | Select-String 'frame skip stays off at frame (\d+)' | % { [int]$_.Matches[0].Groups[1].Value })
     # (the network game's own frames: the room's; single play's before it are left out)
     $room = $false
     $rates = @()
@@ -64,6 +86,20 @@ foreach ($case in $cases.Keys) {
         { $_ -in 'fs2', 'fs3' } {
             if (-not $ons.Count) { $why += 'never on' }
             elseif ($case -eq 'fs2' -and $offs.Count) { $why += "off at $($offs -join ', ') (drawing is this PC's slow part: it helps)" }
+            if ($case -eq 'fs2' -and $kept.Count) { $why += "kept off after a trial at $($kept -join ', ') (still slow to draw)" }
+            if ($case -eq 'fs2' -and $trials.Count -and $ons.Count -le $trials.Count) { $why += "not on again after its trial" }
+            if ($median -lt 55) { $why += "the game at $median frames a second (median), under 55" }
+        }
+        'fs5' {
+            if (-not ($log -match 'network game, seat 2 of 4')) { $why += 'never joined' }
+            if ($ons.Count) { $why += "on (frames $($ons -join ', '))" }
+            if ($median -lt 55) { $why += "the game at $median frames a second (median), under 55" }
+        }
+        'fs6' {
+            if (-not $ons.Count) { $why += 'never on' }
+            $lastOn = if ($ons.Count) { $ons[-1] } else { 0 }
+            $lastOff = @($offs + $kept | Sort-Object)
+            if (-not $lastOff.Count -or $lastOff[-1] -lt $lastOn) { $why += 'still on at the end (a little faster from frame 1500)' }
             if ($median -lt 55) { $why += "the game at $median frames a second (median), under 55" }
         }
         'fs4' {
@@ -85,7 +121,7 @@ foreach ($case in $cases.Keys) {
             if (-not ($log -match 'SPIKEOUT_TEST_LEAVE_AT: leaving')) { $why += 'the room not left' }
         }
     }
-    $summary = "on: $($ons -join ', ')  off: $($offs -join ', ')  median $median frames a second in the room"
+    $summary = "on: $($ons -join ', ')  off: $($offs -join ', ')  trials: $($trials -join ', ')  kept off: $($kept -join ', ')  median $median frames a second in the room"
     if ($why.Count) { $failed += $case; Write-Host "$case FAILED: $($why -join '; ')  ($summary)" -ForegroundColor Red }
     else { Write-Host "$case passed  ($summary)" -ForegroundColor Green }
 }

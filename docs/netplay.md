@@ -4665,6 +4665,12 @@ side-run button wait over 100 ms, a guess's too). Fixed, each proved 3 runs of 3
   waiting for it (Session::state_asked now covers the wait); and a window ending by `--frames` on one board ran a frame
   past its own parting, its inputs ended there, and waited for them for good (w5: the cover on, every machine after it
   waiting on its seat): the run ends at that parting now (Shared::parting_ends_run), as gamerun's does.
+- **A joiner of an internet room took no rollback** (the owner's two windows, after the commit): rollback was chosen by
+  how each machine came in (by code: internet) and its own distance, so a joiner from the nearby list, its host 1 ms
+  away, took none while the host had it. The host is right to keep it (a far player may join an internet room at any
+  time, and rollback can't be switched on in a game); the joiner wasn't (such a player would be waited for every frame
+  by it). Now the room's kind comes with its start (StartInfo::internet, the host's choice; protocol 11) and every
+  player of an internet room takes rollback. The seat list's "LAN" is the link (how the packets go), not the room.
 Still open from it: a far player's timing plan at a host change (g23ho: the new host's plan gave the near players delay 3
 and the far player a lead of 1 where it had 3; the side runs waited 1.2-1.7 s for the far player's buttons), the
 room-timing controller's (option A); and made packets differing (G24's family: g24o g29o g31o g23o; g17o's two counts off

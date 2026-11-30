@@ -1617,6 +1617,7 @@ struct Session::Impl {
         for (uint8_t s = 0; s < info.seats; ++s) { // (the cabinets no player has, and from when)
             w.u8(cabinets[s].open ? 1 : 0), w.u64(cabinets[s].from);
         }
+        w.u8(info.internet ? 1 : 0); // (the room's kind: StartInfo::internet)
         return w.out;
     }
 
@@ -1982,6 +1983,7 @@ struct Session::Impl {
                     cabinets[s].open = r.u8() != 0;
                     cabinets[s].from = r.u64();
                 }
+                info.internet = r.u8() != 0;
                 if (!r.ok()) break;
                 info.my_seat = my_seat;
                 seats = info.seats;

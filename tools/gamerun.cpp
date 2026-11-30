@@ -5332,6 +5332,7 @@ int main(int argc_given, char** argv_given) {
                 m3::Bus probe(roms);
                 info.clock = tools::set_rtc_to_host(probe);
             }
+            info.internet = static_cast<bool>(welcome); // (through the lobby: the room's kind to every player, as the window)
             session.start(info);
             if (welcome) {
                 net::Json m = net::Json::object();
