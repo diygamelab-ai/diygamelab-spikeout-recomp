@@ -117,7 +117,9 @@ inline bool backup_due(NetPlay& net, const backup::Maker& backups, const InputTa
                     frame >= net.session().seat_from(), net.own_base != NetPlay::OwnBase::waiting, inputs.all_set(frame, boards, own),
                     inputs.wrong_from() > frame, static_cast<unsigned long long>(inputs.wrong_from()));
     }
-    return frame >= backups.frame() + backup::kEvery && net.session().seated() && // (a machine still joining sends none)
+    // (a backup kept for a state asked for before its frame was final (Maker::keep): that one first, the backups in order)
+    return !backups.has_kept() &&
+           frame >= backups.frame() + backup::kEvery && net.session().seated() && // (a machine still joining sends none)
            frame >= net.session().seat_from() && net.own_base != NetPlay::OwnBase::waiting && // (nor before its seat's first, JoinBases)
            // (rollback: a settled frame, every other board's inputs of it in, none guessed wrong. This machine's own (`own`)
            // not waited for: never guessed, and at input delay 0 set only after this, at the frame's end, for the next: a
@@ -138,17 +140,22 @@ struct BackupSent {
 // the way is the session's, so it goes after the last all the same.
 inline BackupSent backup_now(NetPlay& net, backup::Maker& backups, std::set<uint8_t>& bases, std::size_t boards, std::size_t index,
                              m3::LinkRing* ring, uint64_t at, const std::function<void(m3::State&)>& walk,
-                             const std::vector<uint8_t>& must = {}) {
+                             const std::vector<uint8_t>& must = {}, bool kept = false) {
     BackupSent sent;
-    if (backups.frame() == at) { // (taken already: the backups' turn this frame; one held then from a seat that asks
+    if (kept) { // (from the copy kept of that frame (Maker::keep), now final: its packets' counts as then, its cut abandoned then)
+        for (const uint8_t s : net.take_whole_wanted()) bases.erase(s), net.forget_seat_taken(s);
+        if (!backups.take_kept(at, walk)) return sent;
+    } else if (backups.frame() == at) { // (taken already: the backups' turn this frame; one held then from a seat that asks
         // now sent it, all the changes it hasn't had)
         for (const uint8_t s : must)
             if (backups.owes(s)) net.send_backup(at, backups.changes_for(s), {s});
         return sent;
     }
-    for (const uint8_t s : net.take_whole_wanted()) bases.erase(s), net.forget_seat_taken(s); // (its copy not made: the whole)
-    backups.take(at, walk, ring ? ring->taken(index) : 0, ring ? ring->sent(index) : 0);
-    if (ring) ring->abandon_cut(index); // (one board's state alone: no cut under way)
+    if (!kept) {
+        for (const uint8_t s : net.take_whole_wanted()) bases.erase(s), net.forget_seat_taken(s); // (its copy not made: the whole)
+        backups.take(at, walk, ring ? ring->taken(index) : 0, ring ? ring->sent(index) : 0);
+        if (ring) ring->abandon_cut(index); // (one board's state alone: no cut under way)
+    }
     sent.taken = true;
     std::vector<uint8_t> to_changes, to_whole;
     std::vector<uint8_t> to = net.session().backup_watchers(); // (spectators on one board too)
@@ -232,9 +239,14 @@ inline std::vector<uint8_t> board_requests(NetPlay& net, std::size_t boards, std
 // answered once it settles (later_state, answer_later; taken again if it's run again). Asked again each time, every
 // request stood unanswered while a cabinet was spoken for: "no state of it came", 2026-11-27)
 enum class StateNow { now, again, later };
+// (`backups`: this board's; a frame of it kept for an earlier request still waiting (backup::Maker::keep): this one waits
+// too, so the backups go in frame order. Answered at once, a later frame's backup moved the backups past the kept one,
+// whose backup then couldn't be made: "no state of it came", net-cases g29o, 2026-11-30)
 inline StateNow board_state_when(NetPlay& net, InputTable& inputs, bool rollback, std::size_t boards, std::size_t index, uint64_t frame,
-                                 const std::vector<uint8_t>& seats, bool parting, const one_board::Game* game) {
+                                 const std::vector<uint8_t>& seats, bool parting, const one_board::Game* game,
+                                 const backup::Maker* backups = nullptr) {
     if (rollback && !parting && frame) {
+        if (backups && backups->has_kept()) return StateNow::later;
         if (inputs.wrong_from() < frame || (game && game->late_before(frame))) {
             for (const uint8_t seat : seats) net.board_request_again(seat, frame);
             return StateNow::again;
@@ -256,25 +268,44 @@ inline bool board_state_now(NetPlay& net, InputTable& inputs, bool rollback, std
 // later_state_again); sent once the frame settles (answer_later). (Rollback's own copy of the frame isn't a board's state:
 // one board's rollback walk puts the made cabinets' network boards before it: loaded as one, "not this board's buffers",
 // net-cases g15o, 2026-11-27)
+// `backups` (one board's own, those seats getting its backups): those seats answered as by board_by_backup once the
+// frame is final, its backup made then from the board as copied now (backup::Maker::keep): the pages changed since the
+// last backup, not the whole board (5-6 MB packed for each asker: net-cases g23o, 2026-11-30); the rest the whole state.
+inline std::pair<std::vector<uint8_t>, std::vector<uint8_t>> backup_or_whole(NetPlay& net, const std::vector<uint8_t>& seats);
 inline void later_state(NetPlay& net, uint64_t frame, const std::vector<uint8_t>& seats, m3::LinkRing* ring, std::size_t index,
-                        const std::function<void(m3::State&)>& walk, const char* tag) {
+                        const std::function<void(m3::State&)>& walk, const char* tag, backup::Maker* backups = nullptr) {
     NetPlay::LaterState& l = net.later_states[frame];
-    for (const uint8_t s : seats)
-        if (std::find(l.seats.begin(), l.seats.end(), s) == l.seats.end()) l.seats.push_back(s);
-    m3::State st;
-    walk(st);
-    l.state = std::move(st.data());
-    l.taken = ring ? ring->taken(index) : 0, l.sent = ring ? ring->sent(index) : 0;
+    const auto add = [](std::vector<uint8_t>& to, const std::vector<uint8_t>& from) {
+        for (const uint8_t s : from)
+            if (std::find(to.begin(), to.end(), s) == to.end()) to.push_back(s);
+    };
+    if (backups) {
+        const auto [by_backup, whole] = backup_or_whole(net, seats);
+        add(l.backup_seats, by_backup), add(l.seats, whole);
+    } else {
+        add(l.seats, seats);
+    }
+    const uint64_t taken = ring ? ring->taken(index) : 0, sent = ring ? ring->sent(index) : 0;
+    if (!l.seats.empty()) {
+        m3::State st;
+        walk(st);
+        l.state = std::move(st.data());
+    }
+    l.taken = taken, l.sent = sent;
+    if (backups && !l.backup_seats.empty()) backups->keep(frame, walk, taken, sent);
     if (ring) ring->abandon_cut(index); // (one board's state alone: no cut under way)
-    std::printf("%s: this board's state at frame %llu: sent once that frame is final here (a cabinet spoken for)\n", tag,
-                static_cast<unsigned long long>(frame));
+    std::printf("%s: this board's state at frame %llu: sent once that frame is final here (%zu seat(s) by its backup, %zu whole)\n", tag,
+                static_cast<unsigned long long>(frame), l.backup_seats.size(), l.seats.size());
 }
 // (each frame, at its snapshot point: a frame whose state is kept for later, run again (rollback): its state taken anew)
 inline bool later_state_again(const NetPlay& net, uint64_t frame) { return net.later_states.count(frame) != 0; }
 // At each frame's end on this board's thread: the states kept (later_state) whose frames have settled, sent; one waiting
 // kLaterGiveUp frames: those seats told to ask again.
 inline constexpr uint64_t kLaterGiveUp = 900;
-inline void answer_later(NetPlay& net, rollback::Linked* rb, uint64_t now, const char* tag) {
+// (`by_backup`: this board's backup of a kept frame (backup_now from the copy kept, Maker::keep) taken and sent; false: none
+// could be (one taken at or after it since): those seats told to ask again)
+inline void answer_later(NetPlay& net, rollback::Linked* rb, uint64_t now, const char* tag, backup::Maker* backups = nullptr,
+                         const std::function<bool(uint64_t, const std::vector<uint8_t>&)>& by_backup = {}) {
     for (auto it = net.later_states.begin(); it != net.later_states.end();) {
         const uint64_t frame = it->first;
         NetPlay::LaterState& l = it->second;
@@ -290,10 +321,24 @@ inline void answer_later(NetPlay& net, rollback::Linked* rb, uint64_t now, const
         if (!settled) {
             std::printf("%s: this board's state at frame %llu: not final in time: asked again\n", tag, static_cast<unsigned long long>(frame));
             for (const uint8_t seat : l.seats) net.board_request_again(seat, frame);
+            for (const uint8_t seat : l.backup_seats) net.board_request_again(seat, frame);
+            if (backups) backups->drop_kept(frame);
             it = net.later_states.erase(it);
             continue;
         }
-        const std::vector<uint8_t> packed = one_board::pack_remote(l.taken, l.sent, ::net::compress(l.state));
+        if (!l.backup_seats.empty()) {
+            if (by_backup && by_backup(frame, l.backup_seats)) {
+                std::printf("%s: this board's state at frame %llu to %zu seat(s), now final (at frame %llu): its backup\n", tag,
+                            static_cast<unsigned long long>(frame), l.backup_seats.size(), static_cast<unsigned long long>(now));
+                net.send_board_after_backups(frame, one_board::pack_remote(0, 0, {}), l.backup_seats);
+            } else {
+                std::printf("%s: this board's state at frame %llu: no backup of it could be made: asked again\n", tag,
+                            static_cast<unsigned long long>(frame));
+                for (const uint8_t seat : l.backup_seats) net.board_request_again(seat, frame);
+                if (backups) backups->drop_kept(frame);
+            }
+        }
+        const std::vector<uint8_t> packed = l.seats.empty() ? std::vector<uint8_t>{} : one_board::pack_remote(l.taken, l.sent, ::net::compress(l.state));
         for (const uint8_t seat : l.seats) {
             std::printf("%s: this board's state at frame %llu to seat %u, now final (at frame %llu; %zu KB packed)\n", tag,
                         static_cast<unsigned long long>(frame), seat + 1u, static_cast<unsigned long long>(now), packed.size() / 1024);
@@ -1430,11 +1475,14 @@ inline void rollback_frame_end(rollback::Linked& rb, NetPlay* net, bool tell, st
     if (frame >= from && (frame == from || rb.wants(frame))) c.request_snapshot([&rb, index, frame](uint32_t) { rb.save(index, frame); });
 }
 
-// Then each board saves its state at the end of `capture_frame` (the last to save sends them all). With rollback only a
-// frame that won't be run again: every input of it in (waited for here; this machine's own set already), none guessed
-// wrong; else when it is.
-inline bool capture_now(InputTable& inputs, bool rollback, std::size_t boards, std::size_t me, uint64_t frame, uint64_t capture_frame) {
-    return capture_frame != 0 && frame == capture_frame && (!rollback || (inputs.wait_all(frame, boards, me) && inputs.wrong_from() > frame));
+// Then each board saves its state at the end of `capture_frame` (the last to save sends them all). With rollback, saved
+// as that frame runs, and again each time it is run again (a guess before it found wrong); the state is sent only once
+// the frame is final (LinkedState::final_frame, at the boards' meetings). Was: its inputs waited for here, on the game's
+// thread: a shared capture's frame is fixed 45 frames ahead, and a helper vanishing meanwhile held the host and every
+// helper there until its drop, ~3 s (net-cases g6ve, 2026-11-30).
+inline bool capture_now(InputTable& /*inputs*/, bool /*rollback*/, std::size_t /*boards*/, std::size_t /*me*/, uint64_t frame,
+                        uint64_t capture_frame) {
+    return capture_frame != 0 && frame == capture_frame;
 }
 
 // One board a PC (piece 6): set up at a meeting of the boards (every one stopped), once it is wanted, as the window

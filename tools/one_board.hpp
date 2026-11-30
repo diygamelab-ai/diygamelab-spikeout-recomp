@@ -731,10 +731,12 @@ public:
                 // for where there is still room)
                 if (late && f > want) {
                     bool back_asked = false;
+                    uint64_t asked_at = 0;
                     {
                         std::lock_guard guard(lock_); // (gone meanwhile: its late load dealt with, nothing to ask)
                         const auto l = late_.find(m.index);
                         back_asked = l == late_.end() || l->second.back_asked;
+                        if (l != late_.end()) asked_at = l->second.asked_at;
                     }
                     // (how long it may run on before waiting: as far as rollback can still go back to its frame (its snapshots'
                     // depth, the frame pinned), less a margin. Was the guess window (12 frames) less 20, so none at all: every
@@ -760,7 +762,7 @@ public:
                             {
                                 std::lock_guard guard(lock_);
                                 for (const auto& [seat, at] : remote_frames_)
-                                    if (at == want) late_[seat] = Late{want, true};
+                                    if (at == want) late_[seat] = Late{want, true, f};
                             }
                             settings_.run_again_from(want + 1);
                             say("board %zu: its shadow's state for frame %llu came at frame %llu: every board back to it\n",
@@ -780,7 +782,11 @@ public:
                             if (late_loads()) settings_.pin(again);
                             want = again;
                         }
-                    } else if (f > want + window) { // (not gone back after all: given up, asked again)
+                    } else if (f > want + window || (asked_at && f > asked_at + kBackWithin)) { // (not gone back after all: given up)
+                        // (rollback refused it: "frame N guessed wrong, too far back to go" (a shadow loaded at an earlier frame of
+                        // the same coin is as far back as it keeps). Waited for until a window past it, ~200 frames, every request
+                        // for a frame after it held for a run again that never came, the room standing 30 s, net-cases g27o,
+                        // 2026-11-30)
                         // (by the window it was waited for in, not the guess window alone: a state come later than that
                         // (allowed since the room above went by rollback's depth) was given up at the next frame, before
                         // the boards had gone back to it, and a player's parting shadow never loaded: its board on side runs,
@@ -1554,7 +1560,11 @@ private:
     struct Late {
         uint64_t frame = 0;
         bool back_asked = false;
+        uint64_t asked_at = 0; // (back_asked: this board's frame then; not gone back within kBackWithin of it: given up)
     };
+    // (a going back asked for a late shadow's state comes at the boards' next meeting; rollback may refuse it (too far back,
+    // past a switch). Not gone back this many frames after asking: given up then, not a rollback window later)
+    static constexpr uint64_t kBackWithin = 30;
     std::map<std::size_t, Late> late_;
     std::map<std::size_t, uint64_t> loading_; // (a shadow loading at that frame: all_come; lock_)
     std::mutex group_lock_; // (shadow_wait: whether each shadow loads at its frame, one board at a time)

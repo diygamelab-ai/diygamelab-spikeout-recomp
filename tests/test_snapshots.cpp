@@ -96,6 +96,39 @@ TEST_CASE("snapshots: back to any frame kept, exactly (each way this system has 
 
 TEST_CASE("snapshots: back to any frame kept, exactly (comparing pages)") { run(m3::watched::Method::none); }
 
+// (one board's backups of a frame asked for before it was final: the board copied out then, the backup made from the copy
+// later, the board run on meanwhile; tools::backup::Maker::keep)
+TEST_CASE("snapshots: a save from a copy read out earlier is that frame exactly, and the next save goes on from it") {
+    Board b;
+    const auto walk = [&](m3::State& s) { b.walk(s); };
+    m3::Snapshots live(0), later(0);
+    live.compare_only(true), later.compare_only(true);
+    std::mt19937 rng(5);
+    for (uint64_t frame = 1; frame <= 60; ++frame) {
+        b.frame(rng);
+        if (frame % 10 != 0) continue;
+        live.save(frame, walk); // (taken at the frame's end, as before)
+        std::vector<std::vector<uint8_t>> regions;
+        std::vector<uint8_t> small;
+        m3::Snapshots::read_out(walk, regions, small); // (copied out at the frame's end)
+        const auto at = b.copy();
+        for (int k = 0; k < 3; ++k) b.frame(rng); // (the board runs on before the frame is final)
+        CHECK(later.save_from(frame, walk, regions, small));
+        CHECK(later.small() == live.small());
+        CHECK_EQ(later.regions(), live.regions());
+        for (std::size_t r = 0; r < live.regions(); ++r) CHECK(later.region(r) == live.region(r));
+        CHECK(std::vector<uint8_t>(at.big.begin(), at.big.end()) == later.region(0));
+        // (each page differing from the last save's is listed: changes made from it bring a copy of the last up to this one)
+        std::size_t pages = 0;
+        later.pages([&](std::size_t, std::size_t) { ++pages; });
+        if (frame > 10) CHECK(pages > 0);
+        // (both copies back to this frame for the next round: the live one saved from the board as it is now goes on)
+        live.save(frame + 1, walk), later.save(frame + 1, walk);
+        for (std::size_t r = 0; r < live.regions(); ++r) CHECK(later.region(r) == live.region(r));
+        frame += 3;
+    }
+}
+
 TEST_CASE("snapshots: kept sparsely further back, every kept frame exactly as it was") {
     Board b;
     m3::Snapshots snaps(60); // (60 frames back: the newest 8 each, then every 4th)

@@ -66,11 +66,40 @@ uint64_t ns_since(std::chrono::steady_clock::time_point t) {
 }
 } // namespace
 
-void Snapshots::save(uint64_t frame, const std::function<void(State&)>& walk) {
+void Snapshots::save(uint64_t frame, const std::function<void(State&)>& walk) { save_impl(frame, walk, nullptr, nullptr); }
+
+bool Snapshots::save_from(uint64_t frame, const std::function<void(State&)>& walk, std::vector<std::vector<uint8_t>> regions,
+                          std::vector<uint8_t> small) {
+    std::vector<uint8_t> now_small;
+    const auto found = walk_regions(walk, now_small);
+    small_spare_ = std::move(now_small);
+    if (found.size() != regions.size()) return false;
+    for (std::size_t i = 0; i < found.size(); ++i)
+        if (found[i].second != regions[i].size()) return false;
+    save_impl(frame, walk, &regions, &small);
+    return true;
+}
+
+void Snapshots::read_out(const std::function<void(State&)>& walk, std::vector<std::vector<uint8_t>>& regions, std::vector<uint8_t>& small) {
+    Collect collect;
+    State s;
+    s.set_regions(&collect);
+    walk(s);
+    small = std::move(s.data());
+    regions.resize(collect.found.size());
+    for (std::size_t i = 0; i < collect.found.size(); ++i)
+        regions[i].assign(collect.found[i].first, collect.found[i].first + collect.found[i].second);
+}
+
+void Snapshots::save_impl(uint64_t frame, const std::function<void(State&)>& walk, const std::vector<std::vector<uint8_t>>* from,
+                          std::vector<uint8_t>* from_small) {
     static const bool profile = std::getenv("ROLLBACK_SAVE_PROFILE") != nullptr;
     auto t = std::chrono::steady_clock::now();
     Frame f{frame, {}, {}};
     const auto found = walk_regions(walk, f.small);
+    if (from_small) small_spare_ = std::move(f.small), f.small = std::move(*from_small); // (the board as copied, not now)
+    // (each region's bytes as this save takes them: the board's own, or the copy given)
+    const auto src = [&](std::size_t i) -> const uint8_t* { return from ? (*from)[i].data() : found[i].first; };
     if (profile) SaveProfile::get().walk_ns += ns_since(t), t = std::chrono::steady_clock::now();
     bool same = !frames_.empty() && frame > frames_.back().frame && found.size() == regions_.size();
     for (std::size_t i = 0; same && i < found.size(); ++i)
@@ -81,8 +110,9 @@ void Snapshots::save(uint64_t frame, const std::function<void(State&)>& walk) {
         regions_.clear();
         watched_ = watched::available() && !compare_only_;
         pages_last_ = 0;
-        for (const auto& [data, bytes] : found) {
-            regions_.push_back({data, bytes, std::vector<uint8_t>(data, data + bytes)});
+        for (std::size_t i = 0; i < found.size(); ++i) {
+            const auto& [data, bytes] = found[i];
+            regions_.push_back({data, bytes, std::vector<uint8_t>(src(i), src(i) + bytes)});
             if (watched_) watched::forget_written(data, bytes); // (comparing: the record left to whoever reads it)
             pages_last_ += (bytes + kPage - 1) / kPage;
         }
@@ -94,7 +124,14 @@ void Snapshots::save(uint64_t frame, const std::function<void(State&)>& walk) {
     for (std::size_t i = 0; i < regions_.size(); ++i) {
         Region& r = regions_[i];
         const auto w = std::chrono::steady_clock::now();
-        written(r, pages_);
+        if (from) { // (a copy given: compared page by page with ours; the system's record of writes is the board's, left alone:
+            // the next save() from the board finds every page written since its last, a superset of those differing from this copy)
+            pages_.clear();
+            for (std::size_t p = 0, n = (r.bytes + kPage - 1) / kPage; p < n; ++p)
+                if (std::memcmp(src(i) + p * kPage, r.copy.data() + p * kPage, page_bytes(r, p)) != 0) pages_.push_back(p);
+        } else {
+            written(r, pages_);
+        }
         if (profile) written_ns += ns_since(w);
         for (std::size_t p : pages_) {
             const std::size_t at = p * kPage, n = page_bytes(r, p);
@@ -104,7 +141,7 @@ void Snapshots::save(uint64_t frame, const std::function<void(State&)>& walk) {
                 spare_.pop_back();
             }
             before.assign(r.copy.begin() + static_cast<std::ptrdiff_t>(at), r.copy.begin() + static_cast<std::ptrdiff_t>(at + n));
-            std::memcpy(r.copy.data() + at, r.data + at, n);
+            std::memcpy(r.copy.data() + at, src(i) + at, n);
             f.pages.push_back({static_cast<uint32_t>(i), static_cast<uint32_t>(p), std::move(before)});
         }
         pages_last_ += pages_.size();

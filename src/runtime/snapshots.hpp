@@ -51,6 +51,13 @@ public:
     // history is started again). `walk` is the board's state function (as
     // for save states: tools::board_state).
     void save(uint64_t frame, const std::function<void(State&)>& walk);
+    // As save(), but the board as it was when read_out() copied it (`regions`, `small`), not as it is now; `walk` only
+    // finds where the board's buffers are. False (nothing saved): the copy isn't of this board's buffers. (One board's
+    // backups: a backup of a frame asked for before it was final, made once it is: tools::backup::Maker::keep)
+    bool save_from(uint64_t frame, const std::function<void(State&)>& walk, std::vector<std::vector<uint8_t>> regions,
+                   std::vector<uint8_t> small);
+    // The board as it is now, copied out: each big buffer and the small state (for save_from later).
+    static void read_out(const std::function<void(State&)>& walk, std::vector<std::vector<uint8_t>>& regions, std::vector<uint8_t>& small);
     // The board back as it was at `frame` (kept: has()). The frames after it
     // are forgotten; it is the last one now.
     void restore(uint64_t frame, const std::function<void(State&)>& walk);
@@ -109,6 +116,9 @@ private:
 
     // The regions the board's state walks now, in order.
     std::vector<std::pair<uint8_t*, std::size_t>> walk_regions(const std::function<void(State&)>& walk, std::vector<uint8_t>& small);
+    // save() and save_from(): `from` the board's buffers as copied (null: as they are now)
+    void save_impl(uint64_t frame, const std::function<void(State&)>& walk, const std::vector<std::vector<uint8_t>>* from,
+                   std::vector<uint8_t>* from_small);
     // Pages of a region written since the last snapshot.
     void written(Region& r, std::vector<std::size_t>& pages);
     static std::size_t page_bytes(const Region& r, std::size_t page);

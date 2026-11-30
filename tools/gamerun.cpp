@@ -2846,10 +2846,15 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             }
         }
         if (o.netplay && m.index == o.local_seat) {
-            if (!o.netplay->later_states.empty()) tools::net_frame::answer_later(*o.netplay, g_net_rb.get(), frame, "net");
+            if (!o.netplay->later_states.empty())
+                tools::net_frame::answer_later(*o.netplay, g_net_rb.get(), frame, "net", &m.backups,
+                                               [&m, &o, board_walk](uint64_t at, const std::vector<uint8_t>& seats) {
+                                                   return tools::net_frame::backup_now(*o.netplay, m.backups, m.backup_bases, o.boards, m.index,
+                                                                                       g_ring, at, board_walk, seats, true).taken;
+                                               });
             if (tools::net_frame::later_state_again(*o.netplay, frame)) // (a frame kept for later, run again: its state taken anew)
                 m.c.request_snapshot([&m, &o, board_walk, frame](uint32_t) {
-                    tools::net_frame::later_state(*o.netplay, frame, {}, g_ring, m.index, board_walk, "net");
+                    tools::net_frame::later_state(*o.netplay, frame, {}, g_ring, m.index, board_walk, "net", &m.backups);
                 });
             const bool aside_now = m.aside_frame && frame == m.aside_frame; // (our board's state to all, as leaving: not leaving)
             const bool parting = (m.parting_frame && frame == m.parting_frame && !m.leave_plain) || aside_now; // (every board: no state to send)
@@ -2866,9 +2871,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             if (!seats.empty()) // (one state for all who asked)
                 m.c.request_snapshot([&m, &o, backup_now, board_walk, seats, frame, parting](uint32_t) {
                     const auto when = tools::net_frame::board_state_when(*o.netplay, *m.inputs, g_net_rb != nullptr, o.boards, m.index,
-                                                                         frame, seats, parting, &g_one_board);
+                                                                         frame, seats, parting, &g_one_board, &m.backups);
                     if (when == tools::net_frame::StateNow::later) { // (not final yet: sent once it is, answer_later)
-                        tools::net_frame::later_state(*o.netplay, frame, seats, g_ring, m.index, board_walk, "net");
+                        tools::net_frame::later_state(*o.netplay, frame, seats, g_ring, m.index, board_walk, "net",
+                                                      !parting && o.real_netboard && !whole_states ? &m.backups : nullptr);
                         return;
                     }
                     if (when == tools::net_frame::StateNow::again) {
@@ -3113,14 +3119,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 } said{save_started, m.index};
                 m3::State s(tools::kBoardStateBytes); // (its room at once: grown, it was copied over and over)
                 tools::board_state(s, m.c, m.timing, sound_state(m, o));
-                {
-                    std::lock_guard guard(m.linked->lock);
-                    // (counted once a board: a rollback over the capture's frame runs it again, saved again here (its copy
-                    // replaced). Counted twice, "5 of 4 saved" never equalled the boards, the ring's cut never taken: the
-                    // capture waited for good, that join and every later one stuck, 2026-11-24)
-                    if (m.linked->boards[m.index].empty()) ++m.linked->saved;
-                    m.linked->boards[m.index] = std::move(s.data());
-                }
+                // (counted once a board: a rollback over the capture's frame runs it again, saved again here (its copy
+                // replaced, the ring's cut taken again). Counted twice, "5 of 4 saved" never equalled the boards, the ring's
+                // cut never taken: the capture waited for good, that join and every later one stuck, 2026-11-24)
+                m.linked->board_saved(m.index, std::move(s.data()));
                 if (!o.parallel) m.linked->finish(); // (taking turns: the others are waiting)
             });
         else if (!o.save_state.empty() && frame == o.save_frame && m.index == 0) // --save-state: at the next block it can resume at
@@ -5625,6 +5627,8 @@ int main(int argc_given, char** argv_given) {
                     return tools::LinkedState::assemble(c, p);
                 });
             };
+            // (rollback: sent once the capture's frame is final, as the window; tools/net_frame.hpp capture_now)
+            linked.final_frame = [](uint64_t frame) { return !g_net_rb || g_net_rb->settled(frame); };
         }
     }
     LinkedRollback rollback; // (--rollback-test, linked boards)
@@ -5654,7 +5658,7 @@ int main(int argc_given, char** argv_given) {
             }
             uint64_t back = 0;
             if (g_net_rb) { // (--net-rollback: the ring's part of the frame every board saved; back, if a guess was wrong)
-                const bool capturing = !linked.boards.empty() && linked.saved == linked.boards.size();
+                const bool capturing = linked.cut_wanted();
                 if ((back = g_net_rb->between(capturing ? &linked.cut : nullptr)))
                     for (auto& m : machines) m->hashes.pending.erase(m->hashes.pending.upper_bound(back), m->hashes.pending.end());
             }

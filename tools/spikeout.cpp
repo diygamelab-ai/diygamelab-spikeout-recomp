@@ -1689,10 +1689,15 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             }
             if (index == shown) {
                 if (!shared.netplay->later_states.empty())
-                    tools::net_frame::answer_later(*shared.netplay, shared.rollback.get(), frame, "spikeout");
+                    tools::net_frame::answer_later(*shared.netplay, shared.rollback.get(), frame, "spikeout", &shared.backups,
+                                                   [&, board_walk](uint64_t at, const std::vector<uint8_t>& seats) {
+                                                       return tools::net_frame::backup_now(*shared.netplay, shared.backups, shared.backup_bases,
+                                                                                           shared.boards, index, shared.ring, at, board_walk, seats,
+                                                                                           true).taken;
+                                                   });
                 if (tools::net_frame::later_state_again(*shared.netplay, frame)) // (a frame kept for later, run again: taken anew)
                     c.request_snapshot([&, board_walk, frame](uint32_t) {
-                        tools::net_frame::later_state(*shared.netplay, frame, {}, shared.ring, index, board_walk, "spikeout");
+                        tools::net_frame::later_state(*shared.netplay, frame, {}, shared.ring, index, board_walk, "spikeout", &shared.backups);
                     });
                 const bool aside_now = shared.aside_frame && frame == shared.aside_frame; // (our board's state to all, as leaving)
                 const bool parting = (shared.parting_frame && frame == shared.parting_frame) || aside_now;
@@ -1700,9 +1705,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 if (!seats.empty()) // (one state for all who asked)
                     c.request_snapshot([&, seats, frame, parting, aside_now, backup_now, board_walk](uint32_t) {
                         const auto when = tools::net_frame::board_state_when(*shared.netplay, *shared.inputs, shared.rollback != nullptr,
-                                                                             shared.boards, shown, frame, seats, parting, one_board);
+                                                                             shared.boards, shown, frame, seats, parting, one_board,
+                                                                             &shared.backups);
                         if (when == tools::net_frame::StateNow::later) { // (not final yet: sent once it is, answer_later)
-                            tools::net_frame::later_state(*shared.netplay, frame, seats, shared.ring, index, board_walk, "spikeout");
+                            tools::net_frame::later_state(*shared.netplay, frame, seats, shared.ring, index, board_walk, "spikeout",
+                                                          !parting && shared.real_netboard ? &shared.backups : nullptr);
                             return;
                         }
                         if (when == tools::net_frame::StateNow::again) return;
@@ -1713,9 +1720,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                                 tools::net_frame::board_by_backup(*shared.netplay, frame, by_backup, "spikeout");
                             }
                             if (!whole.empty()) tools::net_frame::board_whole(*shared.netplay, shared.ring, index, frame, whole, board_walk, "spikeout");
-                            return;
+                        } else {
+                            tools::net_frame::board_whole(*shared.netplay, shared.ring, index, frame, seats, board_walk, "spikeout");
                         }
-                        tools::net_frame::board_whole(*shared.netplay, shared.ring, index, frame, seats, board_walk, "spikeout");
                         if (parting && !aside_now) {
                             shared.parted = true;
                             if (shared.parting_ends_run) { // (the frames end here: the wait for the next one let go)
@@ -1942,9 +1949,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                         carry ? std::function<void(m3::State&)>([&](m3::State& st) { shared.sound->state(st, c.cycles()); })
                               : sound_state;
                     tools::board_state(s, c, timing, carried);
-                    std::lock_guard guard(shared.linked.lock);
-                    if (shared.linked.boards[index].empty()) ++shared.linked.saved; // (once a board: a rollback saves again, gamerun's note)
-                    shared.linked.boards[index] = std::move(s.data());
+                    shared.linked.board_saved(index, std::move(s.data())); // (once a board: a rollback saves again, gamerun's note)
                 });
             // (--net-one-board: a shadow of another cabinet is exact in what it sends, not in all of its RAM)
             // (rollback: once every board's inputs up to that frame are in and none guessed wrong, and this board has
@@ -3524,6 +3529,8 @@ int main(int argc, char** argv) {
                     return tools::LinkedState::assemble(c, p);
                 });
             };
+            // (rollback: sent (or written: F9, the recording) once the capture's frame is final; tools/net_frame.hpp capture_now)
+            linked.final_frame = [&shared](uint64_t frame) { return !shared.rollback || shared.rollback->settled(frame); };
             if (!shared.net_state.empty()) {
                 try {
                     m3::State s(std::move(shared.net_state));
@@ -3556,7 +3563,7 @@ int main(int argc, char** argv) {
                 ring->exchange();
                 uint64_t back = 0;
                 if (shared.rollback) { // (the ring's part of the frame every board saved; back, if a guess was wrong)
-                    const bool capturing = !shared.linked.boards.empty() && shared.linked.saved == shared.linked.boards.size();
+                    const bool capturing = shared.linked.cut_wanted();
                     back = shared.rollback->between(capturing ? &shared.linked.cut : nullptr);
                 }
                 shared.linked.finish();

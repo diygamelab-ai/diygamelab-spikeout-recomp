@@ -92,6 +92,44 @@ public:
     void take(uint64_t frame, const std::function<void(m3::State&)>& walk, uint64_t taken, uint64_t sent) {
         base_ = frame_;
         snaps_.save(frame, walk);
+        taken_now(frame, taken, sent);
+    }
+    // A backup of a frame asked for before it was final (rollback: some of its inputs not in yet), made once it is: the
+    // board copied out at that frame's end (keep: again each time the frame is run again), the backup made from the copy
+    // once the frame has settled (take_kept, the copy compared with the last backup page by page), the next backups going
+    // on from it. Was the whole board for each asker instead (5-6 MB packed): at a coin, four one-board machines asking
+    // each other at once with a far player guessed, 3 s on the way, every board then gone back 190 frames, the room
+    // standing 1.3-3.5 s (net-cases g23o, 2026-11-30).
+    void keep(uint64_t frame, const std::function<void(m3::State&)>& walk, uint64_t taken, uint64_t sent) {
+        Kept& k = kept_[frame];
+        m3::Snapshots::read_out(walk, k.regions, k.small);
+        k.taken = taken, k.sent = sent;
+    }
+    bool has_kept() const { return !kept_.empty(); }
+    bool kept(uint64_t frame) const { return kept_.count(frame) != 0; }
+    void drop_kept(uint64_t frame) { kept_.erase(frame); }
+    // The backup of a kept frame (false: none kept, or it isn't of this board's buffers: not taken)
+    bool take_kept(uint64_t frame, const std::function<void(m3::State&)>& walk) {
+        const auto k = kept_.find(frame);
+        if (k == kept_.end()) return false;
+        Kept copy = std::move(k->second);
+        kept_.erase(k);
+        if (frame <= frame_) return false; // (one taken since at or after it: the backups go forward only)
+        const uint64_t base = frame_;
+        if (!snaps_.save_from(frame, walk, std::move(copy.regions), std::move(copy.small))) return false;
+        base_ = base;
+        taken_now(frame, copy.taken, copy.sent);
+        return true;
+    }
+
+private:
+    struct Kept {
+        std::vector<std::vector<uint8_t>> regions;
+        std::vector<uint8_t> small;
+        uint64_t taken = 0, sent = 0;
+    };
+    std::map<uint64_t, Kept> kept_;
+    void taken_now(uint64_t frame, uint64_t taken, uint64_t sent) {
         frame_ = frame, taken_ = taken, sent_ = sent;
         if (snaps_.started()) base_ = 0, owed_.clear(), history_.clear(); // (nothing to change from: whole for every machine)
         else
@@ -101,6 +139,8 @@ public:
         history_.push_back(std::move(t));
         while (history_.size() > kHistory) history_.pop_front();
     }
+
+public:
     // A first backup from a copy of this board at `frame` (read out of rollback: m3::Snapshots::adopt), not from the
     // board now: as take() of that frame, the next take() finding every page written since. False: none taken.
     bool adopt(uint64_t frame, const std::function<void(m3::State&)>& walk, std::vector<std::vector<uint8_t>> regions,

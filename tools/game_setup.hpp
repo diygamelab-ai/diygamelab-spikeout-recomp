@@ -489,13 +489,37 @@ struct LinkedState {
     // and written on a thread of its own, 112 MB raw); then cleared)
     std::function<void(std::string path, std::vector<uint8_t> bytes)> write_elsewhere;
 
-    // (rollback: the ring's part of the frame, cut where the boards met: tools::rollback::Linked::between)
+    // (rollback: the ring's part of the frame, cut where the boards met: tools::rollback::Linked::between; taken once, at
+    // the first meeting after every board saved the capture's frame (cut_wanted); the frame run again after that, every
+    // board saves it again and the cut is taken again (board_saved))
     std::vector<uint8_t> cut;
+    bool cut_wanted() {
+        std::lock_guard guard(lock);
+        return !boards.empty() && saved == boards.size() && cut.empty();
+    }
+    // (rollback: whether the capture's frame is final (every input of it in, none guessed wrong, not being run again):
+    // the boards save it as it runs, again if it runs again, and it is sent only once final; nothing set: at once)
+    std::function<bool(uint64_t)> final_frame;
+    // A board's state at the capture's frame. Run again before the ring's cut was taken: its copy replaced. After it: the
+    // capture started over (every board runs that frame again and saves it again, the cut then taken at the next meeting
+    // after all have; a cut taken while only some had saved again would mix two runs). Counted once a board: "5 of 4
+    // saved" never equalled the boards, the cut never taken, every later join stuck, 2026-11-24.
+    void board_saved(std::size_t index, std::vector<uint8_t> state) {
+        std::lock_guard guard(lock);
+        if (!boards[index].empty() && !cut.empty()) {
+            cut.clear();
+            for (auto& b : boards) b.clear();
+            saved = 0;
+        }
+        if (boards[index].empty()) ++saved;
+        boards[index] = std::move(state);
+    }
 
     void finish() {
         {
             std::lock_guard guard(lock);
             if (written || saved < boards.size() || (!ring->cut_complete() && cut.empty())) return;
+            if (capture_frame != 0 && final_frame && !final_frame(capture_frame)) return; // (not final yet: at a later meeting)
             written = true;
         }
         if (parts_sink && !to_file) { // (put together elsewhere: the ring's cut taken here, where the boards met)

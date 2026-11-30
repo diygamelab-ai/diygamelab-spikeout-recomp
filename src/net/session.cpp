@@ -65,8 +65,13 @@ constexpr uint8_t kWatcherBase = 0x10;
 constexpr auto kWatchInfoEvery = std::chrono::milliseconds(1000);
 
 constexpr std::size_t kFragment = 1000;    // reliable payload a datagram
-constexpr std::size_t kWindow = 256;       // reliable fragments in flight (a save state: some MB)
-constexpr std::size_t kSackWords = kWindow / 64; // (an acknowledgement names which of the whole window it has: Reliable::Sack)
+// Reliable fragments in flight: at least kWindow, more on a far line, as many as its pace carries in its round trip and a
+// half (pump_reliable). Fixed at 256 (~256 KB), a 150 ms line carried ~2 MB/s at best whatever its pace: a far player's
+// backups at a coin took over a second, the room going back 140 frames for them (net-cases g23o, 2026-11-30). A near
+// line (round trip ~1 ms) stays at kWindow.
+constexpr std::size_t kWindow = 256;
+constexpr std::size_t kWindowMost = 2048;
+constexpr std::size_t kSackWords = kWindowMost / 64; // (an acknowledgement names which of the whole window it has: Reliable::Sack)
 constexpr uint64_t kTakeMargin = 8;        // frames ahead a cabinet is handed to the player taking it
 constexpr uint64_t kTakeAheadMost = 3600;  // (and asked for further ahead, by a joiner still catching up: a minute at most)
 constexpr uint64_t kSeatFrameEvery = 32; // (a seat taken in progress from a multiple of it: rollback keeps those frames, tools::rollback::kAlways)
@@ -207,7 +212,7 @@ struct Reliable {
         for (Fragment& f : out) {
             const int32_t d = static_cast<int32_t>(f.seq - ack) - 1;
             if (d < 0) continue;
-            if (d >= static_cast<int32_t>(kWindow)) break;
+            if (d >= static_cast<int32_t>(kWindowMost)) break;
             if (!f.sacked && sack[static_cast<std::size_t>(d) / 64] >> (d % 64) & 1) f.sacked = true, delivered += f.data.size() + 32;
         }
     }
@@ -218,7 +223,7 @@ struct Reliable {
         Sack bits{};
         for (const auto& [seq, piece] : early) {
             const int32_t d = static_cast<int32_t>(seq - rx_next) - 1;
-            if (d >= 0 && d < static_cast<int32_t>(kWindow)) bits[static_cast<std::size_t>(d) / 64] |= uint64_t{1} << (d % 64);
+            if (d >= 0 && d < static_cast<int32_t>(kWindowMost)) bits[static_cast<std::size_t>(d) / 64] |= uint64_t{1} << (d % 64);
         }
         return bits;
     }
@@ -949,8 +954,15 @@ struct Session::Impl {
         Clock::duration resend = kResend;
         if constexpr (requires { p.rtt; })
             if (p.rtt > 0) resend = std::max<Clock::duration>(kResend, std::chrono::milliseconds(p.rtt * 2 + 100));
+        // (the window: what its pace carries in a round trip and a half, kWindow to kWindowMost; the pace still decides the
+        // speed, the window only no longer caps it below that on a far line)
+        std::size_t window = kWindow;
+        if constexpr (requires { p.rtt; })
+            if (cap && p.rtt > 0)
+                window = std::clamp(static_cast<std::size_t>(cap->rate * (p.rtt / 1000.0) * 1.5 / static_cast<double>(kFragment + 32)),
+                                    kWindow, kWindowMost);
         for (auto& f : p.rel.out) {
-            if (n++ >= kWindow) break;
+            if (n++ >= window) break;
             if (f.sacked || (f.ever_sent && now - f.sent < resend)) continue;
             const std::size_t bytes = f.data.size() + 32;
             if (cap && !cap_take(*cap, bytes, now)) { // (its own pace)
@@ -2239,7 +2251,14 @@ struct Session::Impl {
             // settled, a joiner's frames settling last: copies of the boards made at the seat's frame, not whole backups
             // sent, tools::net_frame::JoinBases)
             const uint64_t chosen = asked > ours ? std::min(asked, ours + kTakeAheadMost) : ours;
-            const uint64_t x = (chosen + kSeatFrameEvery - 1) / kSeatFrameEvery * kSeatFrameEvery;
+            uint64_t x = (chosen + kSeatFrameEvery - 1) / kSeatFrameEvery * kSeatFrameEvery;
+            // (tests: SPIKEOUT_TEST_SEAT_FRAME=SEAT:F, the authority's: seat SEAT (1-4) taken no sooner than frame F (a multiple
+            // of 32), to take a cabinet at one moment of the game again and again: g10e's seat frame 1344, 2026-11-30)
+            if (static const char* v = std::getenv("SPIKEOUT_TEST_SEAT_FRAME"); v) {
+                unsigned seat = 0;
+                unsigned long long f = 0;
+                if (std::sscanf(v, "%u:%llu", &seat, &f) == 2 && seat == from + 1u) x = std::max<uint64_t>(x, f);
+            }
             Writer w;
             w.u8(kTaken), w.u8(from), w.u64(x);
             send_all(w.out);

@@ -69,6 +69,9 @@ $cases = [ordered]@{
     'g2'  = @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 60), (M 'p4' 60)) }                               # two joiners at once
     'g6'  = @{ m = @((M 'host' 0), (M 'p2' 4 (& $leave ((60 * $fps) + 40))), (M 'p3' 60)) }              # a leave while the joiner's state is on its way
     'g6v' = @{ m = @((M 'host' 0), (M 'p2' 4 (& $vanish ((60 * $fps) + 40))), (M 'p3' 60)) }             # the same, a vanish
+    # (the joiner a second later: every board's state shared at a frame after the vanish, a helper gone by then: the host
+    # and helpers stood ~3 s there until the drop, waiting for its inputs, 2026-11-30)
+    'g6vl'= @{ m = @((M 'host' 0), (M 'p2' 4 (& $vanish ((60 * $fps) + 40))), (M 'p3' 61)) }
     'g7'  = @{ m = @((M 'host' 0 (& $leave 4000)), (M 'p2' 4), (M 'p3' 20 (& $leave 4100)), (M 'p4' 30)) } # a player leaves right after the host change
     'g12' = @{ m = @((M 'host' 0 (& $leave 4000)), (M 'p2' 4 (& $leave 4600)), (M 'p3' 20), (M 'p4' 30)) } # a second host change
     # --- out of play (every player on continue from ~6,030)
@@ -110,6 +113,9 @@ $cases = [ordered]@{
     # speaking for anybody, the attract demo linking them now and then (2026-11-27's stalls were there; the many-room
     # stress of it: tools/net-attract-stress.ps1)
     'g31' = @{ m = @((M 'host' 0), (M 'p2' 3), (M 'p3' 6), (M 'p4' 9)) }
+    # --- a joiner reaching its cabinet's frame ahead of the room (the others' inputs reach it 60 ms late, its own go out at
+    # once): its first frames of play run on guesses (g10e/g21e's made packets at the seat's frame, 2026-11-29/30)
+    'g32' = @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 -Env @{ SPIKEOUT_TEST_LATENCY_IN = '60' })) }
     # --- before the start (no --net-start-alone: the host waits for its seats)
     'g4'  = @{ wait = $true; seats = 3; m = @((M 'host' 0), (M 'p2' 3), (M 'p3' 5 -Kill 8 -Leaves), (M 'p4' 12)) }  # a joiner gone from the lobby
     'g8'  = @{ wait = $true; seats = 3; ends = $true; m = @((M 'host' 0 -Kill 8 -Leaves), (M 'p2' 3), (M 'p3' 5)) } # the host gone before the start: the room closes, nobody hangs

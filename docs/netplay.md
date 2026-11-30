@@ -4679,3 +4679,68 @@ every board too: g10e and g21e, seat 3 taken at frame 1344, its made packets' he
 had 00 for 3-4 frames (the machines in step). In both the joiner reached its cabinet's frame 5 frames AHEAD of the room
 ("at our cabinet's frame 1344, the others' inputs to 1339"); in the runs that pass it is behind (g10e alone 2 of 2, its
 take at 1248, the others' inputs to 1250). The lead for that work: a joiner taking its cabinet ahead of the room.
+
+### A far player at a coin: the states asked for went whole (2026-11-30)
+
+g23o and g23ho (a far player, one board) were set down as the room timing plan's (option A, an offset controller). Run
+again with BACKUP_LOG=1 they weren't: at the bots' coin (~6030) every one-board machine asks every other for its board's
+state (a mode change: a shadow, the long-frame section). With the far player guessed, that frame isn't final when asked
+(StateNow::later), and a later answer was the whole board, 5-6 MB packed, for each asker: twelve at once on this PC,
+sent at 6038, come at 6223 (3 s). Each machine then went back 190 frames with every board whole (the late shadow's
+load) and stood 1.2-1.6 s; the others waited that long for its buttons (1.3-3.5 s). Not the plan's timing: the far
+player's buttons were on time throughout.
+
+Now a later answer to a machine that gets this board's backups is "my backup" too, as one for a final frame is: the
+board copied out at that frame's end (backup::Maker::keep; m3::Snapshots::read_out, again if the frame is run again), and
+once it settles the backup made from the copy (Maker::take_kept, Snapshots::save_from: compared page by page with the
+last backup, the next going on from it; the backups wait meanwhile so they stay in order). The pages changed since the
+last backup, ~700 KB, not 5 MB. Unit test: "a save from a copy read out earlier is that frame exactly". g23o: the states
+come 7-16 frames after their frame (was 190), the longest wait for inputs 0.18-0.42 s (was 1.6-3.5 s), no pause over
+0.45 s. Network effect: what is sent for a shadow's state (smaller), not the game; no protocol change (the answer "my
+backup" and the backups are as before).
+
+g23ho then showed the same at a parting (the leaving host's whole state 100 frames late at the far machine, p2's side runs
+waiting 1.3 s for its buttons). Sending partings by backup too was tried and TAKEN OUT the same day: in a room of
+every-board machines (g18e, a slow PC stepping aside) the step-aside's state "as its backup" put the host's boards out of
+step at the next frame (2 hash checks differed): every-board machines don't take a board as a backup. Partings are whole
+again. (docs/change-map-2026-11-30.md: every situation each change touches, the owner's rule after that.)
+
+### The reliable channel's window sized to the line (2026-11-30, protocol 12; the owner's choice B)
+
+The full run showed the backup answers above slow at a coin all the same (g23o's states 140 frames late again): each
+one-board machine asks for its own frame + 30, a frame or two apart, so each answers 2-3 frames, each backup to every
+machine; and on a 150 ms line the reliable channel carried ~2 MB/s at most whatever its pace, at most kWindow = 256 pieces
+(~256 KB) in flight a round trip. Now the window is the channel's pace times its round trip and a half, 256 to 2048 pieces
+(src/net/session.cpp pump_reliable); the acknowledgement names every piece of it (kSackWords 32: protocol 12). The pace,
+the uplink's cap and the spectators' cap decide the speed as before; a near line (round trip ~1 ms) stays at 256.
+Results: g23o 3 of 3 with no long wait (states 8-13 frames late, was 140-190; waits 0.12-0.35 s), g23ho no pause (the
+leaver's whole state at the far machine 28 frames late, was 100+; so the parting needed no change of its own); spectator
+suite 7/7, onepc-net all, g2 g14 g15 g16 g32 pass (g16o once 501 ms against 500, then 3 of 3). Network effect: protocol
+12 (every machine of a room this build), big transfers on far lines faster, the game the same.
+
+### A late shadow load given up when rollback refuses it (2026-11-30)
+
+g27o: the room stood 30 s. Two shadows asked at one coin for different frames (6047, 6048); the first loaded at 6047 was
+as far back as rollback kept, so going back for the second, late, was refused ("frame 6049 guessed wrong, too far back to
+go"), and the late load waited a rollback window (~200 frames) before giving up; meanwhile every state asked of that
+machine for a later frame was held for a run again that never came (boards_again_). Now a late load not gone back to within
+kBackWithin (30) frames of asking is given up then (one_board Game::Late::asked_at). g27o, g23lo, g16o pass.
+
+### A capture for a joiner no longer waits for inputs on the game's thread (2026-11-30; the owner's choice A)
+
+g6ve (every board, a player vanishing as another joined): the host stood 2.3-3 s. The joiner's state was shared: the host
+and a helper take every board at a frame 45 ahead (kShareAhead), and the helper asked was the player who then vanished;
+at that frame capture_now waited for every input of it (InputTable::wait_all) on the game's thread until the drop set them
+(FRAME_GAP_LOG: nothing counted; MEET_TRACE: the frame after the capture's). The host alone never waited (its frame is
+chosen once every player keeps up); a shared capture, the window's F9 in network play and its recording didn't wait for
+that. Now each board saves the capture's frame as it runs, and again if it runs again (LinkedState::board_saved: the
+capture starts over, the ring's cut taken again at the next meeting after every board has saved); the state is sent (or
+written) only once the frame is final (LinkedState::final_frame: rollback's settled), at a later meeting. New case g6vl
+(the joiner a second later: the capture's frame after the vanish): 3 of 3, the host's longest gap ~50 ms (the state sent
+at the drop). A first version took the ring's cut only at the capture frame's own meeting and never got one (rollback keeps
+no snapshot of most frames): the first join stood for good; found by the first run, put right before anything else ran.
+Checks: onepc-net all, spectator suite 7/7, g1 g2 g3 g6 g6v g7 g11 g12 g14 g15 g21 both board modes pass. Network effect:
+none on the wire; a joiner's state sent when final instead of the host waiting for it.
+New case g32 (a joiner whose incoming datagrams come 60 ms late: it reaches its cabinet's frame ahead of the room):
+3 of 3 pass, rollback going back over the seat's frame as it should; so g10e's made packets at the seat's frame need
+something more than the joiner being ahead.

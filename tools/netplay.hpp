@@ -364,7 +364,8 @@ public:
     // States of this board asked for whose frames weren't final yet (tools::net_frame::later_state / answer_later): kept
     // with its packet counts then, sent once settled. This board's thread only.
     struct LaterState {
-        std::vector<uint8_t> seats;
+        std::vector<uint8_t> seats;        // (answered with the whole state)
+        std::vector<uint8_t> backup_seats; // (answered "my backup", that frame's backup made once final: backup::Maker::keep)
         std::vector<uint8_t> state; // (this board's state at that frame, as board_whole takes it: taken again if it runs again)
         uint64_t taken = 0, sent = 0;
     };
