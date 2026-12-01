@@ -571,6 +571,8 @@ if(SPIKEOUT_ROM_DIR)
     if(SPIKEOUT_GPU)
         target_link_libraries(gamerun PRIVATE m3gpu)
         target_compile_definitions(gamerun PRIVATE SPIKEOUT_GPU)
+    else()
+        target_compile_definitions(gamerun PRIVATE SPIKEOUT_NO_SDL) # (tools/player_report.hpp without SDL)
     endif()
 
     # The game in a window (SDL3, see above); with SPIKEOUT_GPU it draws
@@ -602,6 +604,8 @@ if(SPIKEOUT_INTERP)
     if(SPIKEOUT_GPU)
         target_link_libraries(gamerun-interp PRIVATE m3gpu)
         target_compile_definitions(gamerun-interp PRIVATE SPIKEOUT_GPU)
+    else()
+        target_compile_definitions(gamerun-interp PRIVATE SPIKEOUT_NO_SDL) # (tools/player_report.hpp without SDL)
     endif()
 endif()
 
@@ -646,6 +650,8 @@ if(SPIKEOUT_LLVM_JIT)
     if(SPIKEOUT_GPU)
         target_link_libraries(gamerun-jit PRIVATE m3gpu)
         target_compile_definitions(gamerun-jit PRIVATE SPIKEOUT_GPU)
+    else()
+        target_compile_definitions(gamerun-jit PRIVATE SPIKEOUT_NO_SDL) # (tools/player_report.hpp without SDL)
     endif()
 
     # The window with the JIT: the game translated behind a "preparing the

@@ -129,6 +129,7 @@ public:
     // come after its frame, loaded there: tools::one_board).
     void run_again_from(uint64_t frame) {
         std::lock_guard guard(lock_);
+        if (std::getenv("ROLLBACK_LOG")) std::printf("rollback: run again from frame %llu (a shadow's state late)\n", static_cast<unsigned long long>(frame));
         wrong_ = std::min(wrong_, frame);
     }
     // Going back to the end of `frame`: the guesses after it made again as the frames run again, and the wrong ones
@@ -352,6 +353,11 @@ private:
             const bool held = b.hold_from && b.next >= *b.hold_from && (!b.hold_until || b.next < *b.hold_until);
             if (!held && !same(it->second, in)) {
                 wrong_ = std::min(wrong_, b.next);
+                // (tests, ROLLBACK_LOG: whose guess was wrong, and how far past it the game had guessed then)
+                static const bool log = std::getenv("ROLLBACK_LOG") != nullptr;
+                if (log)
+                    std::printf("rollback: board %zu's frame %llu guessed wrong, guessed to %llu\n", static_cast<std::size_t>(&b - boards_.data()) + 1,
+                                static_cast<unsigned long long>(b.next), static_cast<unsigned long long>(b.guesses.rbegin()->first));
                 if (b.wrong.empty() || b.wrong.back().last + 1 != b.next) b.wrong.push_back({b.next, b.next});
                 else b.wrong.back().last = b.next;
                 while (b.wrong.size() > 1 && b.wrong.front().last + kWrongKept < b.next) b.wrong.pop_front();

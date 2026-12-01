@@ -4744,3 +4744,23 @@ none on the wire; a joiner's state sent when final instead of the host waiting f
 New case g32 (a joiner whose incoming datagrams come 60 ms late: it reaches its cabinet's frame ahead of the room):
 3 of 3 pass, rollback going back over the seat's frame as it should; so g10e's made packets at the seat's frame need
 something more than the joiner being ahead.
+### One board's "rollback cost" was gamerun hashing itself (2026-12-01)
+
+g24o (a far player, one board on every machine) ran its near players at 46-50 frames a second, every board's at
+56-57. Measured first (GAMERUN_RB_PROFILE, FRAME_GAP_LOG, MEET_TRACE, and ROLLBACK_LOG now saying whose guess was wrong):
+the near players went back almost only for the far player's buttons, a steady ~6 frames late; the timing plan was
+not the cause (the far player's room capped at 1, 3, 5 or every machine's at 2, SPIKEOUT_TEST_ROOM: 46-50 every time;
+the near players on delay 4: 52-54). The frame gaps of ~115 ms had no wait, rollback or side run in them: every 100th
+frame took 85-140 ms. In network play's one board gamerun set its --one-board option itself, and that turned on the
+offline comparisons' hashes: each frame's RAM hashed and every 100th the whole board, first runs and frames run
+again alike, work the window never does. The machine stalled there, fell behind its place, and everyone went back for
+its late buttons.
+
+Now network play's one board hashes only with --frame-hashes (tools/onepc-net-tests.ps1 asks for them). g24o: near
+players 56.9-57.1 (twice), g23o over 55 (twice), g28o and g1o passed (twice each); the only failures left are the
+made-packet check, set aside. onepc-net-tests and onepc-tests all the same. The window never had this cost: players
+on one board were faster than the tests said, and the internet tests' one-board numbers (gamerun on the Codespaces)
+were slowed by it too.
+
+Also: gamerun built without SDL (the Codespaces' headless build, SPIKEOUT_GPU off) compiles again
+(tools/player_report.hpp under SPIKEOUT_NO_SDL: the crash catcher only). Network effect of both: none.

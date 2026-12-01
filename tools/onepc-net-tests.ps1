@@ -58,7 +58,7 @@ foreach ($t in $tests) {
     if ($Only -and $Only -notcontains $name) { continue }
     if ($state -and -not (Test-Path $state)) { "$name : no $state, skipped"; continue }
     $from_state = if ($state) { @('--load-state', $state) } else { @() } # (none: from power-on)
-    $common = @('build/roms/spikeofe', '--no-sound', '--no-2d') + $from_state + @('--blocks', "$blocks", '--input-delay', '2') + $every
+    $common = @('build/roms/spikeofe', '--no-sound', '--no-2d') + $from_state + @('--blocks', "$blocks", '--input-delay', '2', '--frame-hashes') + $every
     $game = "onepc-$name-$PID"
     $procs = @(Start-Process $exe -ArgumentList ($common + @('--boards', "$seats", '--parallel', '--one-board', '1@99999999')) -RedirectStandardOutput "$out/$name-ref.txt" -NoNewWindow -PassThru)
     $procs += Start-Process $exe -ArgumentList ($common + $net + @('--net-host', $game, '--seats', "$seats", '--net-one-board', "$from")) -RedirectStandardOutput "$out/$name-0.txt" -RedirectStandardError "$out/$name-0.err" -NoNewWindow -PassThru
@@ -127,7 +127,7 @@ foreach ($t in $leaves) {
     $name, $seats, $presses, $leave, $end, $how = $t
     if ($Only -and $Only -notcontains $name) { continue }
     $game = "onepc-$name-$PID"
-    $common = @('build/roms/spikeofe', '--no-sound', '--no-2d', '--input-delay', '2', '--blocks', '30000000000') + $presses
+    $common = @('build/roms/spikeofe', '--no-sound', '--no-2d', '--input-delay', '2', '--blocks', '30000000000', '--frame-hashes') + $presses
     $net = $auto + @('--one-board-held', '--net-one-board', '100')
     $stay = @(Start-Process $exe -ArgumentList ($common + $net + @('--frames', "$($end + 10000)", '--net-host', $game, '--seats', "$seats")) -RedirectStandardOutput "$out/$name-0.txt" -RedirectStandardError "$out/$name-0.err" -NoNewWindow -PassThru)
     Start-Sleep -Milliseconds 500

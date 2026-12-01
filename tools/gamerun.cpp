@@ -3210,7 +3210,11 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             }
             std::printf("%s\n", line.c_str()); // (one call: the boards' threads print at once)
         }
-        if ((o.link_record || o.link_standin || o.camera_test || o.drop_frame || o.clone_frame || o.one_board >= 0 || o.frame_hashes) &&
+        // (network play's one board only with --frame-hashes: implied there, each frame hashed RAM and every 100th the whole
+        // board (~100 ms), first runs and frames run again alike: work the window never does, which made gamerun's one-board
+        // players slower than the window's and their rollbacks dearer, 2026-12-01)
+        if ((o.link_record || o.link_standin || o.camera_test || o.drop_frame || o.clone_frame || (o.one_board >= 0 && !o.netplay) ||
+             o.frame_hashes) &&
             !o.no_frame_hashes) { // (each frame's main RAM, and every 100th the whole board's, to compare the two runs)
             // (tests: GAMERUN_PARTS_FRAMES=FROM:TO, every frame there: its state's parts hashed, the CPU, the frame timing,
             // the network board, the bus with its devices, RAM)

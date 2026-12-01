@@ -14,7 +14,12 @@
 #include "net/report.hpp"
 #include "report_lock.hpp" // (a network game's recording in the zip, locked)
 
+// (SPIKEOUT_NO_SDL: a gamerun built without SDL (no GPU: the Codespaces' headless build) uses only the crash catcher;
+// the system lines are written without SDL's, and there are no controllers to list)
+#ifndef SPIKEOUT_NO_SDL
 #include <SDL3/SDL.h>
+#endif
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -390,7 +395,11 @@ inline std::string cpu_name() {
         }
 #endif
     while (!name.empty() && name.back() == ' ') name.pop_back();
+#ifdef SPIKEOUT_NO_SDL
+    return name + " (" + std::to_string(std::thread::hardware_concurrency()) + " threads)";
+#else
     return name + " (" + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads, " + std::to_string(SDL_GetSystemRAM()) + " MB memory)";
+#endif
 }
 
 // The graphics card the window draws with (gpu::Device::description, or why there is none), once it's open: a line of
@@ -415,6 +424,10 @@ inline std::string gpu_line() {
     return detail::gpu().text.empty() ? std::string() : "system: GPU " + detail::gpu().text + "\n";
 }
 
+#ifdef SPIKEOUT_NO_SDL
+inline std::string system_lines() { return "system: " + os_name() + "\nsystem: " + cpu_name() + "\n" + gpu_line(); }
+inline std::string controllers_now() { return {}; }
+#else
 inline std::string system_lines() {
     std::ostringstream o;
     const int sdl = SDL_GetVersion();
@@ -484,6 +497,7 @@ inline void watch_controllers() {
         },
         nullptr);
 }
+#endif // SPIKEOUT_NO_SDL
 
 // ---- Crash reports ----
 

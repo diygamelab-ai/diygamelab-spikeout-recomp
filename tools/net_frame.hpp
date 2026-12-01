@@ -842,6 +842,9 @@ public:
         // delay (2026-11-26); a PC too slow for its guessing is the slow-player steps' (frame skip, one board, stepping
         // aside), which act on it alone. The owner's choice for now: measured again once tried on separate PCs)
         room_ = static_cast<int>(std::min<uint64_t>(window, RoomTiming::kWindow));
+        // (tests, SPIKEOUT_TEST_ROOM=N: this machine's room capped at N frames, as a PC that can't afford deeper guessing)
+        static const int test_room = std::getenv("SPIKEOUT_TEST_ROOM") ? std::atoi(std::getenv("SPIKEOUT_TEST_ROOM")) : -1;
+        if (test_room >= 0 && room_ > 0) room_ = std::min(room_, test_room);
         // This machine's delay floor (Status::floor; the plan never puts its delay under it): a re-run here is every
         // cabinet's whole board, so a wrong guess is dear. With 0 delay everywhere every press of another player was
         // guessed and re-run, catch-ups 32 ms on average, the owner's windows stuttering at each press (2026-11-26; a
