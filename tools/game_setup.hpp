@@ -31,6 +31,9 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h> // (_mm_pause: MSVC has no __builtin_ia32_pause)
+#endif
 
 namespace generated {
 std::span<const recomp::FunctionEntry> boot_rom_functions();
@@ -432,7 +435,9 @@ private:
         return std::thread::hardware_concurrency() >= boards ? 30 : 0;
     }
     static void pause() {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause(); // (the same instruction under MSVC: CI's Windows build, 2026-11-30)
+#elif defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #elif defined(__aarch64__)
         asm volatile("yield");
