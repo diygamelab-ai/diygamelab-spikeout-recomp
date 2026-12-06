@@ -300,6 +300,8 @@ public:
     }
     void pop_return() { --return_depth_; }
     size_t return_depth() const { return return_depth_; }
+    // The return address outer call `i` waits for (0: the outermost), for a hook asking who called it.
+    uint32_t return_address(size_t i) const { return i < return_stack_.size() ? return_stack_[i] : 0; }
     // follow_return() gave up: the code never came back.
     [[noreturn]] void bad_return(uint32_t expected);
 

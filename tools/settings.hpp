@@ -52,6 +52,9 @@ struct Settings {
     int picture_shape = 0;
     int antialiasing = 1;  // drawn this many times larger each way and averaged down (1: off)
     bool quads = true;     // quads drawn whole (on by default: the owner's choice, 2026-11-05)
+    // Widescreen: the game's HUD (energy, score, credits, the other players, the radar) moved out to the corners of a
+    // 16:9 picture (the owner's choice for issue 44: at most 16:9's, 21:9 too; off: as on the arcade's screen)
+    bool hud_corners = false;
     bool gpu_3d = true;    // the 3D on the GPU (else in software)
     bool fullscreen = false;
     // The window as it was last left (not fullscreen): its size and place (0 x 0: the first start's, centred; the place
@@ -163,6 +166,7 @@ inline Settings load_settings(const std::string& path) {
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
     get_bool("quads", s.quads);
+    get_bool("hud_corners", s.hud_corners);
     get_bool("smooth_motion", s.smooth_motion);
     get_bool("gpu_3d", s.gpu_3d);
     get_bool("fullscreen", s.fullscreen);
@@ -213,6 +217,7 @@ inline std::string settings_text(const Settings& s) {
     o << "picture_shape = " << s.picture_shape << "\n";
     o << "antialiasing = " << s.antialiasing << "\n";
     o << "quads = " << (s.quads ? 1 : 0) << "\n";
+    o << "hud_corners = " << (s.hud_corners ? 1 : 0) << "\n";
     o << "smooth_motion = " << (s.smooth_motion ? 1 : 0) << "\n";
     o << "gpu_3d = " << (s.gpu_3d ? 1 : 0) << "\n";
     o << "fullscreen = " << (s.fullscreen ? 1 : 0) << "\n";

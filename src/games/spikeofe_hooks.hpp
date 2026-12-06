@@ -21,4 +21,9 @@ void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
 // --no-idle-skip, SPIKEOUT_NO_IDLE_SKIP=1); every board of a process alike.
 void set_idle_skip(bool on);
 
+// The radar (m3::Real3dSceneBuilder::set_hud_viewport): the first viewport (culling RAM 0x800000) at priority 3,
+// over the whole screen (G and S its marks); at priority 0 the same viewport is the game's main scene (cut scenes).
+constexpr uint32_t kRadarViewport = 0x800000;
+constexpr int kRadarPriority = 3;
+
 } // namespace m3::games

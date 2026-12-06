@@ -42,6 +42,9 @@ public:
     void draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
                    const TileSides* sides = nullptr);
     void draw_line(const Bus& bus, int line);
+    // The frame drawn again, whole, from the layers as they are (the window's menu: the picture shape or the
+    // Widescreen HUD changed, the game held); its scroll counts as they were (not a frame more).
+    void redraw(const Bus& bus);
 
     // Pixels as 0xAARRGGBB; alpha 0 where nothing was drawn.
     std::span<const uint32_t> bottom() const { return bottom_; }
@@ -98,6 +101,18 @@ public:
     std::span<const uint8_t> bottom_real() const { return bottom_real_; }
     std::span<const uint8_t> top_real() const { return top_real_; }
 
+    // The window's "Widescreen HUD" (the owner's option for issue 44, off: 0): the game's HUD cells
+    // (TileSides::hud) on the layers above the 3D are drawn into hud() too, `by` pixels further out than on the
+    // arcade screen (TileSides::hud's way: left or right; at most extend()), as wide as the
+    // sides make the picture ((kWidth + 2 * extend()) x kHeight, alpha 0 elsewhere), and their pixels in top()
+    // marked in hud_home() (kWidth x kHeight), what they cover in hud_under(): m3::WideLayer::without_hud and put_hud make the wide picture with the
+    // HUD moved. top() itself is as without it (the arcade's screen). Takes effect at begin_frame.
+    void set_hud_shift(int by) { next_hud_by_ = by; }
+    int hud_shift() const { return hud_by_; }
+    std::span<const uint32_t> hud() const { return hud_; }
+    std::span<const uint8_t> hud_home() const { return hud_home_; }
+    std::span<const uint32_t> hud_under() const { return hud_under_; } // (what the HUD's pixels there cover)
+
     // Smooth motion: how far the picture below the 3D (`before`, then `now`,
     // 496x384 each) moved on screen in a frame, now(x, y) = before(x - dx,
     // y - dy), as one layer's scroll register went from `scroll_before` to
@@ -120,6 +135,10 @@ private:
     std::vector<uint32_t> bottom_side_, top_side_;
     std::vector<uint32_t> bottom_own_, top_own_;
     std::vector<uint8_t> bottom_real_, top_real_;
+    int hud_by_ = 0, next_hud_by_ = 0;
+    std::vector<uint32_t> hud_;
+    std::vector<uint8_t> hud_home_;
+    std::vector<uint32_t> hud_under_;
     // Each layer's scroll register as last seen, and the frames since it changed.
     std::array<uint32_t, 4> scroll_seen_{};
     std::array<uint32_t, 4> scroll_still_{1000, 1000, 1000, 1000};

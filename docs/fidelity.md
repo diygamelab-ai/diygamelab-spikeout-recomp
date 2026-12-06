@@ -322,6 +322,36 @@ screens the 3D is in the middle, and what it has past the arcade's screen
 `gamerun --wide 93` writes widescreen screenshots as the window draws them
 (16:9), and `--dump-layers` each tile layer's whole name table.
 
+Widescreen HUD (Display page, an enhancement: off by default; issue 44's
+suggestion, the owner's choice 2026-12-06): with a wider picture shape, the
+game's HUD moved out by the sides' width, 21:9's too (the owner first
+chose 16:9's 93 pixels at most, then the whole width). Moved: the face, name,
+score and energy bar, SUPER ATTACK, the enemy's panel, the credits, a hit's
+points and combo, the K.O. count, the other players' panels and the radar
+(a 3D viewport of its own, 0x800000 at priority 3: its picture moved right,
+the G and S marks with it); off play, the bottom line's CREDIT(S) and the
+copyright line ((C)SEGA, the years and the SEGA logo; the owner's request).
+Each row's pieces move whole to the side their middle is on (the copyright
+starts just left of the screen's middle); one about the middle stays
+(PRESS START BUTTON, drawn by the credits' routine too). What the HUD
+covered is put back where it was (the title's yellow), not left a hole.
+Which cells are the HUD's is kept in save states (state format 6,
+network protocol 13; older states load without it: a part drawn once, the
+copyright line, stays put until the game draws it again). The marks are
+made the same with the option on or off (the save files are equal), and a
+state loaded with it on gives every picture as the run that never stopped. Left in the middle: TIME, its digits and rope
+gauge, and every message (START!!, BREAK THE GATE!!, the bonus tally,
+BONUS GAME!), which share the HUD's layer and tiles. Which cells are the
+HUD's is told by who drew them (`games/spikeofe_hooks.cpp`: the game's HUD
+routines, by the return addresses their calls wait for, and what each wrote
+straight into the layer's buffer); the tile generator draws those cells
+again moved (`TilegenRenderer::hud`), the arcade's picture as it was. The
+game's own state is untouched (observers only; network play unchanged):
+proved by hashes against main (every 3D and 2D frame and save states, off;
+the game state and 2D layers, on). Turned on or off, or the picture shape
+changed, with the menu open: drawn again at once. `gamerun --wide 93 --wide-hud 93` shows it (21:9:
+`--wide 207 --wide-hud 207`).
+
 The title's doors (between the character select and the map) and its
 strips (after the attract sequence) are parts of one tile map (0x53, the
 whole title, 62 x 48), drawn by the game each frame at the screen's edge,

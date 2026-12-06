@@ -196,7 +196,9 @@
 // for checking that a change to the GPU renderer draws exactly the same.
 // --wide E (with --renderer gpu, scale 1) draws widescreen, E pixels wider
 // each side (the window's 16:9 is 93), and writes each screenshot's whole
-// picture as the window shows it too (FILE-<frame>-wide.png). The report
+// picture as the window shows it too (FILE-<frame>-wide.png); --wide-hud N
+// moves the game's HUD N pixels out to the corners there (the window's
+// "Widescreen HUD": 93, at most E; docs/fidelity.md). The report
 // gives the 2D layers' drawing time a frame, and with --wide the time
 // making their sides (on average and the worst frame), as the window's game
 // thread spends them. --screen-time WxH (with --wide and --screenshot)
@@ -474,6 +476,7 @@ struct Options {
     int gpu_time_scale = 0; // --gpu-time: the GPU's time a frame at this render scale
     int gpu_scale = 1;      // --gpu-scale: the GPU renderer's render scale (gpu, compare)
     int wide = 0;           // --wide: widescreen, the picture this many pixels wider each side (gpu)
+    int wide_hud = 0;       // --wide-hud N: the game's HUD moved N pixels out to the corners (at most --wide)
     int screen_w = 0, screen_h = 0; // --screen-time WxH: the window's screen pass timed at that size
     // --screen-shot WxH (with --renderer gpu and --screenshot): each screenshot drawn again by the window's own screen
     // pass (gpu::Presenter, its 2D scaling and looks) at that size, as the window shows it: FILE-FRAME-screen.png
@@ -3442,8 +3445,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 // --wide: the widescreen picture as the window shows it
                 m.wide_bottom.build(m.tilegen.bottom(), m.tilegen.bottom_side(), e, m.bottom_wide, false,
                                     m.tilegen.bottom_own(), m.tilegen.bottom_real());
-                m.wide_top.build(m.tilegen.top(), m.tilegen.top_side(), e, m.top_wide, true, m.tilegen.top_own(),
-                                 m.tilegen.top_real());
+                std::vector<uint32_t> no_hud; // (--wide-hud: the HUD moved out)
+                m.wide_top.build(m3::WideLayer::without_hud(m.tilegen.top(), m.tilegen.hud_home(), m.tilegen.hud_under(), no_hud),
+                                 m.tilegen.top_side(), e, m.top_wide, true, m.tilegen.top_own(), m.tilegen.top_real());
+                m3::WideLayer::put_hud(m.top_wide, m.tilegen.hud());
                 std::vector<uint32_t> wide(m.bottom_wide.size());
                 m3::WideLayer::composite(wide, m.bottom_wide, m.top_wide, m.gpu_wide, e);
 #ifdef SPIKEOUT_GPU
@@ -4781,6 +4786,7 @@ int main(int argc_given, char** argv_given) {
         else if (arg == "--gpu-time" && i + 1 < argc) o.gpu_time_scale = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (arg == "--gpu-scale" && i + 1 < argc) o.gpu_scale = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (arg == "--wide" && i + 1 < argc) o.wide = std::clamp(std::atoi(argv[++i]), 0, 400);
+        else if (arg == "--wide-hud" && i + 1 < argc) o.wide_hud = std::clamp(std::atoi(argv[++i]), 0, 400);
         else if (arg == "--match-models") o.match_models = true;
         else if (arg == "--gpu-slow" && i + 1 < argc) o.gpu_profile_over = std::atof(argv[++i]);
         else if (arg == "--gpu-hash-frames") o.gpu_hash_frames = true;
@@ -5809,6 +5815,8 @@ int main(int argc_given, char** argv_given) {
             if (o.wide && ((o.renderer == Options::Renderer::Gpu && o.gpu_scale == 1) || o.gpu_time_scale)) { // (--gpu-time: timed so)
                 m.builder.set_extend(o.wide);
                 m.tilegen.set_extend(o.wide);
+                m.tilegen.set_hud_shift(o.wide_hud);
+                m.builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority, std::min(o.wide_hud, o.wide));
             }
             if (!m.gpu->open(gpu_device, o.gpu_time_scale ? o.gpu_time_scale : o.gpu_scale, m.builder.extend())) {
                 std::fprintf(stderr, "gamerun: GPU renderer: %s\n", m.gpu->error().c_str());

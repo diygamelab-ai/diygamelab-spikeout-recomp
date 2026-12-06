@@ -1,7 +1,7 @@
 # Smooth motion: the plan
 
 Status (2026-11-21): steps 1-3 built, step 4 but the VRR multiple and present times. Smooth motion is off by default:
-the menu's Display > Smooth motion (or `--smooth`); the old guessing version, `m3::interpolate`
+the menu's Graphics > Smooth motion (or `--smooth`); the old guessing version, `m3::interpolate`
 (src/runtime/real3d_interp.cpp), is kept for comparison (SPIKEOUT_SMOOTH_GUESS=1). This page is the design that replaces it,
 agreed with the owner. Anything that comes from the game's code is read at runtime from the player's own ROM.
 Nothing made from it ships, and the private decompile notes that point the way are never committed.

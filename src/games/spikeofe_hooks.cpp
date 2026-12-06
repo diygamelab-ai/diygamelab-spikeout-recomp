@@ -40,6 +40,7 @@
 #include "runtime/tile_sides.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 
@@ -90,6 +91,109 @@ int fades(uint16_t map) {
     return 0;
 }
 
+// The game's HUD (the window's "Widescreen HUD", m3::TileSides::hud_mark): the cells drawn while one of its
+// HUD routines runs, told by the return addresses its calls wait for (recomp::Context::return_address). The game
+// screen's every-frame HUD routine (0x13654) calls each part in turn (seen drawing, gamerun with
+// SPIKEOUT_HUD_DEBUG=1): the face (0x1A804, returning to 0x137D8), the enemy's panel (0x1ADE8, 0x137DC: its
+// face, name and bar), SUPER ATTACK and its lightning (0x1B67C, 0x13804), the K.O. count (0x1BCE8, 0x1381C), the
+// name and score (0x2A4AC, 0x13828) and the radar's panel (0x6252C, 0x13834); the credits (0x1DC48, from the coin
+// and start routine, 0x11D8C), and a hit's points under the enemy's panel ("40 PTS": drawn from the hit's scoring,
+// 0x29C28-0x2A12C). Not the time's digits (0x1BAB0, 0x13810) nor the time panel (0x1DA60, 0x13844: TIME and its
+// banners, FIGHT!!, BREAK THE GATE!!), nor the tile scripts (0x13868, 0x13848: START!!, the bonus tally): the
+// middle, which stays. Every write routine those use is watched: the tile map draw (0x9628), the fill (0x7E34)
+// and one character (0x7A68: r3 the layer, r11 the byte offset); and as the energy bars are written straight into
+// the buffer (0x9800's cell writers), the HUD layer's buffer is looked at as each part starts (kHudParts) and again
+// where it returns: what it wrote is marked (each entry written loses the buffer's copied bit, set by the copy).
+// (0x137D8 isn't a block of its own, the boss's bar called straight after: the face's watch ends as that starts.)
+// The credits' routine also writes the screens' own lines at the bottom (CREDIT(S), PRESS START BUTTON under the
+// continue count and the title): marked too, the middle's staying there (TileSides::hud). And a HUD cell
+// that something else writes over (the game's own screens after play) is the HUD's no longer: at each copy of the
+// layer, the cells changed since the last that no HUD part wrote this time.
+constexpr uint32_t kPutCharHook = 0x7A68;
+constexpr int kHudLayer = 0;
+constexpr std::array<uint32_t, 7> kHudReturns = {0x137D8, 0x137DC, 0x13804, 0x1381C, 0x13828, 0x13834, 0x11D8C};
+constexpr std::array<uint32_t, 7> kHudParts = {0x1A804, 0x1ADE8, 0x1B67C, 0x1BCE8, 0x2A4AC, 0x6252C, 0x1DC48};
+// The HUD layer's buffer in work RAM (empty: not known yet, or not there).
+std::span<const uint8_t> hud_buffer(recomp::Context& c) {
+    const uint32_t at = c.bus.tile_sides().buffers[kHudLayer];
+    constexpr std::size_t size = TileSides::kRows * TileSides::kColumns * 2;
+    const auto ram = static_cast<const Bus&>(c.bus).ram();
+    if (at == 0 || at >= ram.size() || ram.size() - at < size) return {};
+    return ram.subspan(at, size);
+}
+// A cell drawn by `by` (the HUD part's return address, 0: not the HUD's; kHitPoints: a hit's points).
+constexpr uint32_t kHitPoints = 1;
+void set_hud(TileSides& sides, int layer, int row, int column, uint32_t by) {
+    const bool hud = by != 0;
+    sides.hud_mark(layer, row, column, hud);
+    if (hud && layer == kHudLayer && row >= 0 && row < TileSides::kRows && column >= 0 && column < TileSides::kColumns)
+        sides.hud_watch.touched[static_cast<std::size_t>(row * TileSides::kColumns + column)] = 1;
+}
+// A HUD part returning to `pc`, or starting (the address it returns to in LR).
+void hud_part_end(recomp::Context& c, uint32_t pc) {
+    TileSides& sides = c.bus.tile_sides();
+    if (sides.hud_watch.until != pc || pc == 0) return;
+    sides.hud_watch.until = 0;
+    const auto buffer = hud_buffer(c);
+    if (buffer.empty()) return;
+    for (std::size_t i = 0; i < buffer.size(); i += 2)
+        if (buffer[i] != sides.hud_watch.before[i] || buffer[i + 1] != sides.hud_watch.before[i + 1])
+            set_hud(sides, kHudLayer, static_cast<int>(i / 2 / TileSides::kColumns), static_cast<int>(i / 2 % TileSides::kColumns), pc);
+}
+// The HUD layer about to be copied: its cells changed since the last copy that no HUD part wrote aren't the HUD's.
+void hud_copied(recomp::Context& c) {
+    TileSides& sides = c.bus.tile_sides();
+    const auto buffer = hud_buffer(c);
+    if (buffer.empty()) return;
+    auto& w = sides.hud_watch;
+    for (std::size_t i = 0; i < buffer.size(); i += 2) {
+        const std::size_t cell = i / 2;
+        // (the entry less its copied bit, bit 15: the buffer's big-endian halfword's first byte's top bit)
+        const bool changed = (buffer[i] & 0x7F) != (w.seen[i] & 0x7F) || buffer[i + 1] != w.seen[i + 1];
+        if (changed && !w.touched[cell])
+            sides.hud_mark(kHudLayer, static_cast<int>(cell / TileSides::kColumns), static_cast<int>(cell % TileSides::kColumns), false);
+    }
+    std::copy(buffer.begin(), buffer.end(), w.seen.begin());
+    w.touched.fill(0);
+}
+void hud_part_start(recomp::Context& c) {
+    TileSides& sides = c.bus.tile_sides();
+    if (sides.hud_watch.until == 0x137D8) hud_part_end(c, 0x137D8); // (the face's: see above)
+    sides.hud_watch.until = 0;
+    const auto buffer = hud_buffer(c);
+    if (buffer.empty() || std::find(kHudReturns.begin(), kHudReturns.end(), c.cpu.lr) == kHudReturns.end()) return;
+    std::copy(buffer.begin(), buffer.end(), sides.hud_watch.before.begin());
+    sides.hud_watch.until = c.cpu.lr;
+}
+constexpr uint32_t kHitPointsStart = 0x29C28, kHitPointsEnd = 0x2A12C;
+// The copyright line under the title and PRESS START BUTTON: the SEGA logo (its map's draw returning to 0x1A780),
+// (C)SEGA (0x1A7A8) and the years (0x1A7D0's characters); the logo to the right corner, the line with it.
+constexpr std::array<uint32_t, 3> kCopyrightReturns = {0x1A780, 0x1A7A8, 0x1A7D0};
+uint32_t in_hud(const recomp::Context& c) { // (the HUD part drawing: set_hud's `by`)
+    const std::size_t depth = std::min<std::size_t>(c.return_depth(), 4096);
+    for (std::size_t i = depth; i-- > 0;) {
+        const uint32_t to = c.return_address(i);
+        if (std::find(kHudReturns.begin(), kHudReturns.end(), to) != kHudReturns.end()) return to;
+        if (to >= kHitPointsStart && to < kHitPointsEnd) return kHitPoints;
+        if (std::find(kCopyrightReturns.begin(), kCopyrightReturns.end(), to) != kCopyrightReturns.end()) return to;
+    }
+    return 0;
+}
+void mark_hud(recomp::Context& c, int layer, int32_t x, int32_t y, int32_t w, int32_t h) {
+    const uint32_t hud = in_hud(c);
+    static const bool debug = std::getenv("SPIKEOUT_HUD_DEBUG") != nullptr;
+    if (debug) {
+        std::fprintf(stderr, "hud %x layer %d x %d y %d w %d h %d pc %x calls", hud, layer, x, y, w, h, c.cpu.pc);
+        for (std::size_t i = 0; i < std::min<std::size_t>(c.return_depth(), 4096); ++i)
+            std::fprintf(stderr, " %x", c.return_address(i));
+        std::fprintf(stderr, "\n");
+    }
+    TileSides& sides = c.bus.tile_sides();
+    for (int32_t row = std::max(y, 0); row < std::min(y + h, int32_t{TileSides::kRows}); ++row)
+        for (int32_t column = std::max(x, 0); column < std::min(x + w, int32_t{TileSides::kColumns}); ++column)
+            set_hud(sides, layer, row, column, hud);
+}
+
 // The tile layer a descriptor is copied to (-1: none known); its columns and rows.
 int layer_of(recomp::Context& c, uint32_t desc, int& columns, int& rows) {
     const uint32_t table = c.bus.read32(desc + 20);
@@ -116,6 +220,7 @@ void draw(recomp::Context& c) {
     const auto x = static_cast<int32_t>(r[6]), y = static_cast<int32_t>(r[5]);
     const auto w = static_cast<int32_t>(r[26]), h = static_cast<int32_t>(r[27]);
     sides.begin_map(layer, map, y, y + std::max(h, 0));
+    mark_hud(c, layer, x, y, w, h);
     const auto stride = static_cast<int32_t>(r[28]), x0 = static_cast<int32_t>(r[10]), y0 = static_cast<int32_t>(r[9]);
     if (w <= 0 || h <= 0 || stride <= 0 || stride > 1024) return;
     // The map's entries less 2 (its header's height just before them).
@@ -190,6 +295,7 @@ void fill(recomp::Context& c) {
     const int32_t row_bytes = columns * 2, offset = static_cast<int32_t>(r[11]);
     const int32_t y = offset >= 0 ? offset / row_bytes : -((-offset + row_bytes - 1) / row_bytes);
     const int32_t x = (offset - y * row_bytes) / 2;
+    mark_hud(c, layer, x, y, w, h);
     const bool left = x == 0, right = x + w >= TileSides::kScreen;
     if (c.cpu.lr == kCreditsSetUp) c.bus.tile_sides().begin_credits();
     if (!left && !right) return;
@@ -199,10 +305,27 @@ void fill(recomp::Context& c) {
     }
 }
 
+// One character (layer_put_char's entry): r3 the layer, r11 the byte offset of its entry.
+void put_char(recomp::Context& c) {
+    int columns = 0, rows = 0;
+    const int layer = layer_of(c, c.cpu.gpr[3], columns, rows);
+    if (layer < 0) return;
+    const auto offset = static_cast<int32_t>(c.cpu.gpr[11]);
+    if (offset < 0) return;
+    // Its cells by the font (r5): 5 a column of two (the attract's CREDIT(S)), 6 and 7 two columns of three (PRESS
+    // START BUTTON), the others one.
+    const uint32_t font = c.cpu.gpr[5];
+    const int w = font == 6 || font == 7 ? 2 : 1, h = font == 5 ? 2 : font == 6 || font == 7 ? 3 : 1;
+    mark_hud(c, layer, (offset % (columns * 2)) / 2, offset / (columns * 2), w, h);
+}
+
 void copy(recomp::Context& c) {
     int columns = 0, rows = 0;
     const int layer = layer_of(c, c.cpu.gpr[16], columns, rows);
-    if (layer >= 0) c.bus.tile_sides().copy(layer);
+    if (layer < 0) return;
+    c.bus.tile_sides().buffers[static_cast<std::size_t>(layer)] = c.bus.read32(c.cpu.gpr[16] + 16);
+    if (layer == kHudLayer) hud_copied(c);
+    c.bus.tile_sides().copy(layer);
 }
 
 // The clear routine: the whole layer blank, what was kept past its edges too.
@@ -225,6 +348,9 @@ void hook(recomp::Context& c, uint32_t pc) {
     else if (pc == kFillHook) fill(c);
     else if (pc == kCopyHook) copy(c);
     else if (pc == kClearHook) clear(c);
+    else if (pc == kPutCharHook) put_char(c);
+    else if (std::find(kHudParts.begin(), kHudParts.end(), pc) != kHudParts.end()) hud_part_start(c);
+    else if (std::find(kHudReturns.begin(), kHudReturns.end(), pc) != kHudReturns.end()) hud_part_end(c, pc);
     else if (!idle_skip.load(std::memory_order_relaxed))
         return;
     // (each a loop of one block that reads and compares, gone round again while what it waits for hasn't come: only

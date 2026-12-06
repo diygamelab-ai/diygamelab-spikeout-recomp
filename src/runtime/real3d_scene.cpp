@@ -357,6 +357,12 @@ void Real3dSceneBuilder::walk_viewports(uint32_t addr) {
             planes_[1] /= widen;
             planes_[5] /= widen;
         }
+        // Widescreen HUD (set_hud_viewport): the game's HUD viewport, its picture `hud_by_` pixels right.
+        if (hud_by_ > 0 && addr == hud_viewport_ && vp.priority == hud_priority_ && vp.width > 0) {
+            const float per = (vp.right - vp.left) / vp.width;
+            vp.left -= per * static_cast<float>(hud_by_);
+            vp.right -= per * static_cast<float>(hud_by_);
+        }
         const size_t first_model = models_.size();
         attribs_ = {};
 

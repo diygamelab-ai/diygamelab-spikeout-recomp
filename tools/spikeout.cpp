@@ -87,6 +87,7 @@
 // game).
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
+#include "games/spikeofe_hooks.hpp"
 #include "games/spikeofe_models.hpp"
 #include "recomp/context.hpp"
 #include "recomp/frame_timing.hpp"
@@ -378,6 +379,8 @@ struct Shared {
     // Widescreen: how far the full-screen viewports are opened out each side,
     // in screen pixels (m3::Real3dSceneBuilder::set_extend; 0: the arcade's).
     std::atomic<int> extend{0};
+    // And how far the game's HUD is moved out (Settings::hud_corners: the picture's sides, extend; 0 where it stays).
+    std::atomic<int> hud_by{0};
     struct GpuFrame {
         m3::Real3dScene scene;
         std::vector<uint32_t> bottom, top;
@@ -1319,6 +1322,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     builder.set_model_nodes(model_names.nodes());
     builder.set_fog_over_nothing(shared.fog_over_nothing);
     m3::WideLayer wide_bottom, wide_top;
+    std::vector<uint32_t> no_hud; // (Widescreen HUD: the picture above the 3D without it)
     Shared::GpuFrame gpu_frame;
     int built_extend = 0;  // the widescreen extension the last frame was made with (asked for)
     uint64_t rebuilt = 0;  // frames made again, paused (GpuFrame::version)
@@ -1326,6 +1330,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto build_gpu_frame = [&] {
         built_extend = shared.extend;
         builder.set_extend(built_extend);
+        // (the HUD as the 2D was drawn: the tile generator's shift was set with its extension, a frame ago)
+        builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
+                                 tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
         model_names.refresh(bus.ram());
         builder.build(bus.real3d(), gpu_frame.scene);
         model_names.tag(gpu_frame.scene);
@@ -1339,11 +1346,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                               gpu_frame.extend, gpu_frame.bottom_wide, false,
                               drawn ? tilegen.bottom_own() : std::span<const uint32_t>(),
                               drawn ? tilegen.bottom_real() : std::span<const uint8_t>());
-            wide_top.build(tilegen.top(), drawn ? tilegen.top_side() : std::span<const uint32_t>(), gpu_frame.extend,
+            wide_top.build(drawn ? m3::WideLayer::without_hud(tilegen.top(), tilegen.hud_home(), tilegen.hud_under(), no_hud) : tilegen.top(),
+                           drawn ? tilegen.top_side() : std::span<const uint32_t>(), gpu_frame.extend,
                            gpu_frame.top_wide, true, drawn ? tilegen.top_own() : std::span<const uint32_t>(),
                            drawn ? tilegen.top_real() : std::span<const uint8_t>());
+            if (drawn) m3::WideLayer::put_hud(gpu_frame.top_wide, tilegen.hud()); // (Widescreen HUD)
         }
         tilegen.set_extend(gpu_frame.extend);
+        tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
         {
             const std::vector<uint32_t>& above = gpu_frame.extend > 0 ? gpu_frame.top_wide : gpu_frame.top;
             gpu_frame.covered = !above.empty() && std::all_of(above.begin(), above.end(), [](uint32_t p) { return (p >> 24) != 0; });
@@ -1622,11 +1632,19 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         if (linked && timing.frames() < tools::kLinkSettingFrames) bus.write8(tools::kLinkSettingAddr, link_setting);
         // The menu: held here, between frames, until it closes. The picture
         // shape changed meanwhile: this frame made again for it (its 3D from
-        // the Real3D's memory as it is, its 2D's sides from the layers; those
-        // the tile generator draws itself come with the next frame).
+        // the Real3D's memory as it is, its 2D drawn again from the layers as
+        // they are).
         while (shared.paused && !networked && !shared.direct && !shared.quit) { // (network play goes on: the others play)
             repace = true;
-            if (shared.gpu_3d && index == shown && shared.extend != built_extend) {
+            const int extend_wanted = shared.extend;
+            const int hud_wanted = std::min(shared.hud_by.load(), extend_wanted);
+            if (shared.gpu_3d && index == shown &&
+                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift())) {
+                // (the 2D drawn again for it too, its sides and the HUD (Widescreen HUD turned on or off) where they
+                // now go: the layers as the frame left them)
+                tilegen.set_extend(extend_wanted);
+                tilegen.set_hud_shift(hud_wanted);
+                tilegen.redraw(bus);
                 build_gpu_frame();
                 gpu_frame.version = ++rebuilt;
                 std::lock_guard<std::mutex> guard(shared.lock);
@@ -3406,6 +3424,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         shared.extend = e;
+        // Widescreen HUD: as far as the picture goes (21:9 too: the owner's choice). (Set before the return below:
+        // the option switched alone changes nothing else here.)
+        shared.hud_by = settings.hud_corners ? e : 0;
         if (want && real3d_gpu && s == draw_scale && e == real3d_gpu->extend()) {
             real3d_gpu->set_quads(settings.quads);
             return;
@@ -3423,7 +3444,7 @@ int main(int argc, char** argv) {
             }
         }
         shared.gpu_3d = real3d_gpu != nullptr;
-        if (!real3d_gpu) shared.extend = 0;
+        if (!real3d_gpu) shared.extend = 0, shared.hud_by = 0;
     };
     set_up_3d();
     Shared::GpuFrame gpu_frame; // the frame the window shows
@@ -3463,13 +3484,23 @@ int main(int argc, char** argv) {
     const uint64_t textures_version = 1;
     // Reads the GPU's 3D back and composes the screen (F12, the end of a test
     // run), at 496x384: drawn larger, every draw_scale-th pixel.
-    auto capture = [&] {
+    auto capture = [&](int& shot_width) {
         std::vector<uint32_t> drawn, three_d(static_cast<std::size_t>(kWidth) * kHeight);
         if (textures && real3d_gpu) real3d_gpu->render(gpu_frame.scene, texture_copy, textures_version, &drawn);
         const auto s = static_cast<std::size_t>(std::max(draw_scale, 1));
         // (widescreen: the arcade's screen from the middle)
         const auto e = static_cast<std::size_t>(real3d_gpu ? real3d_gpu->extend() : 0);
         const auto stride = (static_cast<std::size_t>(kWidth) + 2 * e) * s;
+        // (Widescreen HUD: the whole wide picture, as the window shows it, the HUD moved)
+        if (shared.hud_by > 0 && e > 0 && static_cast<std::size_t>(gpu_frame.extend) == e &&
+            gpu_frame.top_wide.size() == stride / s * kHeight && !drawn.empty()) {
+            std::vector<uint32_t> wide_3d(stride / s * kHeight), wide(stride / s * kHeight);
+            for (std::size_t y = 0; y < static_cast<std::size_t>(kHeight); ++y)
+                for (std::size_t x = 0; x < stride / s; ++x) wide_3d[y * (stride / s) + x] = drawn[y * s * stride + x * s];
+            m3::WideLayer::composite(wide, gpu_frame.bottom_wide, gpu_frame.top_wide, wide_3d, static_cast<int>(e));
+            shot_width = static_cast<int>(stride / s);
+            return wide;
+        }
         for (std::size_t y = 0; y < static_cast<std::size_t>(kHeight) && !drawn.empty(); ++y)
             for (std::size_t x = 0; x < static_cast<std::size_t>(kWidth); ++x)
                 three_d[y * kWidth + x] = drawn[y * s * stride + (x + e) * s];
@@ -4353,20 +4384,17 @@ int main(int argc, char** argv) {
     bool window_moved = false; // (its size or place changed by the player: settings.ini written at the end)
     auto changed = [&] { settings_changed = true; };
     auto back_item = [&] { return ui::MenuItem{"Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); }}; };
+    // Display (the picture's shape and what's shown over it), Graphics (the 3D's quality: speed against sharpness)
+    // and Filters (the arcade picture's look), the owner's three pages. Settings that do nothing as things are set
+    // are left out (made again as they change): Widescreen HUD at the arcade's shape, 2D softness with Sharp.
+    std::function<ui::MenuPage()> display_page_made, filters_page_made;
     auto display_page = [&] {
         ui::MenuPage p{"Display", "", {}};
-        p.items.push_back({"Render scale",
-                           "How sharp the 3D is: 1x is the arcade's own 384 lines. Auto draws it as large as the window "
-                           "shows it. Higher needs a faster graphics card.",
-                           [&] {
-                               if (settings.render_scale == 0 && draw_scale == 0) return std::string("Auto");
-                               return settings.render_scale == 0 ? "Auto (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
-                                                                 : std::to_string(settings.render_scale) + "x";
-                           },
-                           [&](int d) {
-                               settings.render_scale = std::clamp(settings.render_scale + d, 0, 6);
+        p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
+                           [&](int) {
+                               settings.fullscreen = !settings.fullscreen;
+                               SDL_SetWindowFullscreen(window, settings.fullscreen);
                                changed();
-                               set_up_3d();
                            }});
         static constexpr const char* kShapeNames[] = {"Arcade", "The window's", "16:10", "16:9", "21:9"};
         p.items.push_back({"Picture shape",
@@ -4377,6 +4405,53 @@ int main(int argc, char** argv) {
                            [&] { return std::string(kShapeNames[std::clamp(settings.picture_shape, 0, 4)]); },
                            [&](int d) {
                                settings.picture_shape = (settings.picture_shape + d + 5) % 5;
+                               changed();
+                               set_up_3d();
+                               menu.replace(display_page_made()); // (Widescreen HUD shown or not)
+                           }});
+        if (shared.extend > 0)
+            p.items.push_back({"Widescreen HUD",
+                               "With a wider picture shape: the game's energy bars, scores, credits, the other players "
+                               "and the radar moved out to the corners, the time and the "
+                               "messages left in the middle. Off: where the arcade's screen has them.",
+                               [&] { return on_off(settings.hud_corners); },
+                               [&](int) {
+                                   settings.hud_corners = !settings.hud_corners;
+                                   changed();
+                                   set_up_3d();
+                               }});
+        p.items.push_back({"Show FPS",
+                           "The frames shown a second, in the top right corner (the arcade's are 57.5).",
+                           [&] { return on_off(settings.show_fps); },
+                           [&](int) {
+                               settings.show_fps = !settings.show_fps;
+                               if (!settings.show_fps) menu.set_fps("");
+                               changed();
+                           }});
+        p.items.push_back({"Network status",
+                           "In a network game, each seat under the frame rate: the players, their connection (bars "
+                           "and round trip), and who joined, left or dropped.",
+                           [&] { return on_off(settings.show_net); },
+                           [&](int) {
+                               settings.show_net = !settings.show_net;
+                               changed();
+                           }});
+        p.items.push_back(back_item());
+        return p;
+    };
+    display_page_made = display_page;
+    auto graphics_page = [&] {
+        ui::MenuPage p{"Graphics", "", {}};
+        p.items.push_back({"Render scale",
+                           "How sharp the 3D is: 1x is the arcade's own 384 lines. Auto draws it as large as the window "
+                           "shows it. Higher needs a faster graphics card.",
+                           [&] {
+                               if (settings.render_scale == 0 && draw_scale == 0) return std::string("Auto");
+                               return settings.render_scale == 0 ? "Auto (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
+                                                                 : std::to_string(settings.render_scale) + "x";
+                           },
+                           [&](int d) {
+                               settings.render_scale = std::clamp(settings.render_scale + d, 0, 6);
                                changed();
                                set_up_3d();
                            }});
@@ -4399,16 +4474,6 @@ int main(int argc, char** argv) {
                                changed();
                                set_up_3d();
                            }});
-        p.items.push_back({"Smooth motion",
-                           "A picture each refresh of your screen, the 3D placed between the game's frames, so motion "
-                           "looks smooth on a fast screen (100 Hz and more). The game still runs at the arcade's 57.5 "
-                           "frames a second. Adds up to one frame (17 ms) of delay. GPU renderer only. Off: the "
-                           "arcade's own pictures.",
-                           [&] { return on_off(settings.smooth_motion); },
-                           [&](int) {
-                               settings.smooth_motion = !settings.smooth_motion;
-                               changed();
-                           }});
         p.items.push_back({"3D renderer",
                            "Which part of your computer draws the 3D: the graphics card (GPU), or the processor "
                            "(CPU, the reference the GPU is checked against).",
@@ -4421,12 +4486,21 @@ int main(int argc, char** argv) {
                                changed();
                                set_up_3d();
                            }});
-        p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
+        p.items.push_back({"Smooth motion",
+                           "A picture each refresh of your screen, the 3D placed between the game's frames, so motion "
+                           "looks smooth on a fast screen (100 Hz and more). The game still runs at the arcade's 57.5 "
+                           "frames a second. Adds up to one frame (17 ms) of delay. GPU renderer only. Off: the "
+                           "arcade's own pictures.",
+                           [&] { return on_off(settings.smooth_motion); },
                            [&](int) {
-                               settings.fullscreen = !settings.fullscreen;
-                               SDL_SetWindowFullscreen(window, settings.fullscreen);
+                               settings.smooth_motion = !settings.smooth_motion;
                                changed();
                            }});
+        p.items.push_back(back_item());
+        return p;
+    };
+    auto filters_page = [&] {
+        ui::MenuPage p{"Filters", "", {}};
         p.items.push_back({"CRT colours",
                            "The colours as an arcade monitor showed them (Supermodel's CRT colours): Sega arcade is a "
                            "Japanese cabinet's, bluer whites and richer reds; then a Sony studio monitor and the TV "
@@ -4459,41 +4533,28 @@ int main(int argc, char** argv) {
                                settings.layers_2d = (settings.layers_2d + d + 5) % 5;
                                presenter->set_layers(settings.layers_2d, settings.layers_softness[settings.layers_2d]);
                                changed();
+                               menu.replace(filters_page_made()); // (2D softness shown or not)
                            }});
-        p.items.push_back({"2D softness",
-                           "How soft the 2D scaling is, kept for each kind. Sharp-smooth: how wide the blend between "
-                           "two pixels is (25%: one screen pixel; 0%: as Sharp; 100%: close to Smooth). Smooth, Bicubic, Biquintic: "
-                           "how much of the filter is used (100%: all of it; less: crisper). Not used with Sharp.",
-                           [&] {
-                               return settings.layers_2d == 0 ? std::string("-")
-                                                              : std::to_string(settings.layers_softness[settings.layers_2d]) + "%";
-                           },
-                           [&](int d) {
-                               if (settings.layers_2d == 0) return;
-                               int& s = settings.layers_softness[settings.layers_2d];
-                               s = std::clamp(s + 5 * d, 0, 100);
-                               presenter->set_layers(settings.layers_2d, s);
-                               changed();
-                           }});
-        p.items.push_back({"Show FPS",
-                           "The frames shown a second, in the top right corner (the arcade's are 57.5).",
-                           [&] { return on_off(settings.show_fps); },
-                           [&](int) {
-                               settings.show_fps = !settings.show_fps;
-                               if (!settings.show_fps) menu.set_fps("");
-                               changed();
-                           }});
-        p.items.push_back({"Network status",
-                           "In a network game, each seat under the frame rate: the players, their connection (bars "
-                           "and round trip), and who joined, left or dropped.",
-                           [&] { return on_off(settings.show_net); },
-                           [&](int) {
-                               settings.show_net = !settings.show_net;
-                               changed();
-                           }});
+        if (settings.layers_2d != 0)
+            p.items.push_back({"2D softness",
+                               "How soft the 2D scaling is, kept for each kind. Sharp-smooth: how wide the blend between "
+                               "two pixels is (25%: one screen pixel; 0%: as Sharp; 100%: close to Smooth). Smooth, Bicubic, Biquintic: "
+                               "how much of the filter is used (100%: all of it; less: crisper). Not used with Sharp.",
+                               [&] {
+                                   return settings.layers_2d == 0 ? std::string("-")
+                                                                  : std::to_string(settings.layers_softness[settings.layers_2d]) + "%";
+                               },
+                               [&](int d) {
+                                   if (settings.layers_2d == 0) return;
+                                   int& s = settings.layers_softness[settings.layers_2d];
+                                   s = std::clamp(s + 5 * d, 0, 100);
+                                   presenter->set_layers(settings.layers_2d, s);
+                                   changed();
+                               }});
         p.items.push_back(back_item());
         return p;
     };
+    filters_page_made = filters_page;
     // The outputs opened again for the speaker settings (here, not in the
     // page: its items run it after the page's making has returned).
     auto reopen_sound = [&] {
@@ -6112,8 +6173,12 @@ int main(int argc, char** argv) {
                            {}, [&] {
                                menu.push(netgame ? lobby_page() : network_page());
                            }});
-        p.items.push_back({"Display", "Render scale, antialiasing, quads, the 3D renderer, CRT colours, screen filter, fullscreen.", {}, {},
-                           [&] { menu.push(display_page()); }});
+        p.items.push_back({"Display", "Fullscreen, the picture's shape, the widescreen HUD, the frame rate and the network status.",
+                           {}, {}, [&] { menu.push(display_page()); }});
+        p.items.push_back({"Graphics", "How sharp the 3D is: render scale, antialiasing, quads, the 3D renderer, smooth motion.",
+                           {}, {}, [&] { menu.push(graphics_page()); }});
+        p.items.push_back({"Filters", "The arcade picture's look: CRT colours, the screen filter, the 2D's scaling and softness.",
+                           {}, {}, [&] { menu.push(filters_page()); }});
         p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
@@ -7567,11 +7632,12 @@ int main(int argc, char** argv) {
             if (max_frames && all_reported) { // a test run: keep the last frames and close
                 for (std::size_t b = 0; b < boards; ++b)
                     if (!shared.netplay || b == shared.local) place(shared.netplay ? 0 : b, shared.screens[b].frame);
+                int shot_width = width;
 #ifdef SPIKEOUT_GPU
-                if (shared.gpu_3d) shown = capture();
+                if (shared.gpu_3d) shown = capture(shot_width);
 #endif
                 const std::string path = shared.shots_dir + "spikeout-" + std::to_string(shown_number[shared.netplay ? shared.local : 0]) + ".png";
-                if (tools::write_png(path, shown, width, height)) std::printf("screenshot: %s\n", path.c_str());
+                if (tools::write_png(path, shown, shot_width, height)) std::printf("screenshot: %s\n", path.c_str());
                 running = false;
             }
         }
