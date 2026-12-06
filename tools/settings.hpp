@@ -29,6 +29,20 @@ constexpr std::array<const char*, kActions> kActionNames = {"Coin", "Start", "Up
 constexpr std::array<const char*, kActions> kActionKeys = {"coin", "start", "up", "down", "left",
                                                            "right", "beat", "charge", "jump", "shift"};
 
+// The window's own keys (not the arcade's), the same for every player: a key each and a pad button each (issue 44).
+// The menu's are Esc (always: never lost) and Settings::pad_menu_button.
+enum class Hotkey { Save, Load, Screenshot, Count };
+constexpr std::size_t kHotkeys = static_cast<std::size_t>(Hotkey::Count);
+constexpr std::array<const char*, kHotkeys> kHotkeyNames = {"Save state", "Load state", "Screenshot"};
+constexpr std::array<const char*, kHotkeys> kHotkeyKeys = {"save", "load", "screenshot"};
+constexpr std::array<int, kHotkeys> kDefaultHotkeys = {SDL_SCANCODE_F9, SDL_SCANCODE_F10, SDL_SCANCODE_F12};
+// Keys the window keeps for itself: Esc (the menu), F1 / F2 (the arcade's service and test buttons), F5-F8 (the
+// board shown, several cabinets in one window)
+constexpr bool reserved_key(int scancode) {
+    return scancode == SDL_SCANCODE_ESCAPE || scancode == SDL_SCANCODE_F1 || scancode == SDL_SCANCODE_F2 ||
+           (scancode >= SDL_SCANCODE_F5 && scancode <= SDL_SCANCODE_F8);
+}
+
 // A pad input an action is set to, as one number: 0 none, 1 + an SDL gamepad
 // button, or kPadAxis + an axis * 2 (+ 1: its positive half; a trigger's only half).
 constexpr int kPadAxis = 1000;
@@ -122,11 +136,62 @@ struct Settings {
     }};
     // Their pads' buttons (pad_input codes, 0: none; the left stick also moves unless an action has one of its axes)
     std::array<std::array<int, kActions>, 2> pad_buttons{{kDefaultPad, kDefaultPad}};
-    int pad_menu_button = 0; // 0: original shortcuts; otherwise an SDL gamepad button code
+    // One more pad button that opens and closes the menu, on any player's pad (a pad_button code; 0: none, only the
+    // usual ways). Never a menu navigation button nor one of any player's actions.
+    int pad_menu_button = 0;
+    // The hotkeys (Hotkey): their keys (SDL scancodes) and pad buttons (pad_button codes, any player's pad); 0: none
+    std::array<int, kHotkeys> hotkey_keys = kDefaultHotkeys;
+    std::array<int, kHotkeys> hotkey_pads{};
     // Which pad each player has (SDL's GUID as text; empty or not connected: the first connected not taken)
     std::array<std::string, 2> pads;
     static Settings defaults() { return {}; }
 };
+
+// Whether a pad input is one of any player's actions (every player, so more players on one computer later are covered
+// by pad_buttons alone)
+inline bool pad_input_used(const Settings& s, int code) {
+    for (const auto& actions : s.pad_buttons)
+        if (std::find(actions.begin(), actions.end(), code) != actions.end()) return true;
+    return false;
+}
+
+// Whether a pad button is a hotkey's (`except`: that one's left out, the one being set)
+inline bool pad_hotkey_used(const Settings& s, int code, std::size_t except = kHotkeys) {
+    for (std::size_t h = 0; h < kHotkeys; ++h)
+        if (h != except && s.hotkey_pads[h] == code) return true;
+    return false;
+}
+
+// Whether a pad button can open the menu: a button (not a stick), not used to move in the menu, nobody's action, no
+// hotkey's
+inline bool menu_button_allowed(const Settings& s, int code) {
+    return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT &&
+           !menu_navigation_button(static_cast<SDL_GamepadButton>(code - 1)) && !pad_input_used(s, code) &&
+           !pad_hotkey_used(s, code);
+}
+
+// Whether a pad button can be hotkey `h`'s: a button, not one that opens the menu (Guide, the touchpad, the menu
+// button), nobody's action, no other hotkey's
+inline bool hotkey_pad_allowed(const Settings& s, std::size_t h, int code) {
+    return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT && code != pad_button(SDL_GAMEPAD_BUTTON_GUIDE) &&
+           code != pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD) && code != s.pad_menu_button && !pad_input_used(s, code) &&
+           !pad_hotkey_used(s, code, h);
+}
+
+// Whether a key is a hotkey's (`except` left out)
+inline bool key_hotkey_used(const Settings& s, int scancode, std::size_t except = kHotkeys) {
+    for (std::size_t h = 0; h < kHotkeys; ++h)
+        if (h != except && s.hotkey_keys[h] == scancode) return true;
+    return false;
+}
+
+// Whether a key can be hotkey `h`'s: not one the window keeps, nobody's action, no other hotkey's
+inline bool hotkey_key_allowed(const Settings& s, std::size_t h, int scancode) {
+    if (scancode <= 0 || scancode >= SDL_SCANCODE_COUNT || reserved_key(scancode) || key_hotkey_used(s, scancode, h)) return false;
+    for (const auto& actions : s.keys)
+        if (std::find(actions.begin(), actions.end(), scancode) != actions.end()) return false;
+    return true;
+}
 
 // A player's name as the others see it (the owner's choice): up to
 // kNameLength of kNameLetters, lower case made upper, anything else left
@@ -228,11 +293,20 @@ inline Settings load_settings(const std::string& path) {
         const auto& text = it->second;
         char* end = nullptr;
         const long code = std::strtol(text.c_str(), &end, 10);
-        const auto& actions = s.pad_buttons[0];
         if (end != text.c_str() && *end == '\0' && code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT &&
-            !menu_navigation_button(static_cast<SDL_GamepadButton>(code - 1)) &&
-            std::find(actions.begin(), actions.end(), code) == actions.end())
+            menu_button_allowed(s, static_cast<int>(code)))
             s.pad_menu_button = static_cast<int>(code);
+    }
+    // (each hotkey checked against the actions and the hotkeys before it: one taken, as by an old file's action on
+    // F9, has none)
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        get(("hotkey_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_keys[h], 0, SDL_SCANCODE_COUNT - 1);
+        get(("hotkey_pad_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_pads[h], 0, SDL_GAMEPAD_BUTTON_COUNT);
+    }
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        const int key = std::exchange(s.hotkey_keys[h], 0), pad = std::exchange(s.hotkey_pads[h], 0);
+        if (hotkey_key_allowed(s, h, key)) s.hotkey_keys[h] = key;
+        if (hotkey_pad_allowed(s, h, pad)) s.hotkey_pads[h] = pad;
     }
     return s;
 }
@@ -281,6 +355,10 @@ inline std::string settings_text(const Settings& s) {
             o << "p" << p + 1 << "_pad_" << kActionKeys[a] << " = " << s.pad_buttons[p][a] << "\n";
     }
     if (s.pad_menu_button) o << "pad_menu_button = " << s.pad_menu_button << "\n";
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        o << "hotkey_" << kHotkeyKeys[h] << " = " << s.hotkey_keys[h] << "\n";
+        o << "hotkey_pad_" << kHotkeyKeys[h] << " = " << s.hotkey_pads[h] << "\n";
+    }
     return o.str();
 }
 

@@ -3746,6 +3746,36 @@ int main(int argc, char** argv) {
                 }
         return p;
     };
+    // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
+    // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
+    auto hotkey = [&](const SDL_Event& e, tools::Hotkey h) {
+        const auto i = static_cast<std::size_t>(h);
+        if (e.type == SDL_EVENT_KEY_DOWN)
+            return !e.key.repeat && settings.hotkey_keys[i] > 0 && static_cast<int>(e.key.scancode) == settings.hotkey_keys[i];
+        if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || settings.hotkey_pads[i] <= 0 ||
+            tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) != settings.hotkey_pads[i])
+            return false;
+        for (SDL_Gamepad* pad : player_pads())
+            if (pad && SDL_GetGamepadID(pad) == e.gbutton.which) return true;
+        return false;
+    };
+    auto hotkey_name = [&](tools::Hotkey h) {
+        const auto i = static_cast<std::size_t>(h);
+        if (settings.hotkey_keys[i] > 0) return std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(settings.hotkey_keys[i])));
+        if (settings.hotkey_pads[i] > 0) return pad_input_name(settings.hotkey_pads[i], player_pads()[0]);
+        return std::string();
+    };
+    // (for the menu's help: none set, its name in Controls)
+    auto hotkey_text = [&](tools::Hotkey h) {
+        const std::string n = hotkey_name(h);
+        return n.empty() ? std::string(tools::kHotkeyNames[static_cast<std::size_t>(h)]) + "'s hotkey (none set: Controls)" : n;
+    };
+    // (for the on-screen notices, in capitals)
+    auto hotkey_caps = [&](tools::Hotkey h) {
+        std::string s = hotkey_name(h);
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    };
 
     // What the window shows: every board's last frame in the grid.
     std::vector<uint32_t> shown(static_cast<std::size_t>(width) * height, 0xFF000000u);
@@ -3924,7 +3954,10 @@ int main(int argc, char** argv) {
             shared.last_state = path; // (F10 pressed twice: this one again)
         }
         undo_until = kept ? std::chrono::steady_clock::now() + std::chrono::seconds(5) : std::chrono::steady_clock::time_point{};
-        shared.say(kept ? "LOADED " + which + "  \xC2\xB7  F9 GOES BACK" : "LOADED " + which, 5);
+        shared.say(kept && !hotkey_name(tools::Hotkey::Save).empty()
+                       ? "LOADED " + which + "  \xC2\xB7  " + hotkey_caps(tools::Hotkey::Save) + " GOES BACK"
+                       : "LOADED " + which,
+                   5);
         std::printf("spikeout: loading %s%s%s%s\n", path.c_str(), kept ? " (the game before it in " : "", kept ? undo_state.c_str() : "",
                     kept ? ")" : "");
     };
@@ -4699,6 +4732,14 @@ int main(int argc, char** argv) {
                      if (!device_pad()) {
                          menu.capture("Press a key for " + action + " (Esc: cancel)", [&, player, a](const SDL_Event& e) {
                              if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             if (tools::reserved_key(e.key.scancode)) {
+                                 shared.say("THE WINDOW KEEPS THAT KEY");
+                                 return false;
+                             }
+                             if (tools::key_hotkey_used(settings, e.key.scancode)) {
+                                 shared.say("KEY USED BY A HOTKEY");
+                                 return false;
+                             }
                              settings.keys[player][a] = e.key.scancode;
                              changed();
                              return true;
@@ -4721,6 +4762,10 @@ int main(int argc, char** argv) {
                                           shared.say("BUTTON OPENS THE MENU");
                                           return false;
                                       }
+                                      if (tools::pad_hotkey_used(settings, code)) {
+                                          shared.say("BUTTON USED BY A HOTKEY");
+                                          return false;
+                                      }
                                       settings.pad_buttons[player][a] = code;
                                       changed();
                                       return true;
@@ -4733,48 +4778,113 @@ int main(int argc, char** argv) {
                      changed();
                  }});
         }
-        p.items.push_back({"Open / close settings menu",
-                           "Choose a controller button. Delete or Y clears the custom button.",
-                           [&] {
-                               return settings.pad_menu_button ? pad_input_name(settings.pad_menu_button, player_pads()[0])
-                                                               : std::string("Original shortcuts");
-                           },
-                           {}, [&] {
-                               SDL_Gamepad* pad = player_pads()[0];
-                               if (!pad) {
-                                   shared.say("CONNECT A CONTROLLER FIRST");
-                                   return;
-                               }
-                               const SDL_JoystickID id = SDL_GetGamepadID(pad);
-                               menu.capture("Press a controller button (B or Esc: cancel)", [&, id](const SDL_Event& e) {
-                                   if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
-                                   const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
-                                   if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
-                                   const int code = tools::pad_button(button);
-                                   const auto& actions = settings.pad_buttons[0];
-                                   if (tools::menu_navigation_button(button) || button == SDL_GAMEPAD_BUTTON_GUIDE ||
-                                       button == SDL_GAMEPAD_BUTTON_TOUCHPAD ||
-                                       std::find(actions.begin(), actions.end(), code) != actions.end()) {
-                                       shared.say("BUTTON ALREADY USED");
-                                       return false;
-                                   }
-                                   settings.pad_menu_button = code;
-                                   menu_button_held_by = id; // wait for release before this press can toggle the menu
-                                   changed();
-                                   return true;
-                               });
-                           }, false, [&] {
-                               settings.pad_menu_button = 0;
-                               menu_button_held_by = 0;
-                               changed();
-                           }});
-        p.items.push_back({"Reset to defaults", "This device's buttons as they were.", {}, {}, [&, player] {
+        // The window's hotkeys, the same for every player (issue 44): the keyboard's keys, or with a pad chosen, the
+        // buttons that do the same on any player's pad. The menu's key is always Esc (it can't be lost); a pad's menu
+        // button (PR 48's) opens and closes it too, as Guide (or Back + Start) does.
+        p.items.push_back(
+                {"Menu",
+                 "Opens and closes the menu. The keyboard's is always Esc. A pad: Guide, or Back + Start, always do; "
+                 "set one more button here (any player's pad; not one that moves in the menu, nor an action's or a "
+                 "hotkey's). Delete (pad: Y): none.",
+                 [&] {
+                     if (!device_pad()) return std::string("Esc");
+                     return settings.pad_menu_button ? pad_input_name(settings.pad_menu_button, device_pad()) : std::string("None");
+                 },
+                 {},
+                 [&] {
+                     if (!device_pad()) {
+                         shared.say("ESC ALWAYS OPENS THE MENU");
+                         return;
+                     }
+                     const SDL_JoystickID id = controls_device;
+                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id](const SDL_Event& e) {
+                         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
+                         const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
+                         if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
+                         const int code = tools::pad_button(button);
+                         if (!tools::menu_button_allowed(settings, code)) { // (any player's action, a hotkey's too)
+                             shared.say("BUTTON ALREADY USED");
+                             return false;
+                         }
+                         settings.pad_menu_button = code;
+                         menu_button_held_by = id; // wait for release before this press can toggle the menu
+                         changed();
+                         return true;
+                     });
+                 },
+                 false,
+                 [&] {
+                     if (!device_pad()) return;
+                     settings.pad_menu_button = 0;
+                     menu_button_held_by = 0;
+                     changed();
+                 }});
+        static constexpr std::array<const char*, tools::kHotkeys> kHotkeyHelp = {
+            "Saves the game as it is (one cabinet, not in network play). Within 5 seconds of a load it goes back to the "
+            "game before the load instead.",
+            "Opens your saves, newest first: Enter loads one.",
+            "A picture of the game as the window draws it, into the screenshots folder."};
+        for (std::size_t h = 0; h < tools::kHotkeys; ++h) {
+            const std::string name = tools::kHotkeyNames[h];
+            p.items.push_back(
+                {name,
+                 std::string(kHotkeyHelp[h]) +
+                     " A key, or with a pad chosen above, a button (any player's pad); not an action's. Delete (pad: Y): none.",
+                 [&, h] {
+                     if (SDL_Gamepad* pad = device_pad()) return pad_input_name(settings.hotkey_pads[h], pad);
+                     const int key = settings.hotkey_keys[h];
+                     return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : std::string("None");
+                 },
+                 {},
+                 [&, h, name] {
+                     if (!device_pad()) {
+                         menu.capture("Press a key for " + name + " (Esc: cancel)", [&, h](const SDL_Event& e) {
+                             if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             if (!tools::hotkey_key_allowed(settings, h, e.key.scancode)) {
+                                 shared.say(tools::reserved_key(e.key.scancode) ? "THE WINDOW KEEPS THAT KEY" : "KEY ALREADY USED");
+                                 return false;
+                             }
+                             settings.hotkey_keys[h] = e.key.scancode;
+                             changed();
+                             return true;
+                         });
+                         return;
+                     }
+                     const SDL_JoystickID id = controls_device;
+                     menu.capture("Press a button for " + name + " (Guide or Esc: cancel)", [&, h, id](const SDL_Event& e) {
+                         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
+                         if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
+                         const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
+                         if (!tools::hotkey_pad_allowed(settings, h, code)) {
+                             shared.say("BUTTON ALREADY USED");
+                             return false;
+                         }
+                         settings.hotkey_pads[h] = code;
+                         changed();
+                         return true;
+                     });
+                 },
+                 false,
+                 [&, h] {
+                     if (device_pad()) settings.hotkey_pads[h] = 0;
+                     else settings.hotkey_keys[h] = 0;
+                     changed();
+                 }});
+        }
+        p.items.push_back({"Reset to defaults", "This device's buttons and hotkeys as they were.", {}, {}, [&, player] {
                                if (device_pad()) {
                                    settings.pad_buttons[player] = tools::Settings::defaults().pad_buttons[player];
                                    settings.pad_menu_button = 0;
+                                   settings.hotkey_pads = {};
                                    menu_button_held_by = 0;
+                               } else {
+                                   settings.keys[player] = tools::Settings::defaults().keys[player];
+                                   // (the hotkeys' own keys, unless the other player's keys have one)
+                                   settings.hotkey_keys = {};
+                                   for (std::size_t h = 0; h < tools::kHotkeys; ++h)
+                                       if (tools::hotkey_key_allowed(settings, h, tools::kDefaultHotkeys[h]))
+                                           settings.hotkey_keys[h] = tools::kDefaultHotkeys[h];
                                }
-                               else settings.keys[player] = tools::Settings::defaults().keys[player];
                                changed();
                                menu.refresh();
                            }});
@@ -5284,13 +5394,16 @@ int main(int argc, char** argv) {
         return p;
     };
     std::function<ui::MenuPage()> saves_page = [&] {
-        ui::MenuPage p{"Saves", "F9 saves the game as it is. Enter: load (F9 within 5 seconds goes back). Delete: remove.", {}};
+        ui::MenuPage p{"Saves",
+                       hotkey_text(tools::Hotkey::Save) + " saves the game as it is. Enter: load (" + hotkey_text(tools::Hotkey::Save) +
+                           " within 5 seconds goes back). Delete: remove.",
+                       {}};
         if (netgame) {
             p.items.push_back({"Saves are for single-player games", "Not in network play.", {}, {}, {}, true});
             return p;
         }
         const auto saves = list_saves();
-        if (saves.empty()) p.items.push_back({"No saves yet: F9 saves the game as it is", "", {}, {}, {}, true});
+        if (saves.empty()) p.items.push_back({"No saves yet: " + hotkey_text(tools::Hotkey::Save) + " saves the game as it is", "", {}, {}, {}, true});
         for (const auto& [path, info] : saves) {
             // ("—": a save from before release 6, where unknown; outside play: the title, the demo, a player choosing)
             std::string label = info.stage ? playing_text(info.stage, info.area) : info.placed ? "Not in play (title or demo)" : "\xE2\x80\x94";
@@ -5314,11 +5427,12 @@ int main(int argc, char** argv) {
             const std::string what = info.damaged ? "DAMAGED" : info.other ? "OTHER VERSION" : "";
             const std::string which = "THE STATE FROM FRAME " + std::to_string(info.frame);
             ui::MenuItem it{label,
-                            info.damaged ? "This save is damaged: it can't be loaded. Delete (pad: Y) removes it."
-                            : info.other ? "Made by another version of the game: it may not load as it was. Enter asks first; "
-                                           "Delete (pad: Y) removes it."
-                                         : "Enter loads it (the game as it is now is kept a few seconds: F9 goes back). Delete "
-                                           "(pad: Y) removes it, after asking.",
+                            info.damaged ? std::string("This save is damaged: it can't be loaded. Delete (pad: Y) removes it.")
+                            : info.other ? std::string("Made by another version of the game: it may not load as it was. Enter "
+                                                       "asks first; Delete (pad: Y) removes it.")
+                                         : "Enter loads it (the game as it is now is kept a few seconds: " +
+                                               hotkey_text(tools::Hotkey::Save) +
+                                               " goes back). Delete (pad: Y) removes it, after asking.",
                             what.empty() ? std::function<std::string()>() : [what] { return what; }, {},
                             [&, path, info, which] {
                                 if (info.damaged) return;
@@ -5376,7 +5490,7 @@ int main(int argc, char** argv) {
             return std::string(text);
         };
         const std::string kept = "Your settings, saves, rankings and the translated game are kept. A game in progress isn't: "
-                                 "F9 saves your place first. The version before is kept too: Game > Go back.";
+                                 "Save state (" + hotkey_text(tools::Hotkey::Save) + ") keeps your place first. The version before is kept too: Game > Go back.";
         std::string cant;
         if (!net::install::Download::available() || update_install_off) cant = "This build can't install updates itself.";
         else if (r.download.empty()) cant = "The release has no download for this computer.";
@@ -5508,7 +5622,7 @@ int main(int argc, char** argv) {
                                if (!SDL_OpenURL(url.c_str())) std::printf("spikeout: can't open %s: %s\n", url.c_str(), SDL_GetError());
                            }});
         if (boards == 1) // (one cabinet's saves: F10 opens the same page)
-            p.items.push_back({"Saves", "Your save states (F9 saves one, F10 opens this list): load or delete one.", {}, {},
+            p.items.push_back({"Saves", "Your save states (" + hotkey_text(tools::Hotkey::Save) + " saves one, " + hotkey_text(tools::Hotkey::Load) + " opens this list): load or delete one.", {}, {},
                                [&] { menu.push(saves_page()); }});
         if (net::report::available()) // (the same as Network play's: the question covers every problem since 2026-11-12)
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
@@ -6503,7 +6617,11 @@ int main(int argc, char** argv) {
                     menu_button_held_by = 0;
                     continue;
                 }
-                if (SDL_Gamepad* pad = player_pads()[0]; pad && SDL_GetGamepadID(pad) == id) {
+                // (any player's pad; a pad no player has is left to the menu's usual handling)
+                bool players = false;
+                for (SDL_Gamepad* pad : player_pads())
+                    if (pad && SDL_GetGamepadID(pad) == id) players = true;
+                if (players) {
                     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || menu_button_held_by == id) continue;
                     if (!menu.capturing()) {
                         menu_button_held_by = id;
@@ -6530,7 +6648,7 @@ int main(int argc, char** argv) {
                 running = false;
 #endif
             }
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat) {
+            if (hotkey(e, tools::Hotkey::Screenshot)) {
                 const std::string path = shared.shots_dir + "spikeout-" + std::to_string(shown_number[shared.netplay ? shared.local : 0]) + ".png";
 #ifdef SPIKEOUT_GPU
                 // (the picture as the window draws it (the owner, 2026-11-12): at the render scale, in the picture's
@@ -6552,7 +6670,7 @@ int main(int argc, char** argv) {
             // load), the file checked first (its build, then loaded into a spare board), the game as it is saved first.
             // Not in network play; the menu takes the keys while open.
             const auto now_key = std::chrono::steady_clock::now();
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F9 && !e.key.repeat) {
+            if (hotkey(e, tools::Hotkey::Save)) {
                 if (shared.netplay || shared.direct) {
                     if (shared.net_save_key) {
                         shared.net_save_request = true;
@@ -6588,13 +6706,13 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
             // (F10 with the menu: the Saves page, newest first, release 6; without it (no GPU menu): the last save,
             // pressed twice, below)
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F10 && !e.key.repeat && boards == 1 && !shared.netplay && !shared.direct &&
+            if (hotkey(e, tools::Hotkey::Load) && boards == 1 && !shared.netplay && !shared.direct &&
                 menu_ready) {
                 if (!menu.is_open()) menu.open(saves_page());
                 continue;
             }
 #endif
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F10 && !e.key.repeat && boards == 1 && !shared.netplay && !shared.direct) {
+            if (hotkey(e, tools::Hotkey::Load) && boards == 1 && !shared.netplay && !shared.direct) {
                 std::string last;
                 {
                     std::lock_guard<std::mutex> guard(shared.lock);
@@ -6605,14 +6723,14 @@ int main(int argc, char** argv) {
                 const std::string why = last.empty() ? std::string() : check_state(last, frame, other);
                 const std::string which = frame ? "THE STATE FROM FRAME " + std::to_string(*frame) : "THE LAST SAVE STATE";
                 if (last.empty()) {
-                    shared.say("NO SAVE STATE YET: F9 SAVES ONE");
+                    shared.say(hotkey_name(tools::Hotkey::Save).empty() ? std::string("NO SAVE STATE YET") : "NO SAVE STATE YET: " + hotkey_caps(tools::Hotkey::Save) + " SAVES ONE");
                 } else if (!why.empty()) {
                     load_armed_until = {};
                     shared.say("CAN'T LOAD: " + why, 5);
                     std::printf("spikeout: can't load %s: %s\n", last.c_str(), why.c_str());
                 } else if (now_key >= load_armed_until) { // (the first press: what it would do)
                     load_armed_until = now_key + std::chrono::seconds(3);
-                    shared.say(other ? "THIS SAVE IS FROM ANOTHER VERSION: PRESS F10 AGAIN TO TRY IT" : "PRESS F10 AGAIN TO LOAD " + which);
+                    shared.say(other ? "THIS SAVE IS FROM ANOTHER VERSION: PRESS " + hotkey_caps(tools::Hotkey::Load) + " AGAIN TO TRY IT" : "PRESS " + hotkey_caps(tools::Hotkey::Load) + " AGAIN TO LOAD " + which);
                 } else { // (the second: the game as it is kept first, then the load)
                     load_armed_until = {};
                     load_save(last, which);
