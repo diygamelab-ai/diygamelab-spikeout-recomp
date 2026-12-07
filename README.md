@@ -89,7 +89,6 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
 - **Widescreen HUD with a save state from before 0.2.0**: parts of the HUD the game draws only once (the energy bar,
   the copyright line) stay where the arcade has them until the game draws them again, a moment later.
 - **Arcade link** has been tested less than the usual network play, and only close by: a preview.
-- **macOS**: the app isn't signed or notarized yet, so macOS asks before opening it the first time.
 
 ### New in 0.2.0
 
