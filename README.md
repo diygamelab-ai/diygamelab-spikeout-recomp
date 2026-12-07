@@ -68,9 +68,10 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
 - **A PC that stepped aside to watch** no longer takes its seat back too soon (and steps aside again every half
   minute, the room standing each time): only once it has kept up for 5 seconds.
 - **A slow line no longer delays everyone's presses** behind a state being sent (0.1-0.6 s late before).
-- **Charged attacks coming out a level lower** in network play (a C4 as a C3, issue 37). The game counts a charge in
-  its own frames, and a room slowed by a far or slow player ran fewer of them while you held the button. The room now
-  keeps the arcade's speed far more of the time; it can still happen while a too-slow computer holds the room (below).
+- **Charged attacks coming out a level lower** (a C2 as a C1, a C4 as a C3, or none at all; issues 7 and 37). Now and
+  then, for a single frame, the game saw all your buttons as released while you held them: for a charge that's letting
+  go, and it could also start a run or a grab by mistake. It happened rarely and at random, in single play too. Fixed,
+  with no added input delay.
 - If anything ever goes badly wrong on one computer, the game stops there with a message and the others play on,
   instead of everyone freezing.
 
