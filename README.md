@@ -37,7 +37,7 @@ four-player co-op over the internet, one player a PC, as four linked cabinets pl
 ## Latest update
 
 **0.2.0-alpha** ([download and all the details](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.0-alpha)),
-an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please keep **Send reports** on.
+the first release of 0.2.0, an alpha: the network changes are big, so please keep **Send reports** on.
 
 - **A slow computer no longer slows the whole room** (experimental). It skips drawing first, then watches for a moment
   if it really can't keep up, and comes back by itself.
