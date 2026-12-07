@@ -55,6 +55,42 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
   many **room freezes and pauses** fixed, found by testing every case with 2, 3 and 4 players.
 - Everyone in a network room needs 0.2.0-alpha.
 
+### Fixed in 0.2.0
+
+- **"Communication error"**: the link between the cabinets now works the way the arcade's hardware did; none of the
+  games from your reports that showed it shows it now.
+- **An early crash on Windows** (the game closing a few seconds after it starts, now and then, since preview4).
+- **Rooms freezing or pausing** when: the host left while the others ran only their own cabinet; a spectator joined
+  right after the host left; a player's game ended or continued in a room of three or four; a player caught up while
+  the room waited (it could wait over a minute); a joiner took a seat on a slow line; a player's machine went quiet;
+  a spectator over a far line (it paused every second or two, or got in late).
+- **Two crashes** in network play, and rare cases of the game going out of step in the lighter one-board mode.
+- **A PC that stepped aside to watch** no longer takes its seat back too soon (and steps aside again every half
+  minute, the room standing each time): only once it has kept up for 5 seconds.
+- **A slow line no longer delays everyone's presses** behind a state being sent (0.1-0.6 s late before).
+- If anything ever goes badly wrong on one computer, the game stops there with a message and the others play on,
+  instead of everyone freezing.
+
+### Known issues and still to fix
+
+- **A computer too slow for the room holds everyone for about 13 seconds** (the game in slow motion) before it steps
+  aside to watch. Kept for now to hear how often players meet it; a minimum computer for network play is planned.
+- **Over long distances, a short pause now and then:** when a far player's presses arrive late, the game corrects
+  itself and the picture can stand for up to about 0.6 s; the speed can also dip to 52-56 frames a second for a moment
+  after corrections. Cheaper corrections are next on the [roadmap](#roadmap).
+- **A line whose speed suddenly drops** (a phone hotspot moving, Wi-Fi busy) can delay the presses by about 0.3 s
+  once, while the game learns the new speed.
+- **The lighter one-board mode with a far player on a phone hotspot**: a coin or a join can stand the room a second or
+  two while that player's state arrives.
+- **When nobody is playing** (everyone in the attract mode), slower computers still work out every cabinet.
+- **When someone joins, the room stops for about 4.5 seconds.** That's the arcade game itself (the real cabinets did
+  the same), not a bug.
+- **Widescreen HUD with a save state from before 0.2.0**: parts of the HUD the game draws only once (the energy bar,
+  the copyright line) stay where the arcade has them until the game draws them again, a moment later.
+- **Widescreen**: the map screen's faces show a dark edge on the left and a repeated face on the right.
+- **Arcade link** has been tested less than the usual network play, and only close by: a preview.
+- **macOS**: the app isn't signed or notarized yet, so macOS asks before opening it the first time.
+
 ### New in 0.2.0
 
 **Widescreen HUD** (Esc > Display). In 16:9 and 21:9, the game's HUD (your energy and score, the time, the credits,
