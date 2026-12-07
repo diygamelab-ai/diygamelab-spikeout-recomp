@@ -107,6 +107,13 @@ link) leaves all of that out and links the cabinets the way the arcade did:
 - before anyone presses Ready, the room shows how fast and how steady each link is, so you know beforehand whether
   the game will run at the arcade's speed
 
+<p align="center">
+  <img src="docs/images/arcade-link-room.jpg" alt="An Arcade link room of two: both players ready, the link between them 0.1 ms, and a map of the seats and their links" width="49%">
+  <img src="docs/images/arcade-link-game.jpg" alt="Arcade link running: the corner shows ARCADE LINK on the LAN, each player's link and ARCADE SPEED" width="49%">
+  <br><sub>An Arcade link room on a home network (left): everyone ready, each link's time. In the game (right), the
+  corner shows each player's link and whether the game runs at the arcade's speed.</sub>
+</p>
+
 The catch is distance. The cabinets expected a cable: a wired home network is close enough, Wi-Fi is usually fine,
 and over the internet only players a few milliseconds apart (in the same city) will play at the arcade's speed. It
 uses Supermodel's simpler model of the network board, which copes with more distance than the board's own program;
