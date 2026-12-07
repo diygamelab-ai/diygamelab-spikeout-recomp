@@ -68,6 +68,9 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
 - **A PC that stepped aside to watch** no longer takes its seat back too soon (and steps aside again every half
   minute, the room standing each time): only once it has kept up for 5 seconds.
 - **A slow line no longer delays everyone's presses** behind a state being sent (0.1-0.6 s late before).
+- **Charged attacks coming out a level lower** in network play (a C4 as a C3, issue 37). The game counts a charge in
+  its own frames, and a room slowed by a far or slow player ran fewer of them while you held the button. The room now
+  keeps the arcade's speed far more of the time; it can still happen while a too-slow computer holds the room (below).
 - If anything ever goes badly wrong on one computer, the game stops there with a message and the others play on,
   instead of everyone freezing.
 
@@ -83,11 +86,8 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
 - **The lighter one-board mode with a far player on a phone hotspot**: a coin or a join can stand the room a second or
   two while that player's state arrives.
 - **When nobody is playing** (everyone in the attract mode), slower computers still work out every cabinet.
-- **When someone joins, the room stops for about 4.5 seconds.** That's the arcade game itself (the real cabinets did
-  the same), not a bug.
 - **Widescreen HUD with a save state from before 0.2.0**: parts of the HUD the game draws only once (the energy bar,
   the copyright line) stay where the arcade has them until the game draws them again, a moment later.
-- **Widescreen**: the map screen's faces show a dark edge on the left and a repeated face on the right.
 - **Arcade link** has been tested less than the usual network play, and only close by: a preview.
 - **macOS**: the app isn't signed or notarized yet, so macOS asks before opening it the first time.
 
