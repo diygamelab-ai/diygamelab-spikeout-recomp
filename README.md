@@ -64,7 +64,7 @@ fight. Off, it stays where the arcade's 4:3 screen had it.
 <p align="center">
   <img src="docs/images/hud-arcade-16x9.jpg" alt="16:9 with the HUD where the arcade's 4:3 screen had it" width="49%">
   <img src="docs/images/hud-corners-16x9.jpg" alt="The same moment with the Widescreen HUD: the HUD in the corners" width="49%">
-  <br><sub>The same moment: the HUD as on the arcade's screen (left), and with Widescreen HUD (right).</sub>
+  <br><sub>The same fight a frame apart: the HUD as on the arcade's screen (left), and with Widescreen HUD (right).</sub>
 </p>
 
 **Hotkeys you choose** (Esc > Controls). The menu, save state, load state and screenshot are in the Controls list
