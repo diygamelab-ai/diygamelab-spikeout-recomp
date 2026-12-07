@@ -36,19 +36,52 @@ four-player co-op over the internet, one player a PC, as four linked cabinets pl
 
 ## Latest update
 
-**0.2.0** ([all the details](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.0))
+**0.2.0-alpha** ([download and all the details](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.0-alpha)),
+an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please keep **Send reports** on.
 
 - **A slow computer no longer slows the whole room** (experimental). It skips drawing first, then watches for a moment
   if it really can't keep up, and comes back by itself.
 - **Far players no longer make everyone wait** (experimental); players close together no longer get extra delay
   because of them.
+- **Your button presses never wait behind a transfer.** When someone joins, a game's state is sent across; it now
+  goes at the speed the line can take, so the players' presses still arrive within a frame (they could be 0.1-0.6 s
+  late on a weak line before).
 - **After a player's game over**, the other computers do much less work for that cabinet.
 - **New: Arcade link mode (preview)**, for friends on the same network: each computer runs only its own cabinet (see
   [below](#arcade-link-mode-a-preview)).
-- **New: Smooth motion** for fast screens (off by default), and **volume sliders**.
+- **New: Widescreen HUD**, **hotkeys you choose**, **Smooth motion** for fast screens (off by default) and **volume
+  sliders** (see [below](#new-in-020)).
 - **"Communication error" fixed** on every game from your reports that showed it; an **early crash on Windows** fixed;
-  several **room freezes** fixed.
-- Everyone in a network room needs 0.2.0.
+  many **room freezes and pauses** fixed, found by testing every case with 2, 3 and 4 players.
+- Everyone in a network room needs 0.2.0-alpha.
+
+### New in 0.2.0
+
+**Widescreen HUD** (Esc > Display). In 16:9 and 21:9, the game's HUD (your energy and score, the time, the credits,
+the radar, the other players) moves out to the corners of a 16:9 picture, so it no longer sits over the middle of the
+fight. Off, it stays where the arcade's 4:3 screen had it.
+
+<p align="center">
+  <img src="docs/images/hud-arcade-16x9.jpg" alt="16:9 with the HUD where the arcade's 4:3 screen had it" width="49%">
+  <img src="docs/images/hud-corners-16x9.jpg" alt="The same moment with the Widescreen HUD: the HUD in the corners" width="49%">
+  <br><sub>The same moment: the HUD as on the arcade's screen (left), and with Widescreen HUD (right).</sub>
+</p>
+
+**Hotkeys you choose** (Esc > Controls). The menu, save state, load state and screenshot are in the Controls list
+now, beside the cabinet's buttons: set each to any key, or to a button on your pad (so a pad alone can save, load and
+open the menu).
+
+**Volume sliders** (Esc > Sound). The sound effects (hits and voices) and the music each have a slider, under the
+overall volume; 100% is the arcade's own level, and you can go up to 200%.
+
+<p align="center">
+  <img src="docs/images/controls-hotkeys.jpg" alt="The Controls page: the cabinet's buttons, then the menu, save state, load state and screenshot keys" width="49%">
+  <img src="docs/images/sound-sliders.jpg" alt="The Sound page: volume, sound effects and music sliders" width="49%">
+</p>
+
+**Smooth motion** (Esc > Display, off by default). On a fast screen (100 Hz and more), a picture each refresh of your
+screen: the 3D is placed between the game's own frames, so motion looks smooth. The game still runs at the arcade's
+speed; it adds up to one frame of delay.
 
 ### Arcade link mode (a preview)
 
@@ -178,7 +211,8 @@ empty file named `portable.txt` next to the program and all of it is kept in the
 
 ## Controls
 
-Change them in the menu (<kbd>Esc</kbd>), under Controls.
+Change them in the menu (<kbd>Esc</kbd>), under Controls: the cabinet's buttons, and the menu, save state, load state
+and screenshot keys too (each a key or a pad button).
 
 | Key | Does |
 | --- | --- |
@@ -194,12 +228,12 @@ Change them in the menu (<kbd>Esc</kbd>), under Controls.
 Gamepads: d-pad or left stick, A beat, X charge, B jump, Y shift, Start, Back coin. Free play is the game's own
 setting: Esc > Game > Arcade settings.
 
-**How quickly a press shows (from the next version).** The keys and pads are read just before each of the game's
+**How quickly a press shows.** The keys and pads are read just before each of the game's
 frames starts, the frame is run, and its picture is shown as soon as it is drawn, as Supermodel does it. Measured on
 a 100 Hz screen, a press reaches the screen in about **39 ms** (from 29 to 54), where earlier versions took about
 **77 ms**. The game's own speed is unchanged: the arcade's 57.52 frames a second.
 
-**The left stick (from the next version)** works as the cabinet's 8-way lever: a light push does nothing (a round dead
+**The left stick** works as the cabinet's 8-way lever: a light push does nothing (a round dead
 zone, 30% of the stick's reach), and past it the direction is one of eight equal slices of 45 degrees, so the
 diagonals are as easy to hold as up, down, left and right. The d-pad and the keys are unchanged.
 
@@ -208,7 +242,8 @@ diagonals are as easy to hold as up, down, left and right. The d-pad and the key
 - **Render scale** up to 6x the arcade's 496 x 384, or Auto to fit the window; antialiasing; quads drawn whole
   (Supermodel's quad rendering).
 - **Picture shape**: the arcade's 4:3, the window's, 16:10, 16:9 or 21:9. In widescreen the fights see more to the
-  sides, and the game's 2D screens are widened from its own tile maps.
+  sides, and the game's 2D screens are widened from its own tile maps. **Widescreen HUD** (off by default) moves the
+  game's HUD out to the corners of a 16:9 picture.
 - **CRT colours** as arcade monitors showed them (Supermodel's), and **screen filters**: scanlines, or a CRT's.
 - **2D scaling**: how the game's 2D (the score, the text, the title and map screens: 496 x 384 pixels) is enlarged
   to your screen next to the sharper 3D. **Sharp-smooth**, the default, keeps every pixel a crisp block of the same
@@ -218,8 +253,8 @@ diagonals are as easy to hold as up, down, left and right. The d-pad and the key
 - **The window remembers its size and place** (or that it was maximised) for the next start.
 - **Smooth motion** (off by default): on a fast screen (100 Hz and more), a picture each refresh, the 3D placed
   between the game's own frames; the game still runs at the arcade's speed (up to one frame of delay).
-- **The cabinet's sound**: the front and rear speakers apart, on a four-channel output or two outputs; the effects,
-  music and voice volumes as sliders, up to twice the arcade's level.
+- **The cabinet's sound**: the front and rear speakers apart, on a four-channel output or two outputs; the effects
+  (hits and voices) and music volumes as sliders, up to twice the arcade's level.
 - **The arcade's settings**, as an operator sets them: difficulty, region, free play, the demo's sound, and its test
   menu.
 - **Save states**: F10 lists your saves with a picture of each moment and where it was (stage, area, difficulty),
