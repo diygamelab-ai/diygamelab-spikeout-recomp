@@ -58,12 +58,13 @@ an alpha: a test build of 0.2.0 for everyone who'd like to try it first. Please 
 ### Fixed in 0.2.0
 
 - **"Communication error"**: the link between the cabinets now works the way the arcade's hardware did; none of the
-  games from your reports that showed it shows it now.
+  games from your reports that showed it shows it now (issues 22, 24, 33, 40, 43).
 - **An early crash on Windows** (the game closing a few seconds after it starts, now and then, since preview4).
-- **Rooms freezing or pausing** when: the host left while the others ran only their own cabinet; a spectator joined
-  right after the host left; a player's game ended or continued in a room of three or four; a player caught up while
-  the room waited (it could wait over a minute); a joiner took a seat on a slow line; a player's machine went quiet;
-  a spectator over a far line (it paused every second or two, or got in late).
+- **Rooms freezing or pausing** when: a player left (issue 37; every way of leaving a room of 2, 3 and 4 tested, the
+  host leaving and another machine taking over included); the host left while the others ran only their own cabinet;
+  a spectator joined right after the host left; a player's game ended or continued in a room of three or four; a
+  player caught up while the room waited (it could wait over a minute); a joiner took a seat on a slow line; a
+  player's machine went quiet; a spectator over a far line (it paused every second or two, or got in late).
 - **Two crashes** in network play, and rare cases of the game going out of step in the lighter one-board mode.
 - **A PC that stepped aside to watch** no longer takes its seat back too soon (and steps aside again every half
   minute, the room standing each time): only once it has kept up for 5 seconds.
