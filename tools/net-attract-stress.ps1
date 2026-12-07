@@ -61,3 +61,4 @@ foreach ($round in 1..$Rounds) {
 Remove-Item Env:GAMERUN_FLUSH -ErrorAction SilentlyContinue
 if ($stalls) { 'FAILED'; exit 1 }
 'all passed'
+exit 0 # (not the last process's exit code: a caller reading $LASTEXITCODE saw 1 after a pass, 2026-12-07)

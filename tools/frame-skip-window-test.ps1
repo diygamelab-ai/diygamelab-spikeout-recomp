@@ -64,6 +64,7 @@ foreach ($case in $cases.Keys) {
     $log = Get-Content "$d\out.txt"
     $why = @()
     if (-not ($log -match 'network game, seat \d of \d')) { $why += 'no room' }
+    $why += @(& "$PSScriptRoot/faults-check.ps1" -Files (Get-ChildItem "$d\*.txt" | ForEach-Object FullName)) # (every machine: tools/faults.hpp)
     $ons = @($log | Select-String 'frame skip on at frame (\d+)' | % { [int]$_.Matches[0].Groups[1].Value })
     $offs = @($log | Select-String 'frame skip off at frame (\d+)(?!\d| for a trial)' | % { [int]$_.Matches[0].Groups[1].Value })
     $trials = @($log | Select-String 'frame skip off at frame (\d+) for a trial' | % { [int]$_.Matches[0].Groups[1].Value })
@@ -127,3 +128,4 @@ foreach ($case in $cases.Keys) {
 }
 if ($failed.Count) { Write-Host "failed: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
 Write-Host 'all passed' -ForegroundColor Green
+exit 0 # (not the last window's exit code: a caller reading $LASTEXITCODE saw 1 after "all passed", 2026-12-07)

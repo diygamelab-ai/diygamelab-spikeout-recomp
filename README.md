@@ -36,54 +36,48 @@ four-player co-op over the internet, one player a PC, as four linked cabinets pl
 
 ## Latest update
 
-**0.1.0-preview7** ([all the details](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.1.0-preview7))
+**0.2.0** ([all the details](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.0))
 
-- **"Communication error": an experimental fix.** Found thanks to your reports. We hope it fixes most of these errors;
-  please keep **Send reports** on so we hear about any that are left.
-- **The game closing by itself in long network games: an experimental fix** too. Tell us if it still happens.
-- **Joining could get stuck on "catching up"** in a slow room. Fixed.
-- **The game updates itself** from the menu when a new version is out, keeping your settings and saves (from this
-  version on).
-- **The first start no longer stops at about 95%** on some PCs (issue 16).
-- **Sharper-looking 2D** next to the 3D: a new 2D scaling setting, with Sharp-smooth as the default (see
-  [Features](#features)).
-- **The window opens where you left it**, at the size you left it.
-- Everyone in a network room needs this version.
-- **Next:** a slow PC no longer slowing everyone (see [Roadmap](#roadmap)).
+- **A slow computer no longer slows the whole room** (experimental). It skips drawing first, then watches for a moment
+  if it really can't keep up, and comes back by itself.
+- **Far players no longer make everyone wait** (experimental); players close together no longer get extra delay
+  because of them.
+- **After a player's game over**, the other computers do much less work for that cabinet.
+- **New: Arcade link mode (preview)**, for friends on the same network: each computer runs only its own cabinet (see
+  [below](#arcade-link-mode-a-preview)).
+- **New: Smooth motion** for fast screens (off by default), and **volume sliders**.
+- **"Communication error" fixed** on every game from your reports that showed it; an **early crash on Windows** fixed;
+  several **room freezes** fixed.
+- Everyone in a network room needs 0.2.0.
 
-### An idea: arcade link mode
-
-Not decided yet, just an idea we'd like to hear about.
+### Arcade link mode (a preview)
 
 **Why network play can't be the arcade exactly.** Linked cabinets stood side by side, joined by cables: every frame,
 each cabinet's data reached the others in a fraction of a millisecond, and the game was built around that. Over a
 network, data takes time to travel: a few milliseconds across a city, tens across a country, more between
 continents. No code can make it travel faster. So every online game has to choose what to do while it waits for the
 other players: wait (and run slower, or add a delay to every press), or guess what the others did and correct
-itself when the real presses arrive (rollback: an occasional small jump on screen). Today's network play does the
+itself when the real presses arrive (rollback: an occasional small jump on screen). The usual network play does the
 second, and adds more on top so it works for everyone, anywhere: every PC can run every cabinet, players can join a
 game in progress, spectators can watch. It plays well, but it can never be exactly the cabinets: that is the nature
 of a network, not something better code could remove.
 
-For die-hard friends who want the real thing, and live close enough to have it, an **arcade link mode** would leave
-all of that out and link the cabinets the way the arcade did:
+For friends who want the real thing, and live close enough to have it, **Arcade link** (Esc > Network play > Arcade
+link) leaves all of that out and links the cabinets the way the arcade did:
 
-- each PC runs only its own cabinet, and the cabinets' own link messages go between the PCs, nothing guessed
-- its own rooms, in a separate part of the lobby, for friends who all want to play this way
+- each PC runs only its own cabinet, and the cabinets' link goes between the PCs, nothing guessed, so it's lighter
+  for slower PCs
+- its own rooms, apart from the other games, found through our lobby or on your own network (no addresses to type in)
 - everyone presses Ready, and the game starts on every PC at the same moment; no joining once it has started
-- no rollback and no smoothing: if the connection can't keep up, the game slows down, as linked cabinets would
-- direct connections only, found through our lobby as today (no addresses to type in); never through a relay, which
-  alone would add more time than the link allows. If two neighbouring players can't connect directly, the room says
-  so and doesn't start
+- no rollback: if the connection can't keep up, the game slows down, as linked cabinets would, instead of breaking
+- direct connections only, never through a relay, which alone would add more time than the link allows
 - before anyone presses Ready, the room shows how fast and how steady each link is, so you know beforehand whether
   the game will run at the arcade's speed
 
-The catch is distance. The cabinets expected a cable: we measured that the game copes with only about 4 ms from one
-cabinet to the next. A wired home network manages that; Wi-Fi is borderline, and the internet usually isn't close
-enough, so the game would run slower than the arcade's speed there (some players close to each other, in a city
-like Hong Kong, may well be close enough). Supermodel's network play works this way too, with addresses typed in;
-its simpler model of the network board copes with more distance than the board's own program, so this mode might
-use it, once it has been tested against the games in your reports.
+The catch is distance. The cabinets expected a cable: a wired home network is close enough, Wi-Fi is usually fine,
+and over the internet only players a few milliseconds apart (in the same city) will play at the arcade's speed. It
+uses Supermodel's simpler model of the network board, which copes with more distance than the board's own program;
+on every game from your reports that showed the Communication error, it never did.
 
 ### Understanding the whole game
 
@@ -222,7 +216,10 @@ diagonals are as easy to hold as up, down, left and right. The d-pad and the key
   a whole number of times larger; **Smooth**, **Bicubic** and **Biquintic** are Supermodel's softer filters. A
   **2D softness** setting turns each up or down.
 - **The window remembers its size and place** (or that it was maximised) for the next start.
-- **The cabinet's sound**: the front and rear speakers apart, on a four-channel output or two outputs.
+- **Smooth motion** (off by default): on a fast screen (100 Hz and more), a picture each refresh, the 3D placed
+  between the game's own frames; the game still runs at the arcade's speed (up to one frame of delay).
+- **The cabinet's sound**: the front and rear speakers apart, on a four-channel output or two outputs; the effects,
+  music and voice volumes as sliders, up to twice the arcade's level.
 - **The arcade's settings**, as an operator sets them: difficulty, region, free play, the demo's sound, and its test
   menu.
 - **Save states**: F10 lists your saves with a picture of each moment and where it was (stage, area, difficulty),
@@ -285,6 +282,11 @@ and only the players' inputs travel, so the game is the same on every screen.
   players.
 - **If the host leaves**, the game goes on and another player hosts it, under the same room code.
 - **Weaker PCs** (a handheld, an older laptop) automatically run only their own cabinet in full; there is no setting for it.
+- **A slow PC doesn't slow the room** (experimental): it skips drawing some pictures first (FRAME SKIP), and if it
+  still can't keep up it watches for a moment, its seat kept, and comes back by itself. A slow PC joining watches
+  until it has caught up. Players far away wait for the others' presses themselves; players close together don't.
+- **Arcade link** for friends close by: each PC runs only its own cabinet, linked as the arcade's cable (see
+  [above](#arcade-link-mode-a-preview)).
 
 ### How the arcade linked its cabinets, and why that makes online play hard
 
@@ -430,13 +432,11 @@ Every report helps: most of the network fixes so far came from a game that went 
 
 ## Roadmap
 
-- Network play, next: a room no longer freezing when a late player takes their cabinet; then a slow PC no longer
-  slowing everyone (the room showing who holds it and why, a slow PC catching up by skipping pictures, the others
-  slowed only as a last resort, weak PCs running their own cabinet only, and the host able to move a player who holds
-  everyone to watching)
+- Network play, next: steadier speed with players far apart (the catch-up after a correction spread over more
+  frames, cheaper corrections), lighter work for slower PCs while everyone is in the attract mode, and more tests over
+  long distances
 - Smarter guessing of the other players' buttons, learnt from real games' presses (fewer corrections, fewer stutters)
 - macOS: signed and notarized apps
-- Smooth motion: pictures made between the game's frames, for high-refresh screens
 - VRR screens (G-Sync, FreeSync): the arcade's own 57.5 frames a second with no picture ever repeated, and with
   smooth motion an exact multiple of it (115, 230). **Testers wanted:** if you have a VRR screen, please say so in an
   issue; it can't be checked without one
@@ -444,9 +444,6 @@ Every report helps: most of the network fixes so far came from a game that went 
   [Understanding the whole game](#understanding-the-whole-game))
 - HD texture packs: the game's textures replaced by sharper ones you make or share (off by default; packs are never
   part of the downloads)
-- An arcade link mode (an idea, see [above](#an-idea-arcade-link-mode)): each PC runs only its own cabinet, the
-  cabinets' link over your network as the cable was, for players who want the arcade's link exactly (and for
-  handhelds on one hotspot)
 - Maybe direct connections by address
 - The menu in Chinese and Japanese
 - Later: Android, iOS, Xbox, Switch (one player)
@@ -562,7 +559,7 @@ What your support pays for:
 - **The online lobby and its relay**, which run on Cloudflare: the relay carries the games of players whose networks
   can't connect directly, and costs more as more people play.
 - **Devices to test on**: a Steam Deck, handhelds, pads, so it plays as well on them as on a PC.
-- **Time** for what's next: smooth motion, the cable link mode, more systems.
+- **Time** for what's next: steadier network play over long distances, your own look for your character, more systems.
 
 Not in a position to donate? That helps too:
 

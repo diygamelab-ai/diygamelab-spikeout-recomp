@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -299,6 +299,10 @@ target_link_libraries(ppcdis PRIVATE ppc spikeout_warnings)
 
 add_executable(romcheck tools/romcheck.cpp)
 target_link_libraries(romcheck PRIVATE m3runtime spikeout_warnings)
+
+# The network sessions alone on simulated lines (docs/sending.md, "How to test it").
+add_executable(netbench tools/netbench.cpp)
+target_link_libraries(netbench PRIVATE m3net spikeout_warnings)
 
 add_executable(codemap tools/codemap.cpp)
 target_link_libraries(codemap PRIVATE analysis spikeout_warnings)

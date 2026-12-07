@@ -333,7 +333,15 @@ the G and S marks with it); off play, the bottom line's CREDIT(S) and the
 copyright line ((C)SEGA, the years and the SEGA logo; the owner's request).
 Each row's pieces move whole to the side their middle is on (the copyright
 starts just left of the screen's middle); one about the middle stays
-(PRESS START BUTTON, drawn by the credits' routine too). What the HUD
+(PRESS START BUTTON, drawn by the credits' routine too). A piece is one HUD
+part's cells (2026-12-07): the middle slot's text under TIME (CHARGE, and
+HIT!! after a big hit, normal or wide: 0x104080 bit 0x4000) shares its rows
+with the hit's CHARGED ATTACK x 2 on the right, and joined to it they went
+right together (seen in the bot's stage 1, CHARGE at 3948-3949, and HIT!!
+from a state); the copyright line's three draws count as one part. Proved:
+the 2D and the moved HUD hashed every frame, before and after, over ~4,000
+frames of stage 1 and the HIT!! test: only those frames differ (unit test
+"tile sides: a HUD piece is one part's cells"). What the HUD
 covered is put back where it was (the title's yellow), not left a hole.
 Which cells are the HUD's is kept in save states (state format 6,
 network protocol 13; older states load without it: a part drawn once, the

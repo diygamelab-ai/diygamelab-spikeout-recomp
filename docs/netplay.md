@@ -4551,8 +4551,9 @@ cabinet's own 2D area with its real board's by count, chunk by chunk; ONEBOARD_L
 - The set-ups (game_mode's _INT functions: mode_sel_int 0x4A630, mode_over_int ...) run frames of their own: vblank waits
   (0x36E08), the main loop's end (0x36E94: 0x36F24, 0x36F44) and the 2D picture queue's flush (0x8954, fn_00008948, until
   +904 = +906 + 1 at 0x1878A0), with no link step between. A side run of the flow went round those waits until its budget
-  ran out. ONEBOARD_INNER_FRAMES=1 (off by default: not proved) makes a vblank come there as the real one does (DEC
-  loaded, the counts raised, the interrupt's hook run) and counts each as a frame lost: the side runs then went on.
+  ran out. ONEBOARD_INNER_FRAMES=1 (off by default: not proved) made a vblank come there as the real one does (DEC loaded,
+  the counts raised, the interrupt's hook run) and counted each as a frame lost: the side runs then went on. REMOVED
+  2026-12-02 (the owner): never on, so nothing changed by default.
 - But the first difference (frame 20034, count 18532, mode 15) stays: the real board spent two frames unpacking a picture
   (0x8EFC, from cpm_update 0x9010 through a HUD task's picture request) that the made cabinet's side run never did. Its own
   2D area matched the real one's for 7,158 counts (all 16 chunks but three that differ from the start: the drawing after
@@ -4764,3 +4765,363 @@ were slowed by it too.
 
 Also: gamerun built without SDL (the Codespaces' headless build, SPIKEOUT_GPU off) compiles again
 (tools/player_report.hpp under SPIKEOUT_NO_SDL: the crash catcher only). Network effect of both: none.
+
+### A one-board machine handing two cabinets back as spoken: out of step (2026-12-01)
+
+The internet case mixed-host1 (the host on one board, the two joiners on every board, bots) went out of step on every
+run (4 of 4, 16/9/7 hash checks each time): the host's own board 0 parted from the others' copy of it. Reproduced on
+one PC (net-cases g33e/g33ne added; the internet case's exact command lines in a script), traced to its first byte
+(gamerun --ram-hashes and --ram-dump on all three; the first difference of the game's own data at frame 4496, the
+link's received copies before it only in bytes unread while out of the team) and to its cause (ONEBOARD_TRACE):
+
+- Both joiners' players lost at about the same time. The host handed board 1's shadow back as spoken (its packets its
+  machine's, guessed until they come) while it still ran board 2 whole; board 2's game counted board 1 in its team a
+  few frames longer than the host's own board did, read its guessed packets whole, and waited on them for good: its
+  count stood still and its stale packets went into board 0.
+- The stop of a hand-back as spoken was the staying board's count plus the cabinet's lead. Out of the team a cabinet's
+  count is its own: frozen (two at 1396 with board 0 at 1347: stopped at once), or behind (two at 3089 with board 0
+  at 3301: the stop came 213 frames late, which kept that window open).
+
+Fixed: a cabinet is spoken for only when every other cabinet run whole here (not an empty seat's) has it out of its
+team too (one_board.hpp rules_each, out_to_all); and a shadow handed back as spoken stops at its next count's end,
+whatever its count (remote_cabinet.hpp, stop_after 1: set at the staying board's dispatcher, before the shadows'
+counts end in that frame, the same on every run). Tried and dropped first: stopping at a frame (moved the first
+hand-back a frame and broke it), and the counts' difference measured two frames back (frozen counts made it 50).
+
+Proved: g33e 3 of 3 in step on one PC (before: never); net-cases g26-g31 (one board), g26e g28e g30e, g33e, g33ne all
+pass (g31o's node check too, which failed before); onepc-net-tests and onepc-tests all the same; every internet case
+in step (mixed-host1 included). One spectators run had a 536 ms host pause and a fifth spectator not turned away; two
+runs again passed cleanly (longest gap 59 ms): logged, not reproduced. Network effect: none on what is sent (no
+protocol change); the game the same on every machine; the window and gamerun share this code.
+
+### Every case at 4 players: the round of 2026-12-02/03
+
+net-cases.ps1 took `-Players N` (2-4: plain opening players dropped, plain joiners added; cases that lose their meaning
+skipped) and was run whole at 2, 3 and 4 players, both board modes. What 4 players found, each fixed at its cause:
+
+- g11o: no cabinet may stay spoken for while every board is wanted whole for a joiner's state (one_board.hpp
+  `wanted_whole`): it was never asked back and the joiner never got in.
+- g18e (crash): the node check's "settled" test read the first machine's input table, freed when the boards are rebuilt
+  after a resync; it reads NetPlay's own table now.
+- g22o (crash, the window too): rollback's keep/put back of one board's made cabinets now under the staying board's
+  `cabinets_lock` (a shadow's hand-back changed them on its own thread meanwhile).
+- g16o: a spectator stood still about 0.5 s at each player's leave. The parting seat's cabinet now opens from the next
+  frame at once (as a step aside's), so its "none" inputs are made and forwarded before the goodbye (session.cpp
+  kParting); its first frame kept when the drop comes (set_idle). Then the leaver's state goes as its backup (changes,
+  ~0.7 MB, not 5 MB whole; net_frame.hpp state_by_backup) and only to seats with a player; the leaver waits for that
+  sender too before its goodbye. States come 1-9 frames after the leave (was 24); the spectator's longest gap 208-228 ms.
+- A spectator far behind no longer loops on "too late": a board's state is asked past where that machine is now
+  (NetPlay::ask_at; g16o's spectator 129 s -> 1.2 s). gamerun's spectator stops when its room has closed, as the
+  window's does.
+- g22jo: a catching-up player (a joiner, or a slow one back from stepping aside) was promised its seat from frame x,
+  then caught up slower than it had measured (4 games on one PC: asked at 1.17x, ran at 0.68x); the room reached x and
+  waited ~70 s. Now a seat promise (protocol 13; net_frame.hpp `SeatPromise`, session.cpp kPostpone/kRetaken): each
+  frame short of its seat the player compares its speed with the room's over 3 s; if the room will get there first, it
+  asks the authority to move x later (granted only while still kPostponeLead = 60 frames short) or, not gaining, to
+  call the take off (the seat open again, the player watching and catching up as before). The player holds its own
+  inputs from x back while it asks. Proved: g22jo (cancelled, then the seat taken 8 frames behind; nobody waited) and a
+  new case g34 (slowed on the way to the seat: x moved 3 times, then cancelled), both modes.
+
+Then three faults of a take called off, all in g22je at 4 players (each machine's network timeline, GAMERUN_NET_EVENTS,
+and its RAM hashed per 4 KB page each frame, the new test switch GAMERUN_NET_RAM_HASHES=BOARD@FRAME,PREFIX):
+
+- Out of step for good, "frame N guessed wrong, too far back to go": a player caught up the moment its take was called
+  off and was guessing from its very next frames. The first guess is `from`'s (the frame guesses start from), and going
+  back for it needs the state before it, which was never kept (snapshots from `from` on): rollback had only the last
+  one before the catch-up, long let go. Fixed: the frame before `from` is always kept (rollback_frame_end). And a take
+  called off, or a step aside, turns guessing off until caught up again (rollback_from ~0, as a joiner's).
+- A hang after a fresh state from the host: the input table was cleared, then fed the state's inputs, while the
+  session's thread could hand it new ones in between (lost, or cleared after). Now cleared under the session's lock,
+  just before the feeding (Session::feed_inputs's `first`; gamerun and the window).
+- A false desync at a step aside: a held seat counts as "set" from its hold on at once, while its player's last frames
+  before it could still be guesses here. Taken as settled, the frame's hash went out; the real inputs came, were run
+  again, and a second, different hash followed: the others called it a desync and put every board back from the
+  host's state (the room held ~1.7 s, the final RAM the same everywhere). InputTable::all_set now also wants no guess
+  at or before the frame.
+
+Proved: g22je at 4 players 16 runs in step (before: out of step in the full run and the hunt's early runs); the step-aside cases again at 2 (6/6), 3 (7/8,
+the other the made-packet check only) and 4 players (8/8); then the full round. Network effect: the seat promise is a
+protocol change (13: kPostpone, kRetaken; a game's machines must all have it); the rest changes nothing sent, only
+when a machine guesses, keeps a state or sends a hash. gamerun and the window share all of it.
+
+### The heap damaged at a one-board hand-back: found with ThreadSanitizer (2026-12-03)
+
+g4o (net-cases, one board, three seats, a player killed) crashed now and then on the host: the heap found damaged
+(0xC0000374) a few seconds after a shadow's state came. It never repeated under a debugger (the timing moved), so the
+host ran in WSL under ThreadSanitizer: Clang, `-fsanitize=thread`, with the emulator core left unchecked
+(`-fsanitize-ignorelist`: src/runtime, src/recomp, the generated code, m3::Bus and recomp::Context; else ~10x slower
+and the hand-back never came), under `setarch -R` (kernel 6.18). Three races, all one board with rollback:
+
+- The cause of the crash. A board on side runs has its network board saved and put back by the staying board's
+  rollback walk (the board isn't a part of its own: `Linked::active` false). A shadow's state, coming late, was
+  loaded on the shadow's own thread (load_remote_shadow), its network board's packet lists cleared and refilled,
+  while the staying board's walk did the same to them (a save, or going back); `set_active` came only after the load.
+  Now `Linked::parts_lock()`: the walk holds it while it reads who is a part and walks the others' network boards;
+  the load and `set_active(true)` hold it as one step, and so does a hand-back's `set_active(false)`
+  (Settings::hold_parts; gamerun and the window).
+- The module's list read by the staying board's hook while a shadow's thread changed it (stop_making as its state is
+  loaded). The design already had such changes under the staying board's `cabinets_lock`; the hook didn't hold it.
+  Now it does; the lock is recursive (a rollback save can come inside a side run, inside the hook, and takes it again).
+- The rules (rules/rules_each) read other cabinets' RAM (their mode, the link's players, who is out of their team)
+  straight from boards run whole on their own threads. Now each such board publishes those bytes where it skips its
+  link (Board::seen, one atomic), and the rules read that; a board made by this one's side runs is read as before.
+  None published yet (just made whole): nothing in game, no players, none out: no hand-back, nobody spoken for.
+- Found by TSan once those three were fixed: a board run whole read `stop_after` (its hand-back asked) on its own
+  thread while the rules wrote it (ask_hand_back) on the staying board's. Now the leaving hook drops its own lock and
+  reads it under the staying board's `cabinets_lock`, where the rules write it. TSan then clean (two runs through the
+  hand-backs); g4o on Windows 15 of 15 (it had crashed within two runs).
+
+Network effect: none on what is sent or on the protocol; a one-board machine with rollback no longer damages its
+memory at a shadow's late load. The rules may decide a frame later or sooner than before (the bytes as of the other
+board's last link, not mid-frame), which only moves when a cabinet is handed back or spoken for.
+
+### A spectator's pace: late frames kept as lag (2026-12-04)
+
+Over the internet (tools/internet-tests.sh spectator-window-one: the host in UK South, a player in Central India, the
+spectator's window here) a spectator on one board paused ~220 ms every second or two and ran at 1.2x between: 22 s of
+its 28 judged slow, 9-11 ms a frame waiting for inputs. On every board it settled after ~25 s. Not new: the code is
+the same since spectators came (the local A/B against 19cfee1 the same too). The cause, both modes:
+
+- Session::deliver_watched gives a spectator a frame once every seat's inputs are in net::kWatchLag (120) frames
+  beyond it. That moves the edge back ~2 s; it doesn't smooth it. The players' inputs reach the host in bursts over a
+  far link (UK-India here; the spectator's own link was 10 ms), and the frames given out come in the same bursts.
+- The spectator was paced as a player: a frame late (waiting for its inputs) was caught up at once, unpaced, back on
+  the old schedule, which put it at the edge again for the next burst. Only a wait over 250 ms ("too far behind")
+  reset the schedule, which kept the time: the every-board spectator had some, and so settled; one board's were just
+  under it.
+
+Now tools::WatchPace (tools/netplay.hpp; the window's pace() and gamerun --pace): a spectator's late frame moves its
+schedule that much later, kept as lag, so after a few waits the bursts come in time; more than 60 frames in hand
+(inputs in beyond its frame), each frame a fiftieth sooner until back to that, so the lag stays within ~1 s over
+kWatchLag. Players are paced as before. Network effect: none on what is sent; a spectator only.
+
+### gamerun paced the frames rollback runs again; the window doesn't (2026-12-04)
+
+The window paces only frames it shows: a frame run again after going back (quiet, unseen) isn't waited for, measured
+or counted by time sync. gamerun --pace (since 2026-11-04) paced every frame, re-runs too: against the rule that
+gamerun and the window never differ in network play. What it changed in the tests: the speed report counted re-runs
+(a second holding a rollback ended on an earlier frame number: the internet players' "52-56 a second", judged SLOW
+with no stutter), the late frame after each going back was hidden among the re-runs' short gaps, and time sync took
+an extra step per re-run. Now gamerun skips re-run frames there as the window does. Network effect: none on what is
+sent or on the window; gamerun's timing and its speed judgments only.
+
+### One board: late shadows loaded out of order, and the faults no test read (2026-12-04)
+
+net-cases' one-board cases (g23o, g21o, g20o, g2o, g34o, g27o, g6vlo, about one run in three each) had a machine go out
+of step: "rollback: frame N guessed wrong, too far back to go", then a board stopping with "snapshots: frame N isn't
+kept: the game stops", the machine's game over at frame ~4100 of 9000. Not new (the build from before this batch's
+changes does it too). Found only now because no test read stderr, where both are said (below).
+
+The cause, shown by each board's kept frames at the refusal (rollback::Linked::describe): at one coin a one-board
+machine wanted three shadows and asked the three machines for their states at their own frames (NetPlay::ask_at: each
+machine's estimated frame), 6037, 6038 and 6039. They came late and out of order: the 6039 one first, so every board
+went back to 6039 and loaded it there (that board's history from 6039 on). Then the 6038 one: going back to before
+6039 can't be done (the board loaded at 6039 has nothing kept before it). Its shadow was never loaded, the cabinet
+stayed on side runs that no longer matched, and the machine was out of step; later a going back reached a frame one
+board hadn't kept. Shadows asked for the same frame were already loaded together (all_come); different frames weren't.
+
+Fixed: a late load at frame F waits while another board's request for an earlier frame is still to come
+(one_board::Game::earlier_pending): late loads in frame order. The earlier one loaded, given up or asked again later
+(as before), the later one goes on. And a late shadow's going back is to its own frame exactly (kept and pinned for
+it): one board's extra frame for a made cabinet (a frame ahead, reading the frame before's buttons) is for a guess
+found wrong only, and with it the frame before the shadow's, rarely kept (lazy snapshots), sent rollback further
+back, past the window (InputTable::run_again_from's `exact`, again_only). The node check's correction keeps the old
+rule.
+
+A second cause (g2o, once the first was fixed): a guess found wrong just after a shadow's load. A board made whole at
+frame F has its first save at F + 1, and the staying board's history starts again there too (its walk saves the
+network boards of those on side runs: one fewer, its buffers changed, m3::Snapshots starts again). So nothing can go
+back to F after the switch. A hand-back already kept that rule (F + 1 pinned, no guesses through F + 2: the earliest
+going back is to F + 1, one board's extra frame for a made cabinet included); a load pinned F and held guesses through
+F + 1 only, late loads only, and set it after the load, while the staying board had already read F + 1 as a guess. Now
+a load is as a hand-back: F + 1 pinned and no guesses through F + 2, set before the boards go back for a late one. And
+rollback refuses (a fault, said) to go back to a board's switch frame itself, not only before it: restored there, the
+board failed on a frame not kept. Effect: after each shadow's load, the next two frames wait for the other players'
+real buttons instead of guessing (as after a hand-back): at most a frame's wait for a far player, at a coin or a join.
+
+A third cause (g2o, with the second fixed): the windows were let go too soon. The rules dropped a switch's no-guess
+window once the staying board's frame was 2 past its end, but a late load's window is set ahead of the boards going
+back over it: frames already run here that run again. Let go by the frame alone, those frames were guessed again on
+the way back, found wrong, with nothing to go back to. Now a window goes only once its last frame is settled too
+(every input up to it in, none wrong).
+
+A fourth (g21o, g34o, with the others fixed): a cabinet handed back as spoken (out of the team, its packets its own
+machine's, step 5) at frame H had its first packet guessed (NodeCheck::guess: its last real one moved on) in the very
+next frames, inside the hand-back's window. Its real one differed, and the node check asked to go back to before
+H + 1, which no board has kept ("a board hasn't kept it", the run stopped: ROLLBACK_LOG's "frame 4102 wrong: run
+again (the node check)" just after "handed back as spoken from frame 4094 ... (frame 4101)"). Now a spoken seat's
+packet leaving in a frame whose going back would fall in a switch's window (Game::may_guess of the frame before) isn't
+guessed: its real one is waited for (NodeCheck::set_may_guess; machines speaking for themselves send theirs as they
+leave), as the inputs are there; 2 s of silence and it is guessed after all. Counted in the node check's line ("N
+waited for at a switch (T s, M never came)"). Waits that end with the packet take milliseconds (the net cases: 0.01-0.46
+s each). A seat whose wait ran out isn't waited for again until one of its packets comes (NodeCheck::silent_): its
+machine not sending (the rules then want the cabinet whole, "its packets not coming"), each packet would be waited for
+2 s again, ~2 s a frame (g22jo-p2: "2 never came", 4 s; g11o at 4 players: 3, 6 s).
+
+A sixth (g11o at 4 players, every run: the room stood 78 s, then again): a joiner (x1, its seat taken at 5,568) had no
+copy of another player's board built from its backups (none of its own made yet). At a shadow's late load the answer
+"my backup of that frame" came, and NetPlay::backup_at waited for the copy kept here to reach that frame: 5,000 sleeps
+of 1 ms, meant as 5 s, ~15.6 ms each on Windows, 78 s on the game's thread (found with gdb's stacks of the standing
+machine). That backup comes just before its note on the same channel: the copy is at its frame then or can't be (the
+existing path asks for its whole board next). Now waited for only while a base is still to come from this machine's
+own run (Keeper::expect_base: the backups held meanwhile go on it), 5 s at most by the clock. Keeper::inputs (a gone
+player's board run on from its backup) had the same count of sleeps: by the clock too.
+Why it had no copy: its take at 7,104 was called off (SeatPromise, not gaining) and it took the seat again from 5,568,
+but its copies of the others had been set (JoinBases, once only) to be made at 7,104, a frame its new seat never
+passed: none made, the backups held for them, until 300 frames past 7,104 (their whole boards then asked for). The
+others' side was right (cb.taken / cb.untaken: each take its frame). Now the joiner's expectations follow its seat's
+frame while its join is unfinished (its first backup still waiting: NetPlay::join_bases_for); a player back from
+stepping aside after a join done keeps its copies going from the backups, as before.
+
+A fifth (g2o again, the other way round): a spoken cabinet wanted whole again (its packets not coming), its state late:
+frames 6721-6723 run with its packets guessed, every board back to 6720, the shadow loaded there. The node check was
+told the cabinet was no longer spoken for only at the next rules (a frame later): meanwhile it went on putting its
+machine's packets or guesses over the board's own, and a real one come then was compared with a guess of the frames
+gone back over and asked to go back to 6720, across the load. Now the node check is told at the load itself, and a
+guess that left in a frame past the staying board's now (a run left behind) is dropped, never compared.
+
+And a hold, not a fault (g6vlo, a player joining as another vanishes): one board wanted, guesses are held until a frame
+settles (every input of it in) to set it up on. A player just vanished, none settles until it is dropped (~3 s after it
+went quiet): the joiner stood 1.9 s at its first frame, the host 1.4 s waiting for the joiner. Old (it passed on timing
+before). Now while any player's machine is quiet (InputTable::any_quiet, the session's 150 ms) guesses aren't held and
+nothing is set up: guessed on as any rollback game, one board set up once it is heard again or dropped. The window had
+its own copy of the rule; it calls gamerun's now (tools::net_frame::one_board_due).
+
+And a window crash (net-window-cases w5, the full round): a window too slow for the room steps aside and watches;
+10 s behind, it asks for every board again (this batch's) and the game stops to load them. The window's boards (each
+part, its bus and context) are its game threads' own: one thread left first and its board went, while the staying
+board's thread, in the one-board rules, still read it (Game::view: a bad memory access). gamerun's boards outlive its
+threads, so it never did. Now no window thread lets its board go until every game thread has stopped
+(Shared::parts_kept, its turn finished first so that none waits on it at a meeting).
+
+And a hold at a hand-back's start (net-cases g22jo, a player slowed while another joins: the host stood 568 ms). From
+the start of a hand-back's window no input is guessed until its frame is settled, so a player whose inputs lag far
+behind (a slow PC behind in time) held the room that long; it passed before when the slow player lagged less there.
+Old. A hand-back is never urgent: now one begins only while every input is in to 12 frames before (0.2 s:
+Game::switch_may_start), else it waits a frame and asks again; a far player's usual distance (a few frames) never
+stops one.
+
+The test gaps, fixed with it:
+- stderr was never read by any suite. gamerun and the window now count faults (tools/faults.hpp: a board failing, and
+  every rollback refusal: too far back, past a switch, a frame a board hasn't kept, the boards saving different frames)
+  and print "Faults: N (the first: ...)" at the end; every suite fails a machine with any (tools/faults-check.ps1, the
+  internet tests' judge). A board failing on purpose (GAMERUN_TEST_FAIL) isn't one.
+- A machine whose game stopped early still printed "0 hash checks differed" and passed; its board's failure is a fault
+  now, and net-cases fails a machine with no fault count (never finished).
+- A refusal now prints each board's part (active, since, saved, the frames kept) and the ring's cuts, and ROLLBACK_LOG=1
+  says where each wrong frame came from (a guess, a held one, a last-held frame, the node check's run again): how the
+  fourth cause was found.
+- net-cases listed the cases failing only on the made-packet check (set aside until after 0.2.0) with the real
+  failures, so a case already failing for it hid any new reason, and the suite always exited 1. Now listed apart
+  ("NODE CHECK ONLY"); the exit code and the FAILED list are real failures only.
+
+Network effect: one board with rollback only. A late shadow may be loaded a few frames later (after an earlier one);
+after a hand-back as spoken, the first packets of that cabinet are waited for (its machine's are sent as they
+leave: a one-way trip at most, once a switch). Nothing sent changes, no protocol change.
+
+### One board after a catch-up: out of step, and a catch-up held by packets (2026-12-05)
+
+net-cases g22jo (a player slowed while another joins, one board) went out of step now and then after the slowed
+player's catch-up, every hash check from there; one run's catch-up stood ~6 s. Three causes, each found from the
+machine's own logs, and a test for the gap (g38).
+
+- **A catch-up's first saves raced.** A machine catching up runs without rollback, then turns it on: `rollback_from`
+  (gamerun's g_rollback_from, the window's Shared::rollback_from) was set at the end of frame F to F + 2, the first frame
+  to go back to, and its two saves before it (F + 1, F + 2's start) made by each board in its own frame end. But the
+  boards run F on their own threads: one could already have finished F when it was set, another not, so one board saved
+  at F and another didn't ("the boards saved different frames", then a going back refused). Now it is set to F + 3
+  (tools::net_frame::kCatchUpRollbackAhead): every board is past F's end there and reads it at the same frame, and each
+  board saves from - 1 and from - 2 itself (rollback_frame_end), not by Linked::wants.
+- **A spoken seat's packet guessed before rollback was on.** The node check guessed a spoken cabinet's packet missing
+  in a frame of the catch-up run (no rollback yet), and its real one, come later, asked to go back there (g22jo frame
+  4960). Now no packet is guessed before rollback_from (OneBoardSetUp::rollback_from, NodeCheck::set_may_guess): it is
+  waited for, as in a switch's window.
+- **The packets a catch-up needs were thrown away.** A spoken seat's real packets were kept 600 behind its newest
+  (kKept). A machine catching up runs frames far behind the room: by then the packets for its frames were gone, each
+  waited for 2 s and guessed after all (the 6 s stand). Now a spoken seat's packets are kept until used, up to
+  kSpokenKept behind (15 s at 8 a frame: a watcher further than CatchUp::kFreshBehind's 10 s behind asks for a fresh
+  state instead; about 16 MB a seat at most, held only while that far behind). Tried first: 2,400 kept, too few (a
+  catch-up from 10 s behind outran them: stalls, then a fresh state, then out of step: g22jo's first run with it). A
+  packet older than every one kept (gone) isn't waited for: guessed at once. A wait over 0.1 s is said ("node check:
+  seat N's packet S waited for T ms at frame F").
+
+Test gap: g37 had a watcher falling 10 s behind on every board only (no rollback) and its one board never fell that
+far. g38: a player slowed so long it falls over 10 s behind (every board's state asked for again, run on from it, its
+seat taken back) while another joins, every board and one board, with rollback. Results: g22j 5 of 5, g38 2 of 2,
+no wait over 100 ms; g22j's catch-ups 10-20 s; g38's last one 50 s at 1.03-1.04 times the game's speed (counted from
+when it began watching, while the test still slowed it).
+
+Network effect: none on the wire (nothing sent changes, no protocol change). A machine catching up turns rollback on a
+frame later, and holds up to about 16 MB more memory while far behind.
+
+### The continue screen's pick on a made cabinet (2026-12-07)
+
+On a paid continue the game opens a pick of 4 (continue_pick_step 0x4B818: left/right move continue_choice
+0x106242, written each frame into the link header at +37, the cabinet's own; ended by a button or the time out).
+A one-board PC's copy of a remote cabinet must carry it. `tools/onepc-continue-pick.ps1`: two players at the gate
+(build/linkstudy/joined-6250.state), every TIME out at 6300, board 1 pays a continue (coin 6540, start 6600; the
+countdown takes a start only under 639, ~6531) and moves the pick every 37 frames (a move each press, 6641-7233,
+picked at 7240); board 1 made from 6400, board 0 compared each frame against both boards whole (onepc-diff).
+- With the rules (as a one-board PC runs): SAME in all 1,201 frames: a cabinet off play is run whole (a shadow),
+  so its pick is its own code.
+- `-SideRunsOnly` (no rules: side runs all along): differs from 6406, two frames after the hand-over, before the
+  pick: a counter in board 1's block (0x140519, 0x140525: not its header, whose +0x24 holds 07 01 00 5F) one
+  frame behind, the continue countdown's frames not followed. The reason the rules run off-play cabinets whole;
+  for the made-packet work after 0.2.0 (memory lost-frame-notices).
+Not related: link_frame_per_node (0x6F814) runs once, at start-up (from 0x11864: node 1 blocking, the others a
+whole frame); hand-overs are mid-game, so made cabinets never meet it.
+
+### The far hotspot's late shadow state (2026-12-07, kept for after 0.2.0)
+
+net-cases g36o (one board; p3 a far hotspot: 60 ms each way, 40 ms of jitter, 1% lost): at the continue screen each
+machine asks the others for their boards' states for the frame 30 after it wants a shadow (kAskAhead; NetPlay::ask_at
+only checks the answerer hasn't passed it). A state goes once that frame is final there, then crosses the line: the
+far one's came 12-70 frames after its frame, and every board was run again over them in one shown frame (~14 ms a
+frame late): pauses of 0.2-0.6 s on the near machines (12 runs; the pace before this batch's sending gave 0.27-0.42 s:
+run-to-run spread, not the pace). Every-board machines never ask states: only one-board (weak) devices meet it.
+For after 0.2.0 (the owner's decision): ask a far machine's state further ahead, by its distance and the time a state
+takes, so it comes before its frame (no re-run, no CPU needed); its cost, half a second more of side runs off play,
+to be proved over every case. Spreading the re-run (slow motion instead of a pause, longer on a weak device) and a
+catch-up on other cores (PCs with cores to spare run every board) fit less. Until then g36 has its own pause limit
+(net-cases maxpause 800); everything else in it is judged as before. Tried and dropped: the pace set only from samples
+taken while more waited to go (docs/sending.md).
+
+### A window leaving with nobody wanting its board (2026-12-07)
+
+net-window-cases w5 stood for good at its end: the window on one board, the others on every board, its run's end
+(--frames) a parting announced 30 frames ahead. The window ended its run only once its board's state had gone to those
+who wanted it; nobody did (every board there), so nothing ended it: it ran on past its parting, its own inputs stopped
+there, and waited for them. Now a parting nobody wants a state of ends the run at its frame, as gamerun's leave_next
+always did (the menu's Leave, which waits for the same, leaves at once there too). Nothing sent changes.
+
+### A continue only its own board took: spoken for, its packets held back (2026-12-07)
+
+The full round's net-cases g28o (four players, one board each, seat 3 timed out) failed once in six rounds: every machine
+stood ~2.8 s, and a rerun stopped with a fault ("going back to frame 6066: a board hasn't kept it"). g34o's 1.6 s pause
+the same round looked the same. With SPEAK_DEBUG=1 (new: our board's team and sync as they change, when our packets go at
+once or once settled; each board's view of another back in its team):
+
+- Seat 3's cabinet out at 5285 (its time up): its machine sent its packets at once (provisional), the others spoke for
+  it with them, as built.
+- At 6061 its continue: its own board's sync `20000002`, its own bit and nobody else's, team mask empty. No other board
+  ever took it back (each had it out until its game over at 8570): a joining back only it had.
+- `NodeCheck::own_frame` judged "out" by `out_of_team` on its own board, which counts its own sync bit as in: from 6061
+  its packets went only once their frame settled here, which needs every seat's inputs. The others, still speaking for it,
+  waited for them at a switch (no guessing there), and their own inputs for that frame weren't sent until they ran it:
+  each waited on the other until the 2 s wait ran out (`node check: seat 3's packet 34255 waited for 2005 ms`), and the
+  guess then made was gone back over across the switch: the fault.
+- The others' "wanted whole" line said "its packets not coming" whatever the reason; it now names it (here "in another
+  cabinet's team").
+
+Fixed: `self_spoken::out_to_others`, a node in for the others only with its own bit in its sync or team beside another
+node's (a handshake both ways; the two comebacks that both sides took, 1149 and 3536, had every node's bit). Its machine
+sends at once until then. Unit test in tests/test_delay.cpp. Network effect: nothing new sent and no protocol change; a
+machine in that half-joined state sends its packets at once (provisional, as when out), a few more datagrams there only.
+
+### The spectator's window over the internet (2026-12-07)
+
+tools/spectate-window-test.ps1 runs three windows on this PC and has said SLOW in every round. The internet cases
+spectator-window and spectator-window-one (the UK Codespace hosting, India playing, only the spectator's window here)
+judged the same window alone: every board, 4 slow seconds of 63 (the slowest 48.6 a second, one 174 ms gap); one board,
+5 of 66 (the slowest 55.3, the longest gap 57 ms; the 220 ms pauses every second or two of 2026-12-04 gone). The local
+test's SLOW is the PC running three games, not the spectator.

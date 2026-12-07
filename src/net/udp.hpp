@@ -71,4 +71,13 @@ private:
     int last_send_error_ = 0;
 };
 
+// While one lives, the system's timer at 1 ms (Windows: timeBeginPeriod; elsewhere nothing, timers are fine already): a
+// wait of 1 ms is ~1 ms, not Windows' default 15.6. A session's thread and a direct room's wait 1 ms at a time.
+struct FineTimer {
+    FineTimer();
+    ~FineTimer();
+    FineTimer(const FineTimer&) = delete;
+    FineTimer& operator=(const FineTimer&) = delete;
+};
+
 } // namespace net

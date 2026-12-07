@@ -276,8 +276,14 @@ jobs:
           fi
           # (the players' downloads only; the debug symbols, for reading crash reports (the owner, 2026-11-09), in a
           # draft of their own that stays a draft: seen by the repo's owner only, kept as long as wanted)
-          gh release create "v$VERSION" $(ls files/* | grep -v -- '-debug-symbols\.') --draft --prerelease --target "$GITHUB_SHA" \
-            --title "$VERSION (test build)" --notes "A test build, made by the Release workflow from $GITHUB_SHA. Not published yet."
+          # (a version with a label, 0.1.0-preview7, is a test build: a pre-release, offered by the game only to test
+          # builds; one without, 0.2.0, a release, offered to everyone. The notes are put in before publishing)
+          case "$VERSION" in
+            *-*) kind=(--prerelease --title "$VERSION (test build)") ;;
+            *) kind=(--title "$VERSION") ;;
+          esac
+          gh release create "v$VERSION" $(ls files/* | grep -v -- '-debug-symbols\.') --draft "${kind[@]}" --target "$GITHUB_SHA" \
+            --notes "Made by the Release workflow from $GITHUB_SHA. Not published yet."
           if [ "$(gh release view "symbols-v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then gh release delete "symbols-v$VERSION" --yes; fi
           gh release create "symbols-v$VERSION" files/*-debug-symbols.* --draft --target "$GITHUB_SHA" \
             --title "Debug symbols for $VERSION (never publish)" \

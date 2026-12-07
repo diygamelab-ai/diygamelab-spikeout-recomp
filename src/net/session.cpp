@@ -2,16 +2,22 @@
 
 #include "net/compress.hpp"
 #include "net/event_log.hpp"
+#include "net/pace.hpp"
+#include "net/test_line.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 namespace net {
@@ -56,7 +62,12 @@ enum Message : uint8_t { kWelcome = 1, kRoster = 2, kStart = 3, kSuspect = 4, kH
                         // parting's). It watches, and takes the seat back as a joiner does (kTake). Session::step_aside
                         kAside = 32,
                         // The room timing plan (docs/room-timing.md): the authority's, each seat's input delay and offset (Session::send_plan)
-                        kPlan = 33 };
+                        kPlan = 33,
+                        // A seat taken from a frame its player won't reach in time (catching up slower than it measured):
+                        // moved later before the room gets there, so nobody waits for it (Session::postpone_seat). Asked of
+                        // the authority with the frame it was given and a new meeting (as kTake's); kRetaken to everyone
+                        // (the seat, the frame it was given, the new one; the same: refused, too near)
+                        kPostpone = 34, kRetaken = 35 };
 
 // Spectators (docs/netplay.md, "Spectators"): each talks to the room's host only, sending as kWatcherBase + its
 // number; the players never wait for them, nor count them. They take every seat's inputs from the host and run each
@@ -74,6 +85,10 @@ constexpr std::size_t kWindowMost = 2048;
 constexpr std::size_t kSackWords = kWindowMost / 64; // (an acknowledgement names which of the whole window it has: Reliable::Sack)
 constexpr uint64_t kTakeMargin = 8;        // frames ahead a cabinet is handed to the player taking it
 constexpr uint64_t kTakeAheadMost = 3600;  // (and asked for further ahead, by a joiner still catching up: a minute at most)
+// (frames: a cabinet's frame moved later (kPostpone) only while the authority is this far short of it: every machine then
+// short of it too (time sync keeps them within a few frames), none run on its player's inputs there; a parting's 35 and
+// the way there and back)
+constexpr uint64_t kPostponeLead = 60;
 constexpr uint64_t kSeatFrameEvery = 32; // (a seat taken in progress from a multiple of it: rollback keeps those frames, tools::rollback::kAlways)
 constexpr double kMeetGame = 57.52;        // (the game's frames a second, recomp::FrameTiming::kRefreshHz: the meeting's sum)
 // The authority fills the cabinets no player has (none pressed) this many frames past its own inputs. A one-board
@@ -168,7 +183,7 @@ Writer header(Type type, uint64_t session, uint8_t from) {
 struct Reliable {
     struct Fragment {
         uint32_t seq;
-        uint8_t flags; // 1: a message's first, 2: its last
+        uint8_t flags; // 1: a message's first, 2: its last, 4: the quick lane's (queue_ahead: put together apart)
         std::vector<uint8_t> data;
         Clock::time_point sent{};
         bool ever_sent = false;
@@ -182,7 +197,7 @@ struct Reliable {
     // Receiving
     uint32_t rx_next = 0;
     std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> early;
-    std::vector<uint8_t> assembling;
+    std::vector<uint8_t> assembling, assembling_quick;
     bool ack_due = false;
 
     void queue(const std::vector<uint8_t>& message) {
@@ -196,6 +211,33 @@ struct Reliable {
             if (message.empty()) break;
         }
     }
+    // The quick lane (docs/sending.md, part 5): a small message that mustn't wait behind a big transfer (a hash, a
+    // status, a seat's request, a parting) put ahead of the pieces not sent yet, which are numbered after it: the
+    // receiver still takes everything in order, so it overtakes only the unsent rest of what was queued before it.
+    // Returns the first number moved and by how much (marks of pieces from there on move with them: backup_end here,
+    // a peer's state_first/state_end).
+    std::pair<uint32_t, uint32_t> queue_ahead(const std::vector<uint8_t>& message) {
+        // (after the quick ones not sent yet either: they keep their order among themselves)
+        auto it = std::find_if(out.begin(), out.end(), [](const Fragment& f) { return !f.ever_sent && !(f.flags & 4); });
+        const uint32_t at = it == out.end() ? next_seq : it->seq;
+        std::vector<Fragment> pieces;
+        uint32_t seq = at;
+        for (std::size_t from = 0; from < message.size() || from == 0; from += kFragment) {
+            const std::size_t n = std::min(kFragment, message.size() - from);
+            Fragment f{seq++, 4, std::vector<uint8_t>(message.begin() + static_cast<std::ptrdiff_t>(from),
+                                                     message.begin() + static_cast<std::ptrdiff_t>(from + n))};
+            if (from == 0) f.flags |= 1;
+            if (from + n >= message.size()) f.flags |= 2;
+            pieces.push_back(std::move(f));
+            if (message.empty()) break;
+        }
+        const uint32_t count = seq - at;
+        for (auto j = it; j != out.end(); ++j) j->seq += count;
+        out.insert(it, std::make_move_iterator(pieces.begin()), std::make_move_iterator(pieces.end()));
+        next_seq += count;
+        if (static_cast<int32_t>(backup_end - at) > 0) backup_end += count;
+        return {at, count};
+    }
     // Acknowledged: everything before `ack`, and of the 64 pieces after it, those `sack`'s bits name (bit i: ack + 1
     // + i) that came beyond the gap: only the pieces really lost are sent again (one lost piece no longer brings its
     // whole window again, which a slow line or a relay drops in turn).
@@ -206,6 +248,7 @@ struct Reliable {
     void acked(uint32_t ack, const Sack& sack) {
         while (!out.empty() && static_cast<int32_t>(out.front().seq - ack) < 0) {
             if (out.front().ever_sent && !out.front().sacked) delivered += out.front().data.size() + 32;
+            if (out.front().ever_sent) newest_had = std::max(newest_had, out.front().sent);
             out.pop_front();
         }
         if (sack == Sack{}) return;
@@ -213,11 +256,15 @@ struct Reliable {
             const int32_t d = static_cast<int32_t>(f.seq - ack) - 1;
             if (d < 0) continue;
             if (d >= static_cast<int32_t>(kWindowMost)) break;
-            if (!f.sacked && sack[static_cast<std::size_t>(d) / 64] >> (d % 64) & 1) f.sacked = true, delivered += f.data.size() + 32;
+            if (!f.sacked && sack[static_cast<std::size_t>(d) / 64] >> (d % 64) & 1)
+                f.sacked = true, delivered += f.data.size() + 32, newest_had = std::max(newest_had, f.sent);
         }
     }
     // Bytes the receiver has said it has, in all (the pace's measure of what the line carries: Impl::pace).
     uint64_t delivered = 0;
+    // (the latest sending of a piece the receiver has said it has: one sent before it and not had is lost, the line
+    // delivering in order; sent again at once, not after the resend time: pump_reliable)
+    Clock::time_point newest_had{};
     // What we have beyond the next piece expected, for the sender (acked's `sack`).
     Sack sack_bits() const {
         Sack bits{};
@@ -234,9 +281,11 @@ struct Reliable {
         if (static_cast<int32_t>(seq - rx_next) < 0) return done; // (seen)
         early[seq] = {flags, std::move(data)};
         for (auto it = early.find(rx_next); it != early.end(); it = early.find(rx_next)) {
-            if (it->second.first & 1) assembling.clear();
-            assembling.insert(assembling.end(), it->second.second.begin(), it->second.second.end());
-            if (it->second.first & 2) done.push_back(std::move(assembling)), assembling.clear();
+            // (a quick message's pieces come between a big one's: each put together in its own buffer)
+            std::vector<uint8_t>& into = it->second.first & 4 ? assembling_quick : assembling;
+            if (it->second.first & 1) into.clear();
+            into.insert(into.end(), it->second.second.begin(), it->second.second.end());
+            if (it->second.first & 2) done.push_back(std::move(into)), into.clear();
             early.erase(it);
             ++rx_next;
         }
@@ -291,6 +340,7 @@ struct Session::Impl {
     Session& owner;
     Callbacks cb;
     uint64_t build;
+    FineTimer fine_timer; // (the thread's 1 ms waits 1 ms: inputs resent and paced sends on time)
     UdpSocket socket;
     std::thread thread;
     std::atomic<bool> stop{false};
@@ -356,6 +406,7 @@ struct Session::Impl {
         double rate = 256e3, tokens = 0; // bytes a second; bytes allowed now
         double start = 0; // (its rate when idle: a transfer after a quiet spell starts there)
         bool held = false; // (something waited for it this turn: the line filled by us, not by others)
+        double depth = 0.1; // (seconds of its rate let go at once: a player's paced channel 3 ms, docs/sending.md)
         Clock::time_point at{}, paused_until{}, changed{};
     };
 
@@ -385,6 +436,9 @@ struct Session::Impl {
         // never came, 2026-11-25)
         bool state_whole = false;
         Session::Status status;           // (as it last said: kStatus)
+        OneWay way;                       // (one-way timing: net/pace.hpp)
+        LinePace line;                    // (its reliable channel's pace, kept in step with the line: pace)
+        bool line_set = false;
         int rtt_floor = -1;               // (its least round trip so far: Cap's guard)
         // Its reliable channel paced (a joiner's every-board state: MBs a relay or a slow line drops in a burst):
         // the rate grows a quarter each second nothing was sent again, halves when pieces had to be.
@@ -418,6 +472,7 @@ struct Session::Impl {
         uint32_t their_time = 0;
         Clock::time_point their_time_at{};
         Cap own;                          // (its channel's own pace, as a player's: pace_spectator)
+        OneWay way;
         unsigned sent = 0, resent = 0;    // (pieces sent, and sent again, this second)
         // (its round trip, ms (-1 not yet), from our time it sends back with its acknowledgements, as a player's: pieces
         // sent again only after twice it, so a full line's queue isn't filled with copies, issue #9)
@@ -439,6 +494,7 @@ struct Session::Impl {
         Clock::time_point heard{};
         Reliable rel;
         Cap own;                          // (as a Watcher's)
+        OneWay way;
         unsigned sent = 0, resent = 0;
     };
     std::array<Bulk, kMaxWatchers> bulk;
@@ -568,6 +624,10 @@ struct Session::Impl {
     uint64_t take_at = 0; // (the frame asked for with it: 0, the authority's choice)
     uint64_t take_frame = 0; // (and the frame we were at then, at take_rate frames a second: the authority's own sum)
     double take_rate = 0;
+    // (our seat's frame asked to be moved later (kPostpone): our own inputs from the frame given held back until the
+    // answer, so that frame's inputs never come from us and from the authority both)
+    bool postpone_pending = false;
+    bool take_cancelled = false; // (our seat's take cancelled (kRetaken to 0): Session::take_cancelled, once)
     Clock::time_point take_measured{};
     uint8_t take_asked = kNoSeat;
     Clock::time_point take_sent{};
@@ -598,9 +658,30 @@ struct Session::Impl {
     std::map<uint64_t, uint64_t> my_hashes;
     std::map<std::pair<uint64_t, uint8_t>, uint64_t> their_hashes;
 
-    Impl(Session& s, Callbacks c, uint64_t b) : owner(s), cb(std::move(c)), build(b) {}
+    Impl(Session& s, Callbacks c, uint64_t b) : owner(s), cb(std::move(c)), build(b) { set_line(test_line); }
     Session::SeatView view(uint8_t s) const; // (a seat for the overlay, as this machine sees it)
 
+    uint32_t now_us() const {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - epoch).count());
+    }
+    // Every input and reliable datagram: our clock, and the newest of theirs we had with when it came (net/pace.hpp's
+    // one-way delay; protocol 14).
+    uint32_t write_way(Writer& w, const OneWay& o) const {
+        const uint32_t stamp = now_us();
+        w.u32(stamp), w.u32(o.their_stamp), w.u32(o.their_arrival), w.u8(o.have ? 1 : 0);
+        return stamp;
+    }
+    // (theirs: kept; ours they sent back: a sample, once each)
+    // (ours sent back: our clock in it, and theirs when it came)
+    std::optional<std::pair<uint32_t, uint32_t>> read_way(Reader& r, OneWay& o) const {
+        const uint32_t stamp = r.u32(), echo = r.u32(), arrival = r.u32();
+        const bool has = r.u8() != 0;
+        if (!r.ok()) return std::nullopt;
+        if (!o.have || static_cast<int32_t>(stamp - o.their_stamp) > 0) o.their_stamp = stamp, o.their_arrival = now_us(), o.have = true;
+        if (!has || (o.echoed && echo == o.last_echo)) return std::nullopt;
+        o.last_echo = echo, o.echoed = true;
+        return std::pair{echo, arrival};
+    }
     uint32_t now_ms() const {
         return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - epoch).count());
     }
@@ -612,42 +693,26 @@ struct Session::Impl {
     // ---- Sending ----
 
     void send(const Address& to, const Writer& w) { send_raw(to, w.out); }
-    // Tests: SPIKEOUT_TEST_LATENCY=MS[,MS@SECONDS...] holds every datagram this machine sends that long, as a network
-    // that far away would (two windows on one PC as players apart: the network settings' Auto chooses by it); later
-    // values from that many seconds after the session opened (the delay in play following a change).
+    // Tests: a simulated line on this machine's side (src/net/test_line.hpp: SPIKEOUT_TEST_LINE, and the older
+    // SPIKEOUT_TEST_LINK, _LATENCY, _LATENCY_IN, _JITTER; or Session::set_test_line): what's sent held until it would
+    // come out of the line's far end (or dropped), what comes in held until it would come through the download.
+    TestLine test_line = TestLine::from_env();
+    LineSim line_up, line_down;
+    void set_line(const TestLine& l) {
+        test_line = l;
+        line_up = LineSim(LineSim::up(l), epoch, 12345), line_down = LineSim(LineSim::down(l), epoch, 54321);
+    }
     struct Held {
         Clock::time_point due;
         Address to;
         std::vector<uint8_t> data;
     };
     std::deque<Held> held_out;
-    struct HeldIn { // (SPIKEOUT_TEST_LATENCY_IN: what came, held, by the time it's taken in)
+    struct HeldIn { // (what came, held until the download would have delivered it)
         Clock::time_point due;
         UdpSocket::Datagram d;
     };
     std::deque<HeldIn> held_in;
-    int test_latency_ms(Clock::time_point now) const {
-        static const std::vector<std::pair<int, int>> steps = [] { // (seconds from, ms)
-            std::vector<std::pair<int, int>> out;
-            if (const char* v = std::getenv("SPIKEOUT_TEST_LATENCY"))
-                for (const char* p = v; *p;) {
-                    char* end = nullptr;
-                    const int ms = static_cast<int>(std::strtol(p, &end, 10));
-                    if (end == p) break; // (not a number: the rest left)
-                    int from = 0;
-                    if (*end == '@') from = static_cast<int>(std::strtol(end + 1, &end, 10));
-                    out.push_back({from, ms});
-                    if (*end != ',') break;
-                    p = end + 1;
-                }
-            return out;
-        }();
-        int ms = 0;
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - epoch).count();
-        for (const auto& [from, v] : steps)
-            if (seconds >= from) ms = v;
-        return ms;
-    }
     void send_held(Clock::time_point now) {
         while (!held_out.empty() && held_out.front().due <= now) {
             Held h = std::move(held_out.front());
@@ -655,26 +720,6 @@ struct Session::Impl {
             send_now(h.to, h.data);
         }
     }
-    // Tests: SPIKEOUT_TEST_LINK=KB[,LOSS] this machine's uplink as a slow line: KB kilobytes a second, a second's
-    // queue at most (more is dropped, as a router's full buffer drops), and LOSS percent of datagrams lost on the
-    // way. With SPIKEOUT_TEST_LATENCY, a far and slow connection on one PC (the join's pacing and progress).
-    struct TestLink {
-        double bytes_per_s = 0, loss = 0;
-    };
-    static const TestLink& test_link() {
-        static const TestLink link = [] {
-            TestLink l;
-            if (const char* v = std::getenv("SPIKEOUT_TEST_LINK")) {
-                char* end = nullptr;
-                l.bytes_per_s = std::strtod(v, &end) * 1024;
-                if (*end == ',') l.loss = std::strtod(end + 1, nullptr) / 100;
-            }
-            return l;
-        }();
-        return link;
-    }
-    Clock::time_point link_free{};
-    std::minstd_rand link_random{12345};
     std::array<uint64_t, 256> sent_bytes{}; // (SPIKEOUT_NET_DEBUG: bytes sent by datagram type, every 5 s)
     Clock::time_point sent_shown{};
     void send_raw(const Address& to, std::span<const uint8_t> data) {
@@ -725,19 +770,13 @@ struct Session::Impl {
             const double t = std::chrono::duration<double>(now - epoch).count();
             if (t >= silent.first && t < silent.first + silent.second / 1000) return;
         }
-        const TestLink& link = test_link();
-        auto due = now + std::chrono::milliseconds(test_latency_ms(now));
-        if (link.loss > 0 && std::uniform_real_distribution<double>(0, 1)(link_random) < link.loss) return; // (lost)
-        if (link.bytes_per_s > 0) {
-            if (link_free < now) link_free = now;
-            if (link_free - now > std::chrono::seconds(1)) return; // (the line's queue full: dropped)
-            link_free += std::chrono::duration_cast<Clock::duration>(
-                std::chrono::duration<double>(static_cast<double>(data.size() + 28) / link.bytes_per_s));
-            due = std::max(due, link_free);
-        }
-        if (due > now) {
-            held_out.push_back({due, to, std::vector<uint8_t>(data.begin(), data.end())});
-            return;
+        if (line_up.any()) { // (tests: the simulated upload and way, src/net/test_line.hpp)
+            const auto due = line_up.pass(data.size(), now);
+            if (!due) return; // (dropped by the full queue, or lost)
+            if (*due > now) {
+                held_out.push_back({*due, to, std::vector<uint8_t>(data.begin(), data.end())});
+                return;
+            }
         }
         send_now(to, data);
     }
@@ -783,7 +822,20 @@ struct Session::Impl {
             std::fprintf(stderr, "reliable to seat %u: message %u, %zu bytes\n", seat + 1, message.empty() ? 0u : message[0], message.size());
         // (each in the timeline too, as those come: this machine's own side of the session's exchanges)
         if (!message.empty()) events::add(events::Kind::sent, seat, 0xFF, message[0], message.size(), events::hex(message.data(), message.size()));
-        peers[seat].rel.queue(message);
+        // (the quick lane: these kinds overtake a big transfer's unsent rest; every other keeps its place. Audited kind by
+        // kind, 2026-12-05: none refers to what was queued before it; kTaken, kRetaken, kIdle (may name a state just
+        // sent) and kBye (after a leaving player's board) stay in order)
+        Peer& p = peers[seat];
+        const uint8_t kind = message.empty() ? 0 : message[0];
+        const bool quick = !old_pace() && message.size() <= kFragment &&
+                           (kind == kHash || kind == kStatus || kind == kPlan || kind == kTake || kind == kPostpone || kind == kWantBoard ||
+                            kind == kWantBackup || kind == kWantState || kind == kParting || kind == kAside);
+        if (!quick) return p.rel.queue(message);
+        const auto [at, count] = p.rel.queue_ahead(message);
+        if (count && p.state_going) {
+            if (static_cast<int32_t>(p.state_first - at) >= 0) p.state_first += count;
+            if (static_cast<int32_t>(p.state_end - at) > 0) p.state_end += count;
+        }
     }
     void send_all(const std::vector<uint8_t>& message, uint8_t except = kNoSeat) {
         for (uint8_t s = 0; s < kMaxSeats; ++s)
@@ -869,7 +921,7 @@ struct Session::Impl {
     bool cap_take(Cap& c, std::size_t bytes, Clock::time_point now) {
         if (now < c.paused_until) return false;
         if (c.at != Clock::time_point{})
-            c.tokens = std::min(c.rate * 0.1, c.tokens + c.rate * std::chrono::duration<double>(now - c.at).count());
+            c.tokens = std::min(std::max(c.rate * c.depth, 2.0 * (kFragment + 32)), c.tokens + c.rate * std::chrono::duration<double>(now - c.at).count());
         c.at = now;
         if (c.tokens < static_cast<double>(bytes)) return false;
         c.tokens -= static_cast<double>(bytes);
@@ -883,6 +935,8 @@ struct Session::Impl {
             if (s == my_seat || !p.present || p.dropped || p.rtt < 0) continue;
             p.rtt_floor = p.rtt_floor < 0 ? p.rtt : std::min(p.rtt_floor, p.rtt);
             if (p.rtt > p.rtt_floor + 40) rising = true;
+            // (and as soon as our datagrams queue on the way to a player: net/pace.hpp's measure, many times a frame)
+            if (!old_pace() && p.line_set && p.line.queue_ms() > LinePace::kQueueHigh) rising = true;
         }
         Cap& c = spectator_cap;
         if (rising && now - c.changed > std::chrono::seconds(1)) {
@@ -904,9 +958,34 @@ struct Session::Impl {
     static constexpr double kPaceStart = 1e6, kPaceMin = 32e3, kPaceMax = 16e6;
     // (a LAN's address: a line many times faster, its pace from far higher; not with SPIKEOUT_TEST_LINK, a slow line
     // simulated between this PC's own processes)
-    static bool fast_line(const Address& a) { return !a.relayed && private_address(a.ip) && test_link().bytes_per_s <= 0; }
+    bool fast_line(const Address& a) const { return !a.relayed && private_address(a.ip) && !test_line.up_any() && !test_line.down_any(); }
+    // The pace kept in step with the line (docs/sending.md, net/pace.hpp): each turn, from the one-way delays and what the
+    // receiver says it has; SPIKEOUT_OLD_PACE=1 (tests): the rules below, once a second, as before 2026-12-05.
+    static bool old_pace() {
+        static const bool old = std::getenv("SPIKEOUT_OLD_PACE") != nullptr;
+        return old;
+    }
+    static constexpr double kLineStart = 256e3;
     void pace(Peer& p, Clock::time_point now) {
         Cap& c = p.pace;
+        if (!old_pace()) {
+            if (!p.line_set) { // (the same network: a line many times faster, so from far higher)
+                p.line = LinePace(fast_line(p.address) ? kPaceMax / 2 : kLineStart, kPaceMax), p.line_set = true;
+                c.depth = 0.003, c.changed = now;
+            }
+            p.line.on_rtt(p.rtt);
+            p.line.update(now, c.held);
+            c.held = false, c.rate = p.line.rate();
+            static const bool pace_log = std::getenv("SPIKEOUT_PACE_LOG") != nullptr; // (tests: each second's pace)
+            if (pace_log && now - c.changed >= std::chrono::milliseconds(std::getenv("SPIKEOUT_PACE_LOG")[0] == '2' ? 200 : 1000) && (p.sent || p.resent || !p.rel.out.empty())) {
+                log("pace to seat " + std::to_string(&p - peers.data() + 1) + ": " + std::to_string(static_cast<int>(c.rate / 1024)) +
+                    " KB/s (" + p.line.phase() + "), line " + std::to_string(static_cast<int>(p.line.line() / 1024)) + " KB/s, queue " +
+                    std::to_string(p.line.queue_ms()) + " ms (noise " + std::to_string(p.line.noise_ms()) + "), sent " + std::to_string(p.sent) + ", resent " + std::to_string(p.resent) +
+                    ", queued " + std::to_string(p.rel.out.size()) + ", rtt " + std::to_string(p.rtt));
+                c.changed = now, p.sent = 0, p.resent = 0;
+            }
+            return;
+        }
         if (c.changed == Clock::time_point{}) // (the same network: a line many times faster, so from far higher)
             c.rate = c.start = fast_line(p.address) ? kPaceMax / 2 : kPaceStart, c.changed = now;
         if (now - c.changed < std::chrono::seconds(1)) return;
@@ -963,7 +1042,10 @@ struct Session::Impl {
                                     kWindow, kWindowMost);
         for (auto& f : p.rel.out) {
             if (n++ >= window) break;
-            if (f.sacked || (f.ever_sent && now - f.sent < resend)) continue;
+            // (lost for sure: a piece sent after it has come; with the new pace sent again at once, a loss costing no
+            // more than a round trip of its window, 2026-12-05: a line losing 1% in bursts carried 19% of its speed)
+            const bool lost = !old_pace() && f.ever_sent && f.sent + std::chrono::milliseconds(1) < p.rel.newest_had;
+            if (f.sacked || (f.ever_sent && now - f.sent < resend && !lost)) continue;
             const std::size_t bytes = f.data.size() + 32;
             if (cap && !cap_take(*cap, bytes, now)) { // (its own pace)
                 cap->held = true;
@@ -977,16 +1059,22 @@ struct Session::Impl {
             if constexpr (requires { p.resent; }) ++(f.ever_sent ? p.resent : p.sent);
             if (shared_cap == &uplink) ++(f.ever_sent ? uplink_resent : uplink_sent);
             Writer w = header(kReliable, session, me());
-            w.u32(p.rel.rx_next), write_sack(w, p.rel.sack_bits()), w.u8(1), w.u32(f.seq), w.u8(f.flags);
+            w.u32(p.rel.rx_next), write_sack(w, p.rel.sack_bits());
+            const uint32_t stamp = write_way(w, p.way);
+            w.u8(1), w.u32(f.seq), w.u8(f.flags);
             w.out.insert(w.out.end(), f.data.begin(), f.data.end());
             send_peer(p, w);
+            if constexpr (std::is_same_v<P, Peer>) p.line.on_sent(stamp, w.out.size());
             f.sent = now, f.ever_sent = true;
             sent_any = true;
         }
         if (p.rel.ack_due && !sent_any) {
             Writer w = header(kReliable, session, me());
-            w.u32(p.rel.rx_next), write_sack(w, p.rel.sack_bits()), w.u8(0);
+            w.u32(p.rel.rx_next), write_sack(w, p.rel.sack_bits());
+            const uint32_t stamp = write_way(w, p.way);
+            w.u8(0);
             send_peer(p, w);
+            if constexpr (std::is_same_v<P, Peer>) p.line.on_sent(stamp, w.out.size());
         }
         p.rel.ack_due = false;
         (void)seat;
@@ -999,6 +1087,7 @@ struct Session::Impl {
         const uint32_t held = p.their_time_at == Clock::time_point{} ? 0 :
             static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - p.their_time_at).count());
         w.u32(now_ms()), w.u32(p.their_time), w.u16(static_cast<uint16_t>(std::min<uint32_t>(held, 65535)));
+        const uint32_t stamp = write_way(w, p.way);
         w.u8(seats);
         for (uint8_t s = 0; s < seats; ++s)
             w.u64(history_waits() && !streams[s].known ? kNothingYet // (joined in progress: none before the state's frame)
@@ -1022,6 +1111,7 @@ struct Session::Impl {
         }
         w.out[count_at] = chunks;
         send_peer(p, w);
+        p.line.on_sent(stamp, w.out.size());
         p.inputs_sent = now;
         p.inputs_due = false;
     }
@@ -1057,6 +1147,7 @@ struct Session::Impl {
         const uint32_t held = v.their_time_at == Clock::time_point{} ? 0 :
             static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - v.their_time_at).count());
         w.u32(now_ms()), w.u32(v.their_time), w.u16(static_cast<uint16_t>(std::min<uint32_t>(held, 65535)));
+        write_way(w, v.way);
         w.u8(seats);
         for (uint8_t s = 0; s < seats; ++s) w.u64(watch_end(s));
         const std::size_t count_at = w.out.size();
@@ -1177,6 +1268,7 @@ struct Session::Impl {
         const uint32_t held = h.their_time_at == Clock::time_point{} ? 0 :
             static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - h.their_time_at).count());
         w.u32(now_ms()), w.u32(h.their_time), w.u16(static_cast<uint16_t>(std::min<uint32_t>(held, 65535)));
+        write_way(w, h.way);
         w.u8(seats);
         for (uint8_t s = 0; s < seats; ++s) w.u64(streams[s].next());
         w.u8(0);
@@ -1192,6 +1284,7 @@ struct Session::Impl {
         if (type == kReliable) {
             const uint32_t ack = r.u32();
             const Reliable::Sack sack = read_sack(r);
+            read_way(r, v.way);
             const uint8_t has = r.u8();
             if (!r.ok()) return;
             v.rel.acked(ack, sack);
@@ -1226,6 +1319,7 @@ struct Session::Impl {
             const uint32_t echo = r.u32();
             const uint16_t held = r.u16();
             if (r.ok() && echo) v.rtt = static_cast<int>(now_ms() - echo) - held;
+            read_way(r, v.way);
             const uint8_t n = r.u8();
             for (uint8_t s = 0; s < n && s < kMaxSeats && r.ok(); ++s) {
                 const uint64_t next = r.u64();
@@ -1409,6 +1503,7 @@ struct Session::Impl {
         if (type != kReliable) return;
         const uint32_t ack = r.u32();
         const Reliable::Sack sack = read_sack(r);
+        read_way(r, b.way);
         const uint8_t has = r.u8();
         if (!r.ok()) return;
         b.rel.acked(ack, sack);
@@ -1666,7 +1761,7 @@ struct Session::Impl {
     // A late joiner's (or our) inputs, held until the frames before them are in.
     void flush_pending() {
         Stream& st = streams[my_seat];
-        while (!pending_local.empty() && mine_from && st.known && st.next() >= *mine_from) {
+        while (!pending_local.empty() && mine_from && !postpone_pending && st.known && st.next() >= *mine_from) {
             const auto [frame, in] = *pending_local.begin();
             pending_local.erase(pending_local.begin());
             append_local(frame, in);
@@ -1710,6 +1805,7 @@ struct Session::Impl {
     void on_reliable(uint8_t from, Peer& p, Reader& r) {
         const uint32_t ack = r.u32();
         const Reliable::Sack sack = read_sack(r);
+        if (const auto echo = read_way(r, p.way)) p.line.on_echo(echo->first, echo->second, Clock::now());
         const uint8_t has = r.u8();
         if (!r.ok()) return;
         p.rel.acked(ack, sack);
@@ -2173,6 +2269,14 @@ struct Session::Impl {
             const bool inputs_end = r.u8() == 1 && r.ok(); // (its inputs end at that frame: Impl::parting_at)
             parting_end[from] = inputs_end;
             if (cb.parting) cb.parting(from, frame, inputs_end);
+            // (its inputs end there: its cabinet no player's from the next frame at once, as a step aside's (kAside), the
+            // authority making its inputs of none and sending them on as anyone's. They waited for its goodbye (set_idle,
+            // 20+ frames later): a spectator, given out frames only once every seat's are in, stood still ~0.5 s each time
+            // a player left (net-cases g16o, 2026-12-02: 534 ms, kWatchLag frames before the parting))
+            if (inputs_end && !cabinets[from].open) {
+                cabinets[from] = Seat{true, frame + 1, std::nullopt};
+                fill_open_to_mine();
+            }
             break;
         }
         case kBoard: { // (its own board's state, as we asked)
@@ -2265,6 +2369,45 @@ struct Session::Impl {
             taken(from, x);
             break;
         }
+        case kPostpone: { // (the authority) a player won't reach the frame its cabinet is ours from: later, or cancelled
+            const uint64_t old = r.u64(), asked = r.u64(), at = r.u64();
+            const double rate = r.u32() / 1000.0;
+            if (!r.ok() || from >= seats) break;
+            const uint64_t here = streams[my_seat].next();
+            Writer w;
+            w.u8(kRetaken), w.u8(from), w.u64(old);
+            // (only while the room is still well short of it (its inputs there not yet run anywhere: every machine within
+            // a few frames of us), else it plays from there, late, as before)
+            if (authority() != my_seat || !cabinets[from].until || *cabinets[from].until != old || here + kPostponeLead >= old) {
+                log("seat " + std::to_string(from + 1) + " asks its cabinet's frame " + std::to_string(old) + " moved; we're at " +
+                    std::to_string(here) + ": too near, not moved");
+                w.u64(old);
+                send_reliable(from, w.out);
+                break;
+            }
+            const double room = our_pace(), gain = rate - room;
+            const uint64_t ours = streams[from].next() + kTakeMargin;
+            uint64_t x = 0; // (0: cancelled, the seat its player's to take again once gaining: watching meanwhile)
+            if (asked && gain >= 0.05 * kMeetGame && here > at) {
+                const double seconds = static_cast<double>(here - at) / gain;
+                const uint64_t meet = std::max(asked, here + static_cast<uint64_t>((seconds * 1.5 + 1.0) * room));
+                if (meet <= ours + kTakeAheadMost)
+                    x = (std::max(meet, old + kSeatFrameEvery) + kSeatFrameEvery - 1) / kSeatFrameEvery * kSeatFrameEvery;
+            }
+            log("seat " + std::to_string(from + 1) + " won't reach its cabinet's frame " + std::to_string(old) + " (at " +
+                std::to_string(at) + ", " + std::to_string(rate / kMeetGame).substr(0, 4) + "x; we're at " + std::to_string(here) +
+                "): " + (x ? "from " + std::to_string(x) : std::string("not taken after all, watching")));
+            w.u64(x);
+            send_all(w.out);
+            retaken(from, old, x);
+            break;
+        }
+        case kRetaken: {
+            const uint8_t s = r.u8();
+            const uint64_t old = r.u64(), x = r.u64();
+            if (r.ok() && s < seats) retaken(s, old, x);
+            break;
+        }
         case kTaken: {
             const uint8_t s = r.u8();
             const uint64_t x = r.u64();
@@ -2333,8 +2476,10 @@ struct Session::Impl {
     void on_inputs(uint8_t from, Peer& p, Reader& r) {
         const uint32_t their_time = r.u32(), echo = r.u32();
         const uint16_t held = r.u16();
+        const auto sample = read_way(r, p.way);
         const uint8_t n = r.u8();
         if (!r.ok()) return;
+        if (sample) p.line.on_echo(sample->first, sample->second, Clock::now());
         p.their_time = their_time, p.their_time_at = Clock::now();
         if (echo) p.rtt = static_cast<int>(now_ms() - echo) - held;
         for (uint8_t s = 0; s < n && s < kMaxSeats; ++s) p.acks[s] = r.u64();
@@ -2392,6 +2537,12 @@ struct Session::Impl {
     // none from there, made by the authority: Seat), free to be taken again.
     void set_idle(uint8_t s, uint64_t frame) {
         if (peers[s].dropped) return;
+        // (its cabinet open already from an earlier frame (its parting's, kParting): from there still. The drop's frame is
+        // the furthest any machine has of its inputs, the authority's none since the parting among them: started again
+        // from there, the frames between the authority's last and it were never made, and a spectator stood 0.5 s
+        // (net-cases g16o, 2026-12-02: open from 5031, dropped "from 5063", made to 5055))
+        const Seat& was = cabinets[s];
+        if (parting_end[s] && was.open && !was.until && was.from <= frame) frame = was.from;
         peers[s].connected = false, peers[s].dropped = true;
         events::add(events::Kind::idle, 0xFF, s, frame);
         drops[s].suspected = true;
@@ -2461,6 +2612,39 @@ struct Session::Impl {
         }
         fill_open_to_mine();
         if (cb.taken) cb.taken(s, x);
+    }
+
+    // A seat's frame moved later (kRetaken: `old` the frame it had, `x` the new; x <= old: the move refused, too near):
+    // the authority fills its cabinet to x as an open one's, its player's inputs from x.
+    void retaken(uint8_t s, uint64_t old, uint64_t x) {
+        if (s == my_seat) postpone_pending = false;
+        if (x == 0 && cabinets[s].until && *cabinets[s].until == old) { // (cancelled: the seat a joiner's again, watching)
+            cabinets[s].until.reset();
+            log("seat " + std::to_string(s + 1) + "'s cabinet not taken after all (frame " + std::to_string(old) +
+                "): its player not gaining on the room, watching until their PC keeps up (the seat kept)");
+            if (s == my_seat) late = true, mine_from.reset(), take_wanted = false, take_cancelled = true;
+            fill_open_to_mine();
+            if (cb.untaken) cb.untaken(s);
+            return;
+        }
+        if (!cabinets[s].until || *cabinets[s].until != old || x <= old) {
+            if (s == my_seat) {
+                if (x <= old) log("our cabinet's frame not moved (the room too near it): ours from frame " + std::to_string(old));
+                flush_pending();
+            }
+            return;
+        }
+        cabinets[s].until = x;
+        events::add(events::Kind::taken, 0xFF, s, x);
+        log("seat " + std::to_string(s + 1) + "'s cabinet moved from frame " + std::to_string(old) + " to " + std::to_string(x) +
+            ": its player still catching up (the room plays on)");
+        if (s == my_seat) {
+            mine_from = x;
+            pending_local.erase(pending_local.begin(), pending_local.lower_bound(x)); // (not ours now: the authority's fills)
+            flush_pending();
+        }
+        fill_open_to_mine();
+        if (cb.taken) cb.taken(s, x); // (every machine: its hold and its copies as a seat taken from x)
     }
 
     // Stepped aside (step 7), our own inputs given to aside_after: from here a joiner of our own seat, as one joined in
@@ -2673,11 +2857,13 @@ struct Session::Impl {
             // both ways, as real ones are. Held one way only, the far player's inputs came the whole round trip late
             // while the room's timing plan (half a round trip each way, docs/room-timing.md) gave it half that: net-cases
             // g24o rolled back 372 times, 2026-11-28)
-            static const int in_ms = [] { const char* v = std::getenv("SPIKEOUT_TEST_LATENCY_IN"); return v ? std::atoi(v) : 0; }();
+            // (now the download of the simulated line, src/net/test_line.hpp, its speed and queue too)
             while (auto d = socket.receive()) {
                 ++datagrams_in, ++read;
-                if (in_ms > 0) held_in.push_back({Clock::now() + std::chrono::milliseconds(in_ms), std::move(*d)});
-                else received(*d);
+                if (line_down.any()) {
+                    if (const auto due = line_down.pass(d->data.size(), Clock::now())) held_in.push_back({*due, std::move(*d)});
+                } else
+                    received(*d);
                 if ((read & 31) == 0 && Clock::now() - read_from > std::chrono::milliseconds(10)) break;
             }
             while (!held_in.empty() && held_in.front().due <= Clock::now()) {
@@ -2773,7 +2959,9 @@ struct Session::Impl {
                 if ((p.inputs_due || inputs_pending(s, p)) && now - p.inputs_sent >= kInputResend) send_inputs(s, p);
                 else if (now - p.inputs_sent >= kKeepAlive) send_inputs(s, p);
                 pace(p, now);
-                pump_reliable(s, p, &p.pace, &uplink); // (its own pace, and the uplink's for every player together)
+                // (its own pace, and with the old pace the uplink's for every player together; each new pace sees our
+                // uplink's queue itself, in every player's delay)
+                pump_reliable(s, p, &p.pace, old_pace() ? &uplink : nullptr);
             }
             if (!is_host && !leaving) pump_spectators(now); // (a player's backups to spectators on one board: last)
             if (!is_host && !started && my_seat == kNoSeat && leaving) break;
@@ -2865,6 +3053,11 @@ std::vector<GameInfo> Discovery::poll() {
 // ---- Session ----
 
 Session::Session(Callbacks callbacks, uint64_t build) : impl_(std::make_unique<Impl>(*this, std::move(callbacks), build)) {}
+
+void Session::set_test_line(const TestLine& line) {
+    std::lock_guard guard(impl_->lock);
+    impl_->set_line(line);
+}
 
 Session::~Session() {
     leave();
@@ -3020,7 +3213,7 @@ void Session::local_input(uint64_t frame, const InputBytes& in) {
         return;
     }
     if (m.late && frame < *m.mine_from) return; // (not ours: none, as the others have it)
-    if (m.mine_from && (!m.streams[m.my_seat].known || m.streams[m.my_seat].next() < *m.mine_from)) {
+    if (m.mine_from && (m.postpone_pending || !m.streams[m.my_seat].known || m.streams[m.my_seat].next() < *m.mine_from)) {
         m.pending_local[frame] = in; // (the frames before it, none, still to come)
         return;
     }
@@ -3460,6 +3653,31 @@ void Session::take_seat(uint64_t at, uint64_t frame, double rate) {
     m.ask_take(now);
 }
 
+bool Session::postpone_seat(uint64_t at, uint64_t frame, double rate) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.late || !m.mine_from || m.postpone_pending || m.my_seat == kNoSeat) return false;
+    const uint8_t a = m.authority();
+    if (a == m.my_seat || a >= m.seats) return false;
+    m.postpone_pending = true;
+    Writer w;
+    w.u8(kPostpone), w.u64(*m.mine_from), w.u64(at), w.u64(frame), w.u32(static_cast<uint32_t>(std::max(0.0, rate) * 1000.0));
+    m.send_reliable(a, w.out);
+    m.log("our cabinet's frame " + std::to_string(*m.mine_from) + " out of reach: asked to move it" +
+          (at ? " to " + std::to_string(at) : std::string(" (not gaining: not taken after all)")));
+    return true;
+}
+
+bool Session::postpone_pending() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->postpone_pending;
+}
+
+bool Session::take_cancelled() {
+    std::lock_guard guard(impl_->lock);
+    return std::exchange(impl_->take_cancelled, false);
+}
+
 uint64_t Session::seat_from() const {
     std::lock_guard guard(impl_->lock);
     return impl_->late && impl_->mine_from ? *impl_->mine_from : 0;
@@ -3485,9 +3703,10 @@ bool Session::fills_inputs(uint8_t seat, uint64_t frame) const {
     return c.open && frame >= c.from && (!c.until || frame < *c.until); // (as fill_open has them)
 }
 
-void Session::feed_inputs(uint64_t frame) {
+void Session::feed_inputs(uint64_t frame, const std::function<void()>& first) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
+    if (first) first();
     if (!m.cb.input) return;
     for (uint8_t s = 0; s < m.seats; ++s) {
         const Stream& st = m.streams[s];
@@ -3677,7 +3896,8 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
         v.state = State::me, v.name = my_name, v.country = my_country, v.status = my_status;
     } else if (p.present && !p.dropped) {
         v.name = p.name, v.country = p.country, v.round_trip = p.rtt, v.status = p.status;
-        v.state = cab.open && !cab.until ? State::joining : State::playing;
+        // (a parting player's cabinet open from its last frame on (kParting) but still playing here until its goodbye)
+        v.state = cab.open && !cab.until && !parting_seen[s] ? State::joining : State::playing;
         if (p.reached)
             v.link = p.address.relayed               ? SeatView::Link::relay
                      : private_address(p.address.ip) ? SeatView::Link::lan
@@ -3707,7 +3927,8 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
 bool Session::joining(uint8_t seat) const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
-    return seat < kMaxSeats && seat != m.my_seat && m.peers[seat].present && m.cabinets[seat].open && !m.cabinets[seat].until;
+    return seat < kMaxSeats && seat != m.my_seat && m.peers[seat].present && m.cabinets[seat].open && !m.cabinets[seat].until &&
+           !m.parting_seen[seat]; // (a parting player's cabinet open early, kParting: leaving, not joining)
 }
 
 Session::JoinProgress Session::join_progress() const {

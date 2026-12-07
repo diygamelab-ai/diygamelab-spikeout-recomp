@@ -154,8 +154,6 @@ Tests: direct-connect tests in docs/direct-connect.md (to be listed here with th
   arrival cycle, kept in memory and written at exit to DIR/m<seat>.bin (writing at once slowed the run and hid faults).
 - `LONG_FRAME_LOG=1`: a frame in which a board's main loop made no pass (0x100004 not moved), with its mode and link step.
 - `OWN_2D_LOG=1`: a made cabinet's own 2D area (16 chunks' hashes) after its frame's tasks, and every real board's, by count.
-- `ONEBOARD_LOST_LOG=1` now also tells the flow's and tasks' own vblank waits and the world step's interrupt cycles.
-- `ONEBOARD_INNER_FRAMES=1`: side runs go through a set-up's own frames (vblank waits, the main loop's end, the 2D
-  picture queue's flush 0x8954), each a frame lost. Off: not proved.
+- `ONEBOARD_LOST_LOG=1` now also tells the world step's interrupt cycles.
 - `ONEBOARD_NO_OWN_MODE=1`: no shadow asked for a made cabinet whose own game mode leaves 7 (as before 2026-11-28).
 - net-cases.ps1: `-BusyCpu N` (the PC's CPU sampled through each case, shown as "CPU n%").

@@ -55,7 +55,7 @@
 namespace net {
 
 constexpr uint16_t kDiscoveryPort = 47326;
-constexpr uint8_t kProtocol = 13; // (13: the Widescreen HUD's marks in the states (a joiner's state another build's shape); 12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
+constexpr uint8_t kProtocol = 15; // (15: the Widescreen HUD's marks in the states (a joiner's state another build's shape; 13 on main, 15 once merged with 13-14); 14: every input and reliable datagram carries the sender's clock and the newest of the other's with its arrival (one-way delays: the pace kept in step with the line, net/pace.hpp); 13: a seat taken from a frame its catching-up player won't reach moved later or cancelled (kPostpone, kRetaken), the room never waiting for it; 12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
 constexpr std::size_t kMaxSeats = 4;
 constexpr std::chrono::milliseconds kDropAfter{3000};
 // A player in a game going on, heard nothing from for this long, is let go (its cabinet idle from the furthest of
@@ -127,6 +127,8 @@ struct StartInfo {
     bool internet = false;
 };
 
+struct TestLine; // (net/test_line.hpp)
+
 class Session {
 public:
     struct Callbacks {
@@ -150,6 +152,8 @@ public:
         std::function<void(const StartInfo&)> resync;
         // Seat `seat` is a player's from `frame` on (a cabinet taken).
         std::function<void(uint8_t seat, uint64_t frame)> taken;
+        // (a seat's take cancelled before its frame (kRetaken to 0): open, its player watching, as before it asked)
+        std::function<void(uint8_t seat)> untaken;
         // One board a PC: seat `seat` wants our own board's state at the end of `frame` (send_board), for its shadow
         // of it; and a seat's board's state, as we asked (want_board).
         std::function<void(uint8_t seat, uint64_t frame)> board_wanted;
@@ -175,6 +179,9 @@ public:
 
     explicit Session(Callbacks callbacks, uint64_t build);
     ~Session();
+    // Tests (tools/netbench.cpp): this session's own simulated line (src/net/test_line.hpp), in place of the
+    // environment's; before host() or join().
+    void set_test_line(const TestLine& line);
 
     // Offer a game of `seats` cabinets (2-4) as `name`; the host is seat 0.
     bool host(const std::string& name, uint8_t seats);
@@ -318,14 +325,26 @@ public:
     uint64_t seat_from() const;
     // Joined in progress: our cabinet asked for, the authority's answer not here yet.
     bool seat_pending() const;
+    // Our cabinet ours from seat_from(), which we won't reach before the room does (catching up slower than measured):
+    // asked of the authority (kPostpone) to move it to `at` (a new meeting, as take_seat's, with `frame` and `rate`), or,
+    // `at` 0 (not gaining on the room), not to hand it over after all: watching then, the seat kept, taken again by the
+    // usual rules (take_cancelled says so, once). Too near for the room (kPostponeLead): refused, ours from there as
+    // before. Our own inputs from seat_from() are held back until the answer. False: not asked (none to move, or one
+    // asked already).
+    bool postpone_seat(uint64_t at, uint64_t frame, double rate);
+    bool postpone_pending() const;
+    bool take_cancelled();
     // Seat `seat`'s inputs are in up to (not including) this frame.
     uint64_t inputs_known(uint8_t seat) const;
     // Whether this machine makes seat `seat`'s inputs of `frame` itself (its own; an empty cabinet's, as the
     // authority): never guessed (rollback's lazy snapshots don't wait for them).
     bool fills_inputs(uint8_t seat, uint64_t frame) const;
     // Every input from `frame` on, again through Callbacks::input (a
-    // machine running on from a state, its table made afresh).
-    void feed_inputs(uint64_t frame);
+    // machine running on from a state, its table made afresh). `first`, if given, runs before them under the same
+    // lock as the inputs coming in: the table cleared there, no input that comes meanwhile set before the older ones
+    // (a table starts at the first frame set: one come between a clear and the feed left every frame before it out for
+    // good, and the board waited for ever, net-cases -Players 4 g22e, 2026-12-03).
+    void feed_inputs(uint64_t frame, const std::function<void()>& first = {});
     bool running() const { return started_; }
     // Our cabinet ours: from the start, or (joined in progress) once taken.
     bool seated() const;

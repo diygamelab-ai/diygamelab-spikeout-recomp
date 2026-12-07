@@ -80,23 +80,25 @@ void TileSides::clear_layer(int layer) {
 
 void TileSides::copy(int layer) {
     if (layer < 0 || layer >= kLayers) return;
-    // The HUD's cells as shown: each row's pieces (marked cells, gaps of up to kHudGap columns within) moved
-    // whole to the side their middle is on; a piece about the screen's middle stays.
+    // The HUD's cells as shown: each row's pieces (one part's marked cells, gaps of up to kHudGap columns within;
+    // another part's cells don't join them) moved whole to the side their middle is on; a piece about the
+    // screen's middle stays.
     for (int row = 0; row < kRows; ++row) {
         const std::size_t at = static_cast<std::size_t>((layer * kRows + row) * kColumns);
         const uint8_t* pending = hud_pending_.data() + at;
         uint8_t* shown = hud_shown_.data() + at;
         std::fill_n(shown, kColumns, uint8_t{0});
-        for (int column = 0; column < kScreen;) {
-            if (!pending[column]) { ++column; continue; }
-            int end = column + 1; // (past the piece's last marked cell)
+        std::array<bool, kScreen> placed{};
+        for (int column = 0; column < kScreen; ++column) {
+            const uint8_t part = pending[column];
+            if (!part || placed[static_cast<std::size_t>(column)]) continue;
+            int end = column + 1; // (past the piece's last cell)
             for (int next = end; next < kScreen && next <= end + kHudGap; ++next)
-                if (pending[next]) end = next + 1;
+                if (pending[next] == part) end = next + 1;
             const int twice_middle = column + end; // (in half columns)
             const uint8_t way = std::abs(twice_middle - kScreen) < 2 * kHudMiddle ? 0 : twice_middle < kScreen ? kHudLeft : kHudRight;
             for (int c = column; c < end; ++c)
-                if (pending[c]) shown[c] = way;
-            column = end;
+                if (pending[c] == part) shown[c] = way, placed[static_cast<std::size_t>(c)] = true;
         }
     }
     for (int row = 0; row < kRows; ++row)

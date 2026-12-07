@@ -103,12 +103,14 @@ public:
     // a screen's text): set as the game draws, shown from its next copy of the
     // layer, as the tiles are. In save states (a panel drawn once, the credits,
     // would stay unmoved after a load until drawn again).
-    void hud_mark(int layer, int row, int column, bool hud) {
+    // `part`: which HUD part drew the cell (0: not the HUD's; the hooks' own numbers), so that two parts' texts side
+    // by side stay apart (the middle slot's HIT!! or CHARGE beside the hit's CHARGED ATTACK on the right).
+    void hud_mark(int layer, int row, int column, uint8_t part) {
         if (layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns)
-            hud_pending_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)] = hud ? 1 : 0;
+            hud_pending_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)] = part;
     }
     // Where a HUD cell goes, as shown: 0 nowhere (not the HUD's, or a piece about the screen's middle: the
-    // continue screen's PRESS START BUTTON), kHudLeft or kHudRight. Each row's pieces (the cells marked, with
+    // continue screen's PRESS START BUTTON), kHudLeft or kHudRight. Each row's pieces (one part's cells, with
     // gaps of up to kHudGap columns) go whole to the side their middle is on (the attract's (C)SEGA 1998 1999 starts
     // just left of the middle), unless within kHudMiddle columns of the screen's middle.
     static constexpr uint8_t kHudLeft = 1, kHudRight = 2;

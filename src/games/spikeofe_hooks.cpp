@@ -123,9 +123,21 @@ std::span<const uint8_t> hud_buffer(recomp::Context& c) {
 }
 // A cell drawn by `by` (the HUD part's return address, 0: not the HUD's; kHitPoints: a hit's points).
 constexpr uint32_t kHitPoints = 1;
+// The copyright line under the title and PRESS START BUTTON: the SEGA logo (its map's draw returning to 0x1A780),
+// (C)SEGA (0x1A7A8) and the years (0x1A7D0's characters); the logo to the right corner, the line with it.
+constexpr std::array<uint32_t, 3> kCopyrightReturns = {0x1A780, 0x1A7A8, 0x1A7D0};
+// The HUD part's number in the marks (TileSides::hud_mark: one part's cells form the pieces moved; the copyright
+// line's three one part, moved together): 0 none, 1 a hit's points, 2 the copyright line, 3 on kHudReturns'.
+uint8_t hud_part(uint32_t by) {
+    if (by == 0) return 0;
+    if (by == kHitPoints) return 1;
+    if (std::find(kCopyrightReturns.begin(), kCopyrightReturns.end(), by) != kCopyrightReturns.end()) return 2;
+    const auto at = std::find(kHudReturns.begin(), kHudReturns.end(), by);
+    return static_cast<uint8_t>(3 + (at - kHudReturns.begin())); // (one past them: a part not listed, never seen)
+}
 void set_hud(TileSides& sides, int layer, int row, int column, uint32_t by) {
     const bool hud = by != 0;
-    sides.hud_mark(layer, row, column, hud);
+    sides.hud_mark(layer, row, column, hud_part(by));
     if (hud && layer == kHudLayer && row >= 0 && row < TileSides::kRows && column >= 0 && column < TileSides::kColumns)
         sides.hud_watch.touched[static_cast<std::size_t>(row * TileSides::kColumns + column)] = 1;
 }
@@ -151,7 +163,7 @@ void hud_copied(recomp::Context& c) {
         // (the entry less its copied bit, bit 15: the buffer's big-endian halfword's first byte's top bit)
         const bool changed = (buffer[i] & 0x7F) != (w.seen[i] & 0x7F) || buffer[i + 1] != w.seen[i + 1];
         if (changed && !w.touched[cell])
-            sides.hud_mark(kHudLayer, static_cast<int>(cell / TileSides::kColumns), static_cast<int>(cell % TileSides::kColumns), false);
+            sides.hud_mark(kHudLayer, static_cast<int>(cell / TileSides::kColumns), static_cast<int>(cell % TileSides::kColumns), 0);
     }
     std::copy(buffer.begin(), buffer.end(), w.seen.begin());
     w.touched.fill(0);
@@ -166,9 +178,6 @@ void hud_part_start(recomp::Context& c) {
     sides.hud_watch.until = c.cpu.lr;
 }
 constexpr uint32_t kHitPointsStart = 0x29C28, kHitPointsEnd = 0x2A12C;
-// The copyright line under the title and PRESS START BUTTON: the SEGA logo (its map's draw returning to 0x1A780),
-// (C)SEGA (0x1A7A8) and the years (0x1A7D0's characters); the logo to the right corner, the line with it.
-constexpr std::array<uint32_t, 3> kCopyrightReturns = {0x1A780, 0x1A7A8, 0x1A7D0};
 uint32_t in_hud(const recomp::Context& c) { // (the HUD part drawing: set_hud's `by`)
     const std::size_t depth = std::min<std::size_t>(c.return_depth(), 4096);
     for (std::size_t i = depth; i-- > 0;) {

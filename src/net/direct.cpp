@@ -23,21 +23,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <timeapi.h>
 #endif
 
 namespace net {
 
-namespace {
-// The system's timer at 1 ms while a room is open (Windows' default step, 15.6 ms, would hold a datagram sent again,
-// or a test's held one, that long): the room's network thread waits in steps of a millisecond.
-struct FineTimer {
-#ifdef _WIN32
-    FineTimer() { timeBeginPeriod(1); }
-    ~FineTimer() { timeEndPeriod(1); }
-#endif
-};
-} // namespace
+// (FineTimer, net/udp.hpp: the system's timer at 1 ms while a room is open; Windows' default step, 15.6 ms, would hold a
+// datagram sent again, or a test's held one, that long)
 
 namespace {
 

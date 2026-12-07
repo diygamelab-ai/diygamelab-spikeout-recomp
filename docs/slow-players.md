@@ -168,6 +168,15 @@ window joining by code with SPIKEOUT_TEST_CATCHUP_MS=16, ~0.70x): watched, its n
 Every local suite, leaver-first, the spectator tests and the 7 window tests passed on step 4; the internet cases wait
 for December (Codespaces billing).
 
+A seat promise (2026-12-02, protocol 13; docs/netplay.md "Every case at 4 players"): the meeting frame is a promise made
+from a speed measured before, and a PC can then run slower (4 games on one PC: asked at 1.17x, ran at 0.68x; the room
+reached the frame and waited ~70 s). Each frame short of its seat, the player (a joiner, or one back from stepping
+aside) compares its own speed with the room's over 3 s (`SeatPromise`, net_frame.hpp, the window and gamerun); if the
+room will get there first it asks the authority to move the frame later (only while still 60 frames short), or, not
+gaining, to call the take off: the seat open again, the player watching as above, asking again by the same rules. So
+nobody waits for a promise that can't be kept. A take called off turns rollback's guessing off until caught up again,
+and the frame before the first guess is always kept (two faults found by it, in netplay.md).
+
 ### 5. Cheaper one-board joins
 
 Today a one-board joiner runs every board whole until its player is in (about 80 s through a join). Hand the other
@@ -421,6 +430,42 @@ Built (2026-11-26, as written; tests below):
     slow: stepped aside (29.8 ms, the room at 0.51x), the notice and the dimmed "WATCHING · THIS PC CAN'T KEEP UP ·
     YOUR SEAT IS KEPT", back once fast (the dim gone), the host's longest wait for inputs 58 ms, 0 differed.
   - A measure of 300 frames held the room 13 s before stepping aside (a slow PC runs them slowly): 5 s now.
+- The room while a slow PC decides (2026-12-05, net-cases g18o; kept as it is for now, the owner: "see how players
+  think"). From its slowing to its step aside (two 5 s measures, then told 35 frames ahead: in g18o frames 6000-6296,
+  ~13 s) the room runs at the slow PC's speed (~0.4x), and the others run at rollback's edge: time sync moves a frame
+  at most half a frame later, the slow PC needs ~1.6 frames more, so they guess its buttons ~13 frames ahead (the
+  12-frame window) and each wrong guess goes back that far. On one board with side runs that is ~20 ms a frame run
+  again: 150-300 ms stands, and at the continue screen's shadows (a wrong guess, a second, then the late states, one
+  after another with no frame shown) 0.52-0.56 s on the host and the other player. A player sees slow motion with
+  stands and the slow player's character jumping, then full speed once it watches. gamerun counted re-run frames as
+  shown until 2026-12-04 (each re-run cut into short gaps), so this was always so, not new.
+  Input delay can't help (a head start, used up in ~0.3 s by a PC 35 frames a second short). Offered, not built:
+  (1) stepping aside in ~1.5 s when clearly slow (its own work over 1.3x a frame, the room under 0.8x; the 5 s
+  measures for the borderline), the risk a false step aside at a 1.5 s slow spell; (2) time sync holding harder only
+  while a player's game is over 8 frames behind (transit and the plan's offsets already off), so the deciding
+  seconds are slow motion without the stands. net-cases judges an -Aside case's other machines' pauses inside the
+  held stretch (the slowing's first frame to the step aside) as notes, each gap from SPIKEOUT_STUTTER_LOG's lines;
+  after it, as every case.
+- Back only once it keeps up (2026-12-05, the internet case oneboard: one board a PC, no rollback, the UK host at 25.7 ms
+  a frame stepped aside, the others stood ~2 s for its board's state from 140 ms away, and in that stand it was
+  "caught up" (it was at the room's frame: the room had waited for it) and asked for its seat 46 frames later, as slow
+  as before. Kept going, it would step aside again every ~30 s, the others standing ~2 s each time). A watcher (stepped
+  aside, its take called off, or run on from a fresh state) now proves its pace first: `CatchUp::work`, each frame's
+  own work measured as SlowPlay measures it, over a measure of SlowPlay's length (5 s, at least 60 frames, one with a
+  10-frame spike let go) at most a frame's time a frame (stepping aside was over 1.05x of it); only then do "caught up"
+  and "gaining" ask for the seat. A PC still slow watches on (fresh states each 10 s behind), as step 4 meant. Found
+  with it: the ask in that case went out on the step aside's own frame, before the session had stepped aside, so it was
+  dropped and never sent again (the seat lost for the game); a proved pace takes 5 s, so it can't come that early now.
+  The window's joining screen also covered the game while watching (its "seating" stage is every watcher's, waiting
+  for no cabinet yet): the game is shown under the watching cover now, and the window logs the joining screen's
+  comings and goings. net-cases g37 (slowed 3000-6000 with a 1000 KB/s uplink, no rollback: the room stands for its
+  state) and every -Aside case: the seat back only once the slowing has ended.
+- A fast PC judged slow (2026-12-05, the internet case oneboard run again): this PC (i7-8700K) "took 22.7 ms a frame"
+  and stepped aside, while its whole process used 47 s of CPU in 83 s on every thread. On one board the other
+  cabinets' side runs wait for their players' buttons inside the frame's meetings (`held_wait_seconds`, ~5 ms a
+  frame for a 140 ms player without rollback), and that wait counted as this PC's work, for SlowPlay, Auto and frame
+  skip alike. Taken off now (gamerun and the window, the staying board only; the count atomic, read by other boards'
+  threads). Before the pace proof above it came back at once; with it, such a PC would have watched for good.
 
 ## Network effect
 

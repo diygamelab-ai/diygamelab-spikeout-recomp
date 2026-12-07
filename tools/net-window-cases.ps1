@@ -109,8 +109,11 @@ foreach ($case in $cases.Keys) {
         if ($covers.Count -and $covers[-1] -ne '(none)') { $why += "window: a cover left on at the end ($($covers[-1]))" }
     }
     foreach ($p in $c.want) { if (-not ($wl | Select-String $p -Quiet)) { $why += "window: no '$p'" } }
+    # (what must never happen, on every machine, the window too: tools/faults.hpp)
+    $why += @(& "$PSScriptRoot/faults-check.ps1" -Files (Get-ChildItem "$d\*.txt" | ForEach-Object FullName))
     foreach ($p in $c.hostwants) { if (-not ($h | Select-String $p -Quiet)) { $why += "host: no '$p'" } }
     if ($why) { "$case : FAILED"; $why | ForEach-Object { "    $_" }; $failed += $case } else { "$case : passed" }
 }
 if ($failed) { "FAILED: $($failed -join ', ')"; exit 1 }
 'all passed'
+exit 0 # (not the last process's exit code: a caller reading $LASTEXITCODE saw 1 after a pass, 2026-12-07)

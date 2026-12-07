@@ -151,7 +151,7 @@ See [netplay.md](netplay.md).
   - [ ] One board's rollback cost when it goes back often (a far player: steady 48-50; four players: 52-54).
   - [ ] Every net-cases scenario at 2, 3 and 4 players (now 2 at 2, 20 at 3, 11 at 4).
   - [ ] A far player's made packets differing at its records' character entries (corrected, in step).
-  - [ ] ONEBOARD_INNER_FRAMES (side runs through a set-up's own frames): unproven, off.
+  - [x] ONEBOARD_INNER_FRAMES (side runs through a set-up's own frames): unproven and never on; removed 2026-12-02.
   - [x] Fixed 2026-11-22: at a coin in a room of three or four on one board, every machine asks every other for its state; an answer named a backup held back from the asker (its last still on its way), so its shadow never loaded and the whole room stood still (78 s, 3 of 3 locally; reported as a 30 s freeze since 2026-11-11). Details in [netplay.md](netplay.md), "One board measured as played".
 - [x] **Release 6 (done 2026-11-15; the pill's colours to pick from a preview):** the room's difficulty, shown before joining and while playing: in the lobby's room details and join list, and in the network status's room line (`HOST NAME · ROOM CODE · HARD`), as a coloured pill (suggested: the easiest green, normal white/grey, harder orange, the hardest red; the colours picked from a preview). Linked play uses the master cabinet's setting, so only the host's is needed. Its EEPROM word: see `tools::ArcadeSettings` (tests/test_devices.cpp, "arcade settings"); the level names as the game's test menu says them. The lobby's new room field optional, so older builds still list and join
 

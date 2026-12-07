@@ -44,7 +44,13 @@ public:
         if (gap > kStutter * 1000.0 / recomp::FrameTiming::kRefreshHz) {
             ++stutters_, ++total_stutters_;
             static const bool each = std::getenv("SPIKEOUT_STUTTER_LOG") != nullptr; // (tests: every stutter, where)
-            if (each) std::printf("stutter: frame %llu, %.1f ms\n", static_cast<unsigned long long>(frame), gap);
+            if (each) { // (GAMERUN_NET_TIMES too: the wall clock's seconds within the hour, as the network lines)
+                static const bool timed = std::getenv("GAMERUN_NET_TIMES") != nullptr;
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                if (timed) std::printf("stutter: frame %llu, %.1f ms [at %.3f s]\n", static_cast<unsigned long long>(frame), gap,
+                                       static_cast<double>(ms % 3600000) / 1000.0);
+                else std::printf("stutter: frame %llu, %.1f ms\n", static_cast<unsigned long long>(frame), gap);
+            }
         }
         worst_ = std::max(worst_, gap), total_worst_ = std::max(total_worst_, gap);
         if (on_gap) on_gap(gap);

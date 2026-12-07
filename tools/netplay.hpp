@@ -158,6 +158,30 @@ private:
     bool seen_ = false;
 };
 
+// A spectator's pace, the window's pace() and gamerun --pace alike. Its inputs come as the players' own link brings
+// them (Session::deliver_watched gives a frame out once every seat's are in net::kWatchLag beyond it: the lag moves the
+// edge back, it doesn't smooth it), in bursts over a far link. Paced as a player, a frame late for them was caught up
+// at once, running at the edge again, and waited at the next burst: on one board over the internet ~220 ms pauses
+// every second or two and 1.2x runs between, 22 s of 28 slow (2026-12-03, tools/internet-tests.sh spectator-window-one;
+// as old as one-board spectators). Now a frame late (its inputs waited for, or this PC slow) moves the schedule that
+// much later, kept as lag: after a few, the bursts come in time. More than kSpare frames in hand (their inputs in
+// beyond it): a fiftieth of a frame sooner each frame, until back to that (the lag bounded, ~1 s over kWatchLag).
+struct WatchPace {
+    static constexpr uint64_t kSpare = 60;
+    // The frames past `frame` whose inputs every board has here.
+    static uint64_t spare(const InputTable& inputs, std::size_t boards, uint64_t frame) {
+        uint64_t least = ~0ull;
+        for (std::size_t b = 0; b < boards && b < inputs.boards(); ++b) least = std::min(least, inputs.next(b));
+        return least != ~0ull && least > frame + 1 ? least - frame - 1 : 0;
+    }
+    // How far to move the schedule (seconds; positive: later), this frame `late_s` late against it (negative: early).
+    static double shift(double late_s, uint64_t spare) {
+        if (late_s > 0) return late_s;
+        if (spare > kSpare) return -0.02 / recomp::FrameTiming::kRefreshHz;
+        return 0;
+    }
+};
+
 class NetPlay {
 public:
     NetPlay(InputTable& table, uint64_t build, std::function<void(const std::string&)> log)
@@ -223,6 +247,13 @@ public:
             seat_taken_at_[seat] = frame;
             keeper_.expect_base(seat, frame); // (its board run whole here as it joined: our copy from it; not our own: JoinBases)
             if (seat < absent_.size()) absent_[seat] = false;
+        };
+        cb.untaken = [this](uint8_t seat) { // (its take cancelled: open again, held as before it was taken, its player watching)
+            table_.hold_until(seat, ~0ull);
+            keeper_.hold_until(seat, ~0ull);
+            std::lock_guard guard(lock_);
+            seat_taken_at_.erase(seat);
+            keeper_.expect_base(seat, ~0ull);
         };
         cb.state_wanted = [this] { state_wanted_ = true; };
         cb.resync = [this](const net::StartInfo& info) {
@@ -429,7 +460,15 @@ public:
                             if (stop.stop_requested()) return;
                             b = std::move(backups_out_.front());
                             backups_out_.pop_front();
+                            ++backup_in_hand_;
                         }
+                        struct InHand { // (handed to the session, or dropped: no longer in hand, whichever way this turn ends)
+                            NetPlay& n;
+                            ~InHand() {
+                                std::lock_guard g(n.backup_lock_);
+                                --n.backup_in_hand_;
+                            }
+                        } in_hand{*this};
                         if (b.whole_state) { // (send_state_later: every board's, to the players and spectators asking)
                             const auto started = std::chrono::steady_clock::now();
                             b.raw = b.make();
@@ -481,6 +520,12 @@ public:
                 });
         }
         backup_queued_.notify_all();
+    }
+    // Anything still with the backup sender (queued, or taken and not yet handed to the session): a leaving player waits
+    // for it, then for the session's own sending, before its goodbye (its state sent as its backup: one_board_state_by_backup)
+    bool backups_sending() {
+        std::lock_guard guard(backup_lock_);
+        return !backups_out_.empty() || backup_in_hand_ > 0;
     }
     // One board a PC: a board's state for other machines' shadows, sent after the backups queued before it (from
     // their thread: it may say "my backup of this frame", which must come first).
@@ -558,10 +603,31 @@ public:
     // The frame to ask seat `seat`'s machine for its board's state at, at least `frame`: kAskMargin past where it said it
     // was when last told "too late" (it goes on meanwhile: the answer's way back and the next request's way there).
     static constexpr uint64_t kAskMargin = 20;
+    // And past where its machine is now, as its datagrams say (its own input frame, half the round trip and their age
+    // added, its delay off: its game's frame, which its "too late" goes by): a machine far behind the room (catching up
+    // after a step aside, a slow spectator) asked for frames its answerers had passed, told "too late" one round trip at
+    // a time, ~20 frames past each answer, and missed the frame its seat was taken from: the room waited ~70 s for it
+    // (net-cases -Players 4 g22jo, 2026-12-02)
     uint64_t ask_at(uint8_t seat, uint64_t frame) {
+        uint64_t at = frame;
+        {
+            const auto t = session_->timing();
+            constexpr double kFrameMs = 1000.0 / recomp::FrameTiming::kRefreshHz;
+            if (seat < t.size() && t[seat].own != 0 && t[seat].own_age_ms >= 0 && t[seat].quiet_ms >= 0 && t[seat].quiet_ms <= 1000) {
+                const double transit = t[seat].rtt > 0 ? t[seat].rtt / 2.0 : 0.0;
+                const double game = static_cast<double>(t[seat].own) + (transit + t[seat].own_age_ms) / kFrameMs -
+                                    (t[seat].delay > 0 ? t[seat].delay : 0);
+                if (game > 0) at = std::max(at, static_cast<uint64_t>(game + 0.5) + kAskMargin);
+            } else if (const auto room = room_frame(seat)) {
+                // (nothing heard from that machine itself (a spectator talks to the host alone): the room's frame, the
+                // furthest player's: the same g16o, the spectator 2 s behind asking two players for a frame they had
+                // passed, standing 129 s for states that never came)
+                at = std::max(at, room->game + kAskMargin);
+            }
+        }
         std::lock_guard guard(lock_);
         const auto h = late_hint_.find(seat);
-        return h == late_hint_.end() ? frame : std::max(frame, h->second + kAskMargin);
+        return h == late_hint_.end() ? at : std::max(at, h->second + kAskMargin);
     }
     // One board here (rollback): the first frame to be run again for a shadow's state still to come late
     // (one_board::Game::late_rerun_from), asked without this one's lock held (the game's lock is held when it asks
@@ -682,7 +748,12 @@ public:
     enum class OwnBase : uint8_t { none, waiting, taken, whole };
     std::atomic<OwnBase> own_base{OwnBase::none};
     // (once: this machine, joined in progress, sets its copies of the others expected: net_frame::JoinBases)
-    bool first_join_bases() { return !join_bases_set_.exchange(true); }
+    // (and again whenever our seat's frame changes (SeatPromise: moved later, or the take called off and taken again
+    // from another): our copies of the others expected at that frame, not the first one. Set once, a joiner whose take
+    // was called off at 7,104 and taken again from 5,568 waited for copies at 7,104, a late shadow's load standing on
+    // them, net-cases g11o at 4 players, 2026-12-05. The others' side: cb.taken / cb.untaken, each take its frame)
+    bool join_bases_for(uint64_t from) { return join_bases_from_.exchange(from) != from; }
+    bool join_bases_unset() const { return join_bases_from_.load() == 0; }
     void forget_seat_taken(uint8_t seat) {
         std::lock_guard guard(lock_);
         seat_taken_at_.erase(seat);
@@ -709,7 +780,14 @@ public:
                 return copy;
             }
         }
-        for (int k = 0; k < 5000; ++k) {
+        // (that backup came just before its note, on the same channel (cb.board): its copy here is at that frame now,
+        // or can't be (changes from one this machine never had: its whole is asked for), unless a base is still to come
+        // from this machine's own run (Keeper::expect_base: the backups held meanwhile go on it then). Only that is
+        // waited for, 5 s at most by the clock. Was: always, 5,000 sleeps of 1 ms, ~15.6 ms each on Windows: a joiner
+        // without a copy of that seat stood 78 s at a shadow's late load, the room with it, net-cases g11o at 4
+        // players, 2026-12-05)
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+             keeper_.expecting(seat) && std::chrono::steady_clock::now() < until;) {
             const auto f = keeper_.frame(seat);
             if (f && *f >= frame) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -861,7 +939,7 @@ private:
     std::vector<std::pair<uint8_t, uint64_t>> gone_;
     std::vector<uint8_t> taken_, whole_wanted_, backup_missing_;
     std::map<uint8_t, uint64_t> seat_taken_at_; // (cb.taken: each seat's frame, taken in progress)
-    std::atomic<bool> join_bases_set_{false};
+    std::atomic<uint64_t> join_bases_from_{0}; // (join_bases_for: the seat frame our copies' bases are expected at)
     std::map<uint8_t, std::map<uint64_t, std::pair<uint64_t, uint64_t>>> counts_at_; // (note_counts)
     std::array<bool, net::kMaxSeats> absent_{}; // (by seat: its player gone, nobody's since)
     std::map<std::pair<uint8_t, uint64_t>, std::vector<uint8_t>> boards_; // (seat, frame): a board's state, compressed
@@ -883,6 +961,7 @@ private:
     std::condition_variable_any backup_queued_;
     std::deque<BackupOut> backups_out_;
     std::map<uint8_t, int> backups_packing_; // (by seat: backups queued here, not handed to the session yet)
+    int backup_in_hand_ = 0;                 // (the sender: one taken from the queue, not handed to the session yet: backups_sending)
     std::jthread backup_sender_;
 };
 

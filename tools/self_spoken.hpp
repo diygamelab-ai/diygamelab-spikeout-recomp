@@ -52,6 +52,23 @@ inline bool out_of_team(std::span<const uint8_t> ram, uint32_t n) {
 }
 inline bool out_of_team(m3::Bus& viewer, uint32_t n) { return out_of_team(viewer.ram(), n); }
 
+// Node `n`'s own board (`ram`): whether the other cabinets have it out of their teams. In for them only with its bit in
+// its sync or its team beside another node's: a handshake both ways. Its own sync bit alone is a joining back that the
+// others haven't taken (yet, or ever: a continue nobody linked, net-cases g28o 2026-12-07: sync 20000002 from 6061 to its
+// game over at 8570, every other board having it out all along). out_of_team said in there: its packets went only once
+// settled, the others speaking for it waited on them (each its own inputs first: ~2 s at a switch, a fault after).
+inline bool out_to_others(std::span<const uint8_t> ram, uint32_t n) {
+    const uint32_t count = ram[kNodeCount];
+    if (n >= count) return false;
+    if (count < 2) return out_of_team(ram, n); // (no other node: nobody to have it out)
+    const uint32_t bit = 0x80000000u >> n;
+    uint32_t others = 0;
+    for (uint32_t i = 0; i < count && i < 32; ++i)
+        if (i != n) others |= 0x80000000u >> i;
+    const uint32_t sync = be32(ram, kSyncFlag), team = be32(ram, kTeamMask);
+    return !(((sync & bit) && (sync & others)) || ((team & bit) && (team & others)));
+}
+
 // Where a board keeps node `n`'s records (its copy's record, its received part's four): the ranges never read while
 // the node is out, [from, to) in RAM. None if its node table doesn't point at a copy.
 inline std::vector<std::pair<uint32_t, uint32_t>> unread(std::span<const uint8_t> ram, uint32_t n) {
