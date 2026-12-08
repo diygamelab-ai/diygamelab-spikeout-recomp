@@ -619,7 +619,10 @@ void Menu::build() {
             picture = src.empty() ? "<div class=\"thumb none\"></div>" : "<img class=\"thumb\" src=\"" + escape(src) + "\"/>";
         }
         if (it.button) { // (a button: a pill in the middle, its label only)
+            // (a long label, "WAITING FOR <a 12-letter name> TO BE READY", in a smaller font: the pill's width holds ~34
+            // capitals at its own size)
             rml += "<div class=\"row btn" + std::string(it.button_on ? " on" : "") + (it.dim ? " dim" : "") + (it.info ? " info" : "") +
+                   (it.label.size() > 28 ? " long" : "") +
                    (static_cast<int>(i) == selected_ ? " selected" : "") + "\" id=\"r" + std::to_string(i) + "\"><span class=\"label\">" +
                    escape(it.label) + "</span></div>";
             continue;

@@ -6168,8 +6168,11 @@ int main(int argc, char** argv) {
             if (host) {
                 std::string why;
                 const bool can = direct_room->can_start(&why);
-                ui::MenuItem start_button{can ? "START" : "START  \xC2\xB7  " + upper(why),
-                                          can ? "Every cabinet from power-on together." : "Once everyone is ready, every cabinet starts from power-on together.",
+                // (the reason it can't start yet is the Status row's and the description's: on the button it ran past
+                // its pill, "START · ALEX AND SAM CAN'T CONNECT DIRECTLY")
+                ui::MenuItem start_button{"START",
+                                          can ? "Every cabinet from power-on together."
+                                              : "Not yet: " + why + ". Once everyone is ready, every cabinet starts from power-on together.",
                                           {}, {}, [&, upper] {
                                               std::string not_yet;
                                               if (!direct_room) return;
