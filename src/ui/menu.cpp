@@ -1252,10 +1252,14 @@ void Menu::set_play_hud(bool visible, int extend, const HudPlayer& player) {
 
 void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t width, uint32_t height,
                           std::span<const HudViewport> views, std::string_view version) {
-    (void)version;
     if (!impl_->hud_doc) return;
     std::string markup;
     const auto px = [](float v) { return std::to_string(std::lround(v)) + "px"; };
+    if (!views.empty() && views.front().seat >= 0 && !version.empty()) {
+        const float scale = static_cast<float>(height) / 720.0f;
+        markup += "<div class='hud-text' style='right:" + px(12 * scale) + ";bottom:" + px(8 * scale) +
+                  ";font-size:" + px(12 * scale) + ";'>Test Version - " + escape(std::string(version)) + "</div>";
+    }
     for (const auto& view : views) {
         const float sx = static_cast<float>(view.width) / 496.0f, sy = static_cast<float>(view.height) / 384.0f;
         const auto position = [&](float x, float y) {
@@ -1271,14 +1275,26 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             markup += std::string("<img class='hud-img' src='") + source + "' style='" + position(x, y) +
                       "width:" + px(size * sx) + ";height:" + px(size * sy) + ";'/>";
         };
-        if (!view.player.name.empty()) {
+        const bool broadcast = view.seat >= 0;
+        if (broadcast || !view.player.name.empty()) {
+            const float mic_x = broadcast ? 41.0f : 16.0f;
+            const float mic_y = broadcast ? 107.0f : 73.0f;
             const auto length = static_cast<float>(view.player.name.size());
-            label(view.player.name, 2, 56, std::min(12.0f, 86.0f / length), view.player.local,
-                  "width:" + px(46 * sx) + ";text-align:center;");
-            if (view.player.speaking) image("mic-speaking.png", 16, 73, 18);
+            if (broadcast) {
+                markup += "<div style='position:absolute;" + position(8, 105) +
+                          "width:" + px(54 * sx) + ";height:" + px(22 * sy) +
+                          ";border-radius:" + px(4 * sy) + ";background-color:#181721d0;'/>";
+                label(std::to_string(view.seat + 1) + "P", 13, 106, 16, false);
+                if (!view.player.name.empty())
+                    label(view.player.name, 68, 108, std::min(12.0f, 228.0f / length), view.player.local);
+            } else {
+                label(view.player.name, 2, 56, std::min(12.0f, 86.0f / length), view.player.local,
+                      "width:" + px(46 * sx) + ";text-align:center;");
+            }
+            if (view.player.speaking) image("mic-speaking.png", mic_x, mic_y, 18);
             else if (view.player.voice_visible) {
                 const std::string colour = view.player.voice_armed ? "#ffd34a" : "#aab1bc";
-                markup += "<div style='position:absolute;" + position(16, 73) + "'>";
+                markup += "<div style='position:absolute;" + position(mic_x, mic_y) + "'>";
                 const auto part = [&](float x, float y, float w, float h, std::string style) {
                     markup += "<span style='position:absolute;left:" + px(x * sx) + ";top:" + px(y * sy) +
                               ";width:" + px(w * sx) + ";height:" + px(h * sy) + ";" + style + "'/>";
@@ -1293,7 +1309,7 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             }
             // Reserve the microphone's space even when it is not currently speaking.
             // Draw each line through the same escaped HUD text path as the player name.
-            std::string_view remaining = view.player.voice_status;
+            std::string_view remaining = broadcast ? std::string_view{} : view.player.voice_status;
             for (int line = 0; !remaining.empty() && line < 3; ++line) {
                 const auto end = remaining.find('\n');
                 const auto text = remaining.substr(0, end);

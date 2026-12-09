@@ -17,6 +17,7 @@ struct HudPlayer {
 struct HudViewport {
     int x = 0, y = 0, width = 0, height = 0;
     HudPlayer player;
+    int seat = -1; // Broadcast viewport, with its own seat label.
 };
 
 struct HudPixel {

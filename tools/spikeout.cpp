@@ -117,6 +117,7 @@
 #include "bot_presses.hpp" // (tests: SPIKEOUT_TEST_BOT)
 #include "speed_report.hpp"
 #include "settings.hpp"
+#include "live_stream.hpp"
 #include "controller_pairing.hpp"
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
 #include "bot_processes.hpp"
@@ -336,6 +337,7 @@ struct Screen {
 
 // What the window and the game threads share.
 struct Shared {
+    tools::LiveStream live;
     std::mutex lock;
     std::array<Screen, kMaxBoards> screens;
     std::size_t boards = 1;
@@ -845,8 +847,8 @@ SDL_AudioDeviceID audio_device(const std::string& name) {
 
 class Sound {
 public:
-    Sound(const m3::RomSet& roms, int sound_volume, int music_volume, const SpeakerSetup& speakers)
-        : roms_(roms), sound_volume_(sound_volume), music_volume_(music_volume), board_(fresh_board()) {
+    Sound(const m3::RomSet& roms, int sound_volume, int music_volume, const SpeakerSetup& speakers, tools::LiveStream& live)
+        : live_(live), roms_(roms), sound_volume_(sound_volume), music_volume_(music_volume), board_(fresh_board()) {
         open(speakers);
     }
 
@@ -982,6 +984,7 @@ private:
             done = until;
         }
         played_ += frames;
+        live_.audio(buffer_, rendered);
         if (mode_ != 2) {
             SDL_PutAudioStreamData(stream, buffer_.data(), static_cast<int>(frames * 2 * static_cast<std::size_t>(channels)));
             return;
@@ -1012,6 +1015,7 @@ private:
         return board;
     }
 
+    tools::LiveStream& live_;
     const m3::RomSet& roms_;
     int sound_volume_, music_volume_;
     std::unique_ptr<m3::SoundBoard> board_;
@@ -1227,6 +1231,13 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     tools::net_frame::SlowPlay slow_play; // (step 7: too slow for the room in play: stepping aside)
     bool paced_known = false, skip_this = false;
     double draw_ms = 0; // (frame skip: this frame's drawing, the wall clock: the 2D lines, the GPU frame built)
+    tools::LiveControlHistory live_input;
+    tools::LiveControls live_controls;
+    bool live_picture = false;
+    std::vector<uint32_t> live_pixels;
+    const auto live_views = [&] {
+        return (networked || ring != nullptr) && shared.one_board_frame == ~0ull ? shared.boards : std::size_t{1};
+    };
     timing.on_display_line = [&](uint32_t line) {
         if (line == 0 && shared.spectating && shared.watched != shown) { // (a spectator's view changed: from this frame)
             shown = shared.watched;
@@ -1234,7 +1245,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             came_into_view = now && !pictured;
             pictured = now;
         }
-        if (pictured && !(shared.catching_up && !shared.watching) && !shared.to_seat && !skip_this && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
+        if (line == 0) {
+            const uint64_t frame = timing.frames() + 1;
+            const bool capturing = shared.live.running() && (live_views() > 1 || index == shown);
+            live_picture = capturing && tools::LiveStream::sample(frame);
+            if (capturing) live_controls = live_input.sample(frame, bus.inputs.controls);
+        }
+        if (((pictured && !skip_this) || live_picture) && !(shared.catching_up && !shared.watching) &&
+            !shared.to_seat && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
             const auto drawing = clock::now();
             if (line == 0) tilegen.begin_frame();
             tilegen.draw_line(bus, static_cast<int>(line));
@@ -1571,6 +1589,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 run_ms = input_ms = frame_ms = end_ms = 0;
             }
         }
+        const bool live_drawn = live_picture && !unseen && shared.live.running();
+        if (live_drawn) {
+            real3d.set_quads(shared.quads);
+            real3d.render(bus.real3d());
+            live_pixels.resize(kWidth * kHeight);
+            tilegen.composite(live_pixels, real3d.image());
+            shared.live.picture(index, timing.frames(), live_pixels, live_views(), live_controls);
+        }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)
         if (unseen) {
             textures_whole = true; // (texture RAM put back as it was: the GPU takes it afresh)
@@ -1615,8 +1641,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             out.frame_number = timing.frames();
         } else {
             const auto drawing = clock::now();
-            real3d.set_quads(shared.quads);
-            real3d.render(bus.real3d());
+            if (!live_drawn) {
+                real3d.set_quads(shared.quads);
+                real3d.render(bus.real3d());
+            }
             tilegen.composite(screen, real3d.image());
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)
@@ -3076,6 +3104,8 @@ int main(int argc, char** argv) {
     bool net_rollback_forced = false; // (--net-rollback given: not chosen by itself)
     int cli_net_delay = -1;           // --net-delay N: the input delay forced (tests; -1: Auto)
     uint64_t max_frames = 0;
+    int live_test_port = 0;
+    bool live_test_inputs = false;
     bool mute = false, cli_quads = false, cli_smooth = false, cli_smooth_log = false, midi_burst = false, dma_instant = false, use_gpu = true, cli_soft_3d = false, fifo = false,
          sleep_pacing = false, list_audio = false;
     std::size_t boards = 1;
@@ -3117,6 +3147,13 @@ int main(int argc, char** argv) {
         else if (arg == "--smooth-log") cli_smooth = cli_smooth_log = true;
         else if (arg == "--midi-burst") midi_burst = true;
         else if (arg == "--dma-instant") dma_instant = true;
+        else if (arg == "--test-live-port" && i + 1 < argc) {
+            const std::string_view port = argv[++i];
+            const auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), live_test_port);
+            if (error != std::errc{} || end != port.data() + port.size() || live_test_port < 1 || live_test_port > 65535)
+                return 1;
+        }
+        else if (arg == "--test-live-inputs") live_test_inputs = true;
         else if (arg == "--mute") mute = true;
         else if (arg == "--no-gpu") use_gpu = false;
         else if (arg == "--soft-3d") cli_soft_3d = true;
@@ -3129,6 +3166,10 @@ int main(int argc, char** argv) {
         else if ((arg == "--updated-from" || arg == "--update-failed" || arg == "--update-why" || arg == "--went-back-from") && i + 1 < argc)
             ++i; // (read above)
         else if (!dir) dir = argv[i];
+    }
+    if (live_test_inputs && (!live_test_port || !max_frames)) {
+        std::fprintf(stderr, "spikeout: --test-live-inputs needs --test-live-port and --frames\n");
+        return 1;
     }
     if (list_audio) { // the sound outputs, with the channels each has (front and rear apart need 4)
         if (!SDL_Init(SDL_INIT_AUDIO)) return 1;
@@ -3288,6 +3329,9 @@ int main(int argc, char** argv) {
     // The settings, and the command line over them.
     const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
+    const auto live_settings = tools::LiveSettings::read(utf8_path(data_folder + "youtube-live.ini"));
+    const std::string live_destination = live_test_port
+        ? "rtmp://127.0.0.1:" + std::to_string(live_test_port) + "/live/spikeout" : live_settings.destination();
     // Whether a newer version is out (GitHub's release list, on its own thread; the menu says so). Not for builds that
     // aren't releases ("-dev"); SPIKEOUT_UPDATE_AS=VERSION: as if this were that version (tests).
     std::string version = net::kVersion;
@@ -3648,7 +3692,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Sound> sound;
     auto speaker_setup = [&] { return SpeakerSetup{settings.speakers, settings.front_output, settings.rear_output}; };
     start_step("setting up the sound");
-    if (!mute) sound = std::make_unique<Sound>(roms, effects_volume(settings), music_volume(settings), speaker_setup());
+    if (!mute) sound = std::make_unique<Sound>(roms, effects_volume(settings), music_volume(settings), speaker_setup(), shared.live);
     shared.sound = sound.get();
 
 #ifdef SPIKEOUT_GPU
@@ -3944,6 +3988,8 @@ int main(int argc, char** argv) {
         if (shared.direct) shared.direct->stop(); // (direct connect: a board waiting for the others' link data)
         for (tools::GameThread& g : games) g.join();
         games.clear();
+        shared.live.reset_pictures();
+        shared.live.clear_room_voice();
     };
     // The boards' EEPROM and backup RAM from the last run (not for test runs).
     shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
@@ -7078,6 +7124,25 @@ int main(int argc, char** argv) {
         p.items.push_back({"Player account", "Player account service provided by DIY Game Lab. Sign in, sign up and choose name visibility. Your account name is fixed.", {}, {}, [&] { player_social.command("state");menu.push(player_account_page()); }});
         p.items.push_back({"Friends", "Friends service provided by DIY Game Lab. Add friends by fixed account name, view recently played players and manage online notifications.", {}, {}, [&] { player_social.command("state");menu.push(friends_page()); }});
         p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
+        p.items.push_back({"Live stream", "Broadcast the player views, game sound and enabled room voice via FFmpeg.",
+                           [&] {
+                               using State = tools::LiveStream::State;
+                               if (live_destination.empty()) return std::string("Configure youtube-live.ini");
+                               switch (shared.live.state()) {
+                               case State::connecting: return std::string("Connecting");
+                               case State::streaming: return std::string("Live");
+                               case State::stopping: return std::string("Stopping");
+                               case State::failed: return std::string("Failed");
+                               case State::idle: return std::string("Off");
+                               }
+                               return std::string{};
+                           }, {}, [&] {
+                               if (shared.live.running()) shared.live.stop();
+                               else if (!live_destination.empty()) {
+                                   shared.live.start(live_destination, live_settings.quality);
+                                   menu.close();
+                               }
+                           }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
             p.items.push_back({"Game", "Reset, the arcade's test menu, a service credit.", {}, {}, [&] { menu.push(game_page()); }});
@@ -7790,7 +7855,25 @@ int main(int argc, char** argv) {
                 voice_output_name = name;
                 voice_output = audio_device(name);
             }
-            room_voice->voice.update(*voice_session, enabled, talk && !testing_voice, voice_output, settings.voice_volume);
+            tools::VoiceChat::PcmSink live_voice;
+            if (shared.live.running() && enabled) {
+                live_voice = [&](std::size_t seat, const auto& pcm) {
+                    if (seat == net::kMaxSeats)
+                        shared.live.microphone(pcm, tools::VoiceMicrophone::signal_level(pcm));
+                    else
+                        shared.live.voice(seat, pcm);
+                };
+            }
+            room_voice->voice.update(*voice_session, enabled, talk && !testing_voice, voice_output, settings.voice_volume, live_voice);
+        }
+        if (shared.live.running() && (!room_voice || !settings.voice_chat || mute))
+            shared.live.clear_room_voice();
+        if (live_test_port && shown_number[0] >= 120) {
+            static bool started = false;
+            if (!started) {
+                started = true;
+                shared.live.start(live_destination, live_settings.quality);
+            }
         }
 #ifdef SPIKEOUT_GPU
         static auto hud_refresh_at = now;
@@ -7860,9 +7943,56 @@ int main(int argc, char** argv) {
                 show_voice(player, direct_link.local_seat);
             }
             menu.set_play_hud(network_playing || direct_running, shared.gpu_3d ? shared.extend.load() : 0, players[shown_seat]);
+            static std::array<ui::HudPlayer, net::kMaxSeats> last_players;
+            static std::size_t last_views = 0, last_shown = 0;
+            if (shared.live.running() && menu_ready) {
+                const auto size = tools::LiveStream::output(live_settings.quality);
+                const std::size_t views = !direct_running && shared.one_board_frame == ~0ull ? shared.boards : 1;
+                if (views != last_views || shown_seat != last_shown || players != last_players) {
+                    std::array<ui::HudViewport, net::kMaxSeats> layout{};
+                    for (std::size_t tile = 0; tile < views; ++tile) {
+                        const auto rect = tools::LiveStream::viewport(size, views, tile);
+                        const auto seat = views == 1 ? shown_seat : tile;
+                        layout[tile] = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat)};
+                        if (direct_running) layout[tile].seat = static_cast<int>(direct_link.local_seat);
+                    }
+                    std::vector<ui::HudPixel> pixels;
+                    if (menu.capture_play_hud(size.width, size.height, {layout.data(), views}, net::kVersion, pixels)) {
+                        shared.live.set_hud(std::move(pixels));
+                        last_players = players;
+                        last_views = views;
+                        last_shown = shown_seat;
+                    }
+                }
+            } else {
+                last_views = 0;
+            }
         }
 #endif
-        read_inputs(shared, focus, settings, gameplay_pads(), now < test_until, now < service_until, waiting_for_pad);
+        if (live_test_inputs && !netgame && !direct_running) {
+            // Feed the real local cabinet inputs during the bounded loopback test.
+            constexpr uint8_t directions[] = {0xa0, 0x40, 0x50, 0x80};
+            for (std::size_t seat = 0; seat < boards; ++seat) {
+                const auto frame = shown_number[seat];
+                Screen::InputBytes input;
+                if (frame >= 720 && frame < 2000) {
+                    const auto phase = frame % 116;
+                    if (phase < 12) input.bank0 &= ~0x01u; // coin
+                    if (phase >= 26 && phase < 40) input.bank0 &= ~0x10u; // start
+                    if (phase >= 54 && phase < 66) input.controls &= ~0x01u; // select / Beat
+                }
+                if (frame >= 2000) {
+                    const auto phase = frame % 96;
+                    if (phase < 48)
+                        input.controls = static_cast<uint8_t>(~(directions[seat] | (1u << seat)));
+                    else if (phase < 72)
+                        input.controls = static_cast<uint8_t>(~(1u << seat));
+                }
+                shared.screens[seat].set_input(input);
+            }
+        } else {
+            read_inputs(shared, focus, settings, gameplay_pads(), now < test_until, now < service_until, waiting_for_pad);
+        }
         lap("inputs read");
         // Network play: the game, as it gathers its players, starts; the
         // lobby told of players joining; the menu's lobby page kept up to
@@ -9123,8 +9253,10 @@ int main(int argc, char** argv) {
     // (closed in a network game: its numbers and inputs kept to send at the next start, if the player said yes)
     const bool keep_reports = netgame && netgame->running && settings.send_reports >= 1 && (!test_run || report_test);
     if (keep_reports) tools::problems::keep_stats(report_folder, game_stats());
+    shared.live.stop();
     if (netgame) parting(), netgame->session().leave();
     stop_games();
+    shared.live.join();
     if (keep_reports) {
         shared.net_rec.close();
         std::lock_guard guard(shared.recordings_lock);

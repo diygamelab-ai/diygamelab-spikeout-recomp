@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.17
+    VERSION 0.2.19
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -729,6 +729,10 @@ if(SPIKEOUT_BUILD_TESTS)
     add_executable(spikeout_diy_room_tests tests/test_diy_room.cpp)
     target_link_libraries(spikeout_diy_room_tests PRIVATE m3net spikeout_warnings)
     add_test(NAME diy_room COMMAND spikeout_diy_room_tests)
+    add_executable(spikeout_live_controller_tests tests/test_live_controller.cpp)
+    target_include_directories(spikeout_live_controller_tests PRIVATE tools)
+    target_link_libraries(spikeout_live_controller_tests PRIVATE spikeout_warnings)
+    add_test(NAME live_controller COMMAND spikeout_live_controller_tests)
     add_executable(spikeout_tests
         tests/test_main.cpp
         tests/test_ppc.cpp
