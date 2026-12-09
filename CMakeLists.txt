@@ -327,6 +327,19 @@ if(SPIKEOUT_FRONTEND OR SPIKEOUT_GPU)
             GIT_TAG release-3.4.16
             GIT_SHALLOW TRUE)
         FetchContent_MakeAvailable(SDL3)
+        if(APPLE)
+            find_package(Git REQUIRED)
+            set(sdl_controller_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl-macos-controller-path.patch")
+            execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${sdl_controller_patch}"
+                WORKING_DIRECTORY "${sdl3_SOURCE_DIR}" RESULT_VARIABLE sdl_controller_patch_applied)
+            if(NOT sdl_controller_patch_applied EQUAL 0)
+                execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${sdl_controller_patch}"
+                    WORKING_DIRECTORY "${sdl3_SOURCE_DIR}" RESULT_VARIABLE sdl_controller_patch_result)
+                if(NOT sdl_controller_patch_result EQUAL 0)
+                    message(FATAL_ERROR "Could not patch SDL's macOS controller path")
+                endif()
+            endif()
+        endif()
     endif()
 endif()
 

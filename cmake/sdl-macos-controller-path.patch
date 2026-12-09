@@ -1,0 +1,45 @@
+--- a/src/joystick/darwin/SDL_iokitjoystick_c.h
++++ b/src/joystick/darwin/SDL_iokitjoystick_c.h
+@@ -53,6 +53,7 @@
+     bool ff_initialized;
+
+     char product[256];  // name of product
++    char path[32];      // DevSrvsID followed by the IORegistry entry ID
+     uint32_t usage;     // usage page from IOUSBHID Parser.h which defines general usage
+     uint32_t usagePage; // usage within above page from IOUSBHID Parser.h which defines specific usage
+
+--- a/src/joystick/darwin/SDL_iokitjoystick.c
++++ b/src/joystick/darwin/SDL_iokitjoystick.c
+@@ -586,6 +586,7 @@
+ {
+     recDevice *device;
+     io_service_t ioservice;
++    uint64_t entry_id;
+
+     if (res != kIOReturnSuccess) {
+         return;
+@@ -613,8 +614,13 @@
+     // Allocate an instance ID for this device
+     device->instance_id = SDL_GetNextObjectID();
+
++    ioservice = IOHIDDeviceGetService(ioHIDDeviceObject);
++    // Match HIDAPI's path for the same IOHIDDevice.
++    if (ioservice != MACH_PORT_NULL && IORegistryEntryGetRegistryEntryID(ioservice, &entry_id) == KERN_SUCCESS) {
++        SDL_snprintf(device->path, sizeof(device->path), "DevSrvsID:%" SDL_PRIu64, (Uint64)entry_id);
++    }
++
+     // We have to do some storage of the io_service_t for SDL_OpenHapticFromJoystick
+-    ioservice = IOHIDDeviceGetService(ioHIDDeviceObject);
+     if ((ioservice) && (FFIsForceFeedback(ioservice) == FF_OK)) {
+         device->ffservice = ioservice;
+ #ifdef SDL_HAPTIC_IOKIT
+@@ -777,7 +783,8 @@
+
+ static const char *DARWIN_JoystickGetDevicePath(int device_index)
+ {
+-    return NULL;
++    recDevice *device = GetDeviceForIndex(device_index);
++    return (device && device->path[0]) ? device->path : NULL;
+ }
+
+ static int DARWIN_JoystickGetDeviceSteamVirtualGamepadSlot(int device_index)

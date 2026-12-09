@@ -116,6 +116,7 @@
 #include "bot_presses.hpp" // (tests: SPIKEOUT_TEST_BOT)
 #include "speed_report.hpp"
 #include "settings.hpp"
+#include "controller_pairing.hpp"
 #include "player_report.hpp" // (spikeout.log, crash reports, Report a problem)
 #include "pad_layouts.hpp"   // (layouts for pads and sticks SDL has none for: the community database, a generic one)
 #include "net_record.hpp"    // (a network game recorded: its state and every seat's inputs, gamerun --net-replay)
@@ -144,6 +145,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -738,7 +740,7 @@ std::string pad_input_name(int code, SDL_Gamepad* pad) {
 // no lock (issue 7, 2026-11-18: they were set to 0xFF, nothing held, and then to the buttons held; a frame starting in
 // between saw every button let go for that frame, a charge fired early a level lower: c2 as c1, c4 as c3).
 void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& settings, const std::array<SDL_Gamepad*, 2>& pads,
-                 bool test, bool service) {
+                 bool test, bool service, bool pairing_pending = false) {
     const bool* k = SDL_GetKeyboardState(nullptr);
     using Bytes = Screen::InputBytes;
     std::array<Bytes, kMaxBoards> bytes{};
@@ -751,11 +753,13 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
             else s.controls = static_cast<uint8_t>(s.controls & ~(1u << kActionBits[a].bit));
         }
     };
-    if (shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
+    if (!pairing_pending && shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
     Bytes& p1 = bytes[focus];
-    apply(p1, 0);
-    if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
-    if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
+    if (!pairing_pending) {
+        apply(p1, 0);
+        if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
+        if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
+    }
     for (std::size_t i = 0; i < bytes.size(); ++i) shared.screens[i].set_input(bytes[i]);
     shared.fast = k[SDL_SCANCODE_TAB];
 }
@@ -2918,6 +2922,8 @@ int main(int argc, char** argv) {
         else pass_on.push_back(a);
     }
     const char* dir = nullptr;
+    uint32_t instance_id = 0;
+    bool auto_instance = false;
     std::string record_path, load_state;
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
@@ -2932,7 +2938,21 @@ int main(int argc, char** argv) {
     std::size_t boards = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
+        if (arg == "--instance") {
+            if (instance_id || auto_instance || i + 1 == argc) {
+                std::fprintf(stderr, "spikeout: provide --instance once, followed by a player number or auto\n");
+                return 1;
+            }
+            const std::string_view id = argv[++i];
+            if (id == "auto") auto_instance = true;
+            else {
+                const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), instance_id);
+                if (error != std::errc{} || end != id.data() + id.size() || instance_id < 1 || instance_id > kMaxBoards) {
+                    std::fprintf(stderr, "spikeout: --instance needs a player number from 1 to 4 or auto\n");
+                    return 1;
+                }
+            }
+        } else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
@@ -2996,7 +3016,35 @@ int main(int argc, char** argv) {
     // Player reports (tools/player_report.hpp): what the window prints kept in spikeout.log in the data folder (the run
     // before in spikeout-prev.log), a crash report there if it crashes. SPIKEOUT_LOG=0: no log file (tests running
     // several windows from one folder).
-    const std::string report_folder = tools::data_folder();
+    std::string data_folder = tools::data_folder();
+    std::optional<tools::InstanceLock> instance_lock;
+    if (instance_id || auto_instance) {
+        if (data_folder.empty()) {
+            std::fprintf(stderr, "spikeout: cannot find the player data folder\n");
+            return 1;
+        }
+        for (uint32_t candidate = auto_instance ? 1 : instance_id; candidate <= kMaxBoards; ++candidate) {
+            const std::string candidate_folder = data_folder + "player-" + std::to_string(candidate) + "/";
+            const auto folder = utf8_path(candidate_folder);
+            std::error_code error;
+            std::filesystem::create_directories(folder, error);
+            if (!error) instance_lock.emplace(folder / "instance.lock", error);
+            if (!error) {
+                instance_id = candidate;
+                data_folder = candidate_folder;
+                break;
+            }
+            if (!auto_instance || error != std::errc::device_or_resource_busy) {
+                std::fprintf(stderr, "spikeout: cannot reserve player %u: %s\n", candidate, error.message().c_str());
+                return 1;
+            }
+        }
+        if (!instance_id) {
+            std::fprintf(stderr, "spikeout: all four player windows are open\n");
+            return 1;
+        }
+    }
+    const std::string& report_folder = data_folder;
     const char* log_env = std::getenv("SPIKEOUT_LOG");
     if (!(log_env && log_env[0] == '0')) tools::report::start_log(report_folder);
     tools::report::catch_crashes(report_folder, net::kVersion);
@@ -3004,7 +3052,7 @@ int main(int argc, char** argv) {
     const std::string last_crash = tools::report::last_crash(report_folder);
     // The in-game update: a new version that stopped twice before its first picture is gone back on here (the one
     // before started instead); leftovers of an update deleted.
-    const std::optional<net::install::Place> install_place = net::install::here();
+    const std::optional<net::install::Place> install_place = instance_id == 0 ? net::install::here() : std::nullopt;
     if (install_place) {
         net::install::tidy(*install_place);
         if (net::install::on_start(*install_place, pass_on) == net::install::Start::quit) return 0;
@@ -3012,6 +3060,12 @@ int main(int argc, char** argv) {
     auto start_went_well = [&] { // (this version reached its first picture, or closed normally)
         if (install_place) net::install::mark(*install_place, net::install::Mark::ok);
     };
+    if (instance_id) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __APPLE__
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_MFI, "0", SDL_HINT_OVERRIDE);
+#endif
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "spikeout: SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -3019,9 +3073,9 @@ int main(int argc, char** argv) {
     tools::report::watch_controllers(); // (each controller as SDL finds it: the log says what it is, and if SDL can read it)
     // (more layouts, then a generic one for any joystick still without: arcade sticks SDL didn't know, issue #11)
 #ifdef SPIKEOUT_GPU
-    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, tools::data_folder());
+    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, data_folder);
 #else
-    tools::pads::load_layouts(nullptr, 0, tools::data_folder());
+    tools::pads::load_layouts(nullptr, 0, data_folder);
 #endif
     tools::pads::make_generic_layouts();
     std::printf("spikeout: version %s\n%s%s", net::kVersion, tools::report::system_lines().c_str(),
@@ -3089,7 +3143,7 @@ int main(int argc, char** argv) {
     }
 
     // The settings, and the command line over them.
-    const std::string settings_path = tools::data_folder() + "settings.ini";
+    const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
     // Whether a newer version is out (GitHub's release list, on its own thread; the menu says so). Not for builds that
     // aren't releases ("-dev"); SPIKEOUT_UPDATE_AS=VERSION: as if this were that version (tests).
@@ -3123,7 +3177,7 @@ int main(int argc, char** argv) {
 #endif
         std::printf("spikeout: detailed logging on\n");
     }
-    if (settings.check_updates && !net::dev_build(version)) update_check.start(version);
+    if (instance_id == 0 && settings.check_updates && !net::dev_build(version)) update_check.start(version);
     if (cli_render_scale) settings.render_scale = cli_render_scale;
     if (cli_quads) settings.quads = true;
     if (cli_smooth) settings.smooth_motion = true;
@@ -3139,7 +3193,9 @@ int main(int argc, char** argv) {
     // (the size and place it was last left at, if any (a player's wish: not set again every start); test runs: the
     // usual size, so their pictures don't depend on a settings file)
     const bool remembered = !test_run && settings.window_w >= 160 && settings.window_h >= 120;
-    SDL_Window* window = SDL_CreateWindow("Spikeout: Final Edition", remembered ? settings.window_w : width * scale,
+    const std::string window_title = instance_id == 0 ? "Spikeout: Final Edition"
+        : "Spikeout: Final Edition - Player " + std::to_string(instance_id);
+    SDL_Window* window = SDL_CreateWindow(window_title.c_str(), remembered ? settings.window_w : width * scale,
                                           remembered ? settings.window_h : height * scale,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN |
                                               (remembered && settings.window_maximized ? SDL_WINDOW_MAXIMIZED : 0));
@@ -3315,8 +3371,9 @@ int main(int argc, char** argv) {
         jit::Options jo;
         jo.cancel = &cancel;
         jo.prune = true;
-        if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
-        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(tools::data_folder() + "jit-cache");
+        if (instance_id) jo.cache_dir = utf8_path(data_folder + "jit-cache");
+        else if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
+        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(data_folder + "jit-cache");
         start_step("translating the game from the ROM set (the JIT)");
         watchdog.set_step("translating the game from the ROM set (the JIT)", 2 * kStartSeconds); // (a part can take a while on a slow PC)
         jo.progress = [&](const jit::Progress& p) {
@@ -3744,7 +3801,6 @@ int main(int argc, char** argv) {
         games.clear();
     };
     // The boards' EEPROM and backup RAM from the last run (not for test runs).
-    const std::string data_folder = tools::data_folder();
     shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
     SDL_CreateDirectory(shared.saves_dir.c_str());
     SDL_CreateDirectory(shared.shots_dir.c_str());
@@ -3767,6 +3823,20 @@ int main(int argc, char** argv) {
         if (!shared.last_state.empty()) std::printf("spikeout: F10's last save: %s\n", shared.last_state.c_str());
     }
     if (!test_run) load_nvram(data_folder, shared, boards);
+    tools::ControllerPairing pairing;
+    bool pad_waiting_for_neutral = false;
+    bool was_waiting_for_pad = instance_id != 0;
+    const auto pairing_pending = [&] { return instance_id != 0 && !pairing.active(); };
+    std::filesystem::path controller_lock_file;
+    const std::string pairing_title = "Press any button on your controller";
+    std::string pairing_detail;
+    if (instance_id) {
+        const std::string user_folder = tools::user_data_folder();
+        if (!user_folder.empty()) controller_lock_file = utf8_path(user_folder) / "controller-claims.lock";
+        SDL_FlushEvents(SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP);
+        SDL_FlushEvents(SDL_EVENT_JOYSTICK_BUTTON_DOWN, SDL_EVENT_JOYSTICK_BUTTON_UP);
+        shared.paused = true;
+    }
     start_games();
 
     // Pads: players 1 and 2 each the one chosen in Controls (settings.pads, by GUID) when it's connected, else the
@@ -3798,6 +3868,10 @@ int main(int argc, char** argv) {
     };
     auto player_pads = [&] {
         std::array<SDL_Gamepad*, 2> p{};
+        if (instance_id) {
+            p[0] = pairing.active();
+            return p;
+        }
         std::vector<bool> taken(gamepads.size());
         for (std::size_t i = 0; i < 2; ++i)
             for (std::size_t g = 0; g < gamepads.size() && !settings.pads[i].empty(); ++g)
@@ -3813,6 +3887,17 @@ int main(int argc, char** argv) {
                     taken[g] = true;
                 }
         return p;
+    };
+    auto gameplay_pads = [&] {
+        const auto pads = player_pads();
+        if (pad_waiting_for_neutral) {
+            for (std::size_t i = 0; i < pads.size(); ++i) {
+                const auto held = pad_actions(pads[i], settings.pad_buttons[i]);
+                if (std::find(held.begin(), held.end(), true) != held.end()) return std::array<SDL_Gamepad*, 2>{};
+            }
+            pad_waiting_for_neutral = false;
+        }
+        return pads;
     };
     // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
     // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
@@ -4752,6 +4837,10 @@ int main(int argc, char** argv) {
     SDL_JoystickID controls_device = 0; // (0: the keyboard)
     SDL_JoystickID menu_button_held_by = 0;
     auto device_pad = [&]() -> SDL_Gamepad* {
+        if (instance_id) {
+            SDL_Gamepad* pad = pairing.active();
+            return pad && SDL_GetGamepadID(pad) == controls_device ? pad : nullptr;
+        }
         for (SDL_Gamepad* pad : gamepads)
             if (SDL_GetGamepadID(pad) == controls_device) return pad;
         controls_device = 0; // (unplugged: back to the keyboard)
@@ -4769,9 +4858,15 @@ int main(int argc, char** argv) {
                      const char* name = SDL_GetGamepadName(pad);
                      return std::string(name ? name : "Pad");
                  }
-                 return std::string(gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
+                 return std::string(instance_id == 0 && gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
              },
              [&, player](int d) {
+                 if (instance_id) {
+                     SDL_Gamepad* pad = pairing.active();
+                     controls_device = pad && !device_pad() ? SDL_GetGamepadID(pad) : 0;
+                     menu.refresh();
+                     return;
+                 }
                  device_pad();
                  // The keyboard, then each connected pad, round.
                  const auto n = static_cast<int>(gamepads.size()) + 1;
@@ -4786,6 +4881,14 @@ int main(int argc, char** argv) {
                  }
                  menu.refresh();
              }});
+        if (instance_id) p.items.push_back({"Re-pair controller", "Release the current controller and pair again in this window.",
+                                           {}, {}, [&] {
+                                               pairing.reset();
+                                               pad_waiting_for_neutral = false;
+                                               pairing_detail.clear();
+                                               controls_device = 0;
+                                               menu.close();
+                                           }});
         for (std::size_t a = 0; a < tools::kActions; ++a) {
             p.items.push_back(
                 {tools::kActionNames[a], "",
@@ -6545,7 +6648,7 @@ int main(int argc, char** argv) {
                     SDL_DelayPrecise(static_cast<Uint64>(wait));
                     SDL_PumpEvents();
                     const auto at = std::chrono::steady_clock::now();
-                    read_inputs(shared, focus, settings, player_pads(), at < test_until, at < service_until);
+                    read_inputs(shared, focus, settings, gameplay_pads(), at < test_until, at < service_until, pairing_pending());
                 }
             }
             std::unique_lock<std::mutex> guard(shared.lock);
@@ -6642,10 +6745,38 @@ int main(int argc, char** argv) {
 #endif
                 for (auto it = gamepads.begin(); it != gamepads.end(); ++it)
                     if (SDL_GetGamepadID(*it) == e.gdevice.which) {
+                        if (*it == pairing.paired()) {
+                            pairing.reset();
+                            pad_waiting_for_neutral = false;
+                            pairing_detail = "Controller disconnected. Select this window to pair again.";
+#ifdef SPIKEOUT_GPU
+                            controls_device = 0;
+                            if (menu_ready && menu.is_open()) menu.close();
+#endif
+                        }
                         SDL_CloseGamepad(*it);
                         gamepads.erase(it);
                         break;
                     }
+            }
+            if (instance_id) {
+                const SDL_JoystickID id = tools::controller_input_id(e);
+                if (id && pairing_pending()) {
+                    if (!pairing.paired() && SDL_GetKeyboardFocus() == window &&
+                        (e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+                        SDL_Gamepad* pad = SDL_GetGamepadFromID(id);
+                        if (pad && SDL_GamepadConnected(pad)) {
+                            using Claim = tools::ControllerPairing::Claim;
+                            const Claim result = pairing.claim(pad, tools::controller_key(pad), controller_lock_file);
+                            pairing_detail = result == Claim::acquired ? "Release the controller buttons to continue."
+                                           : result == Claim::busy ? "This controller is in use. Press a button on another one."
+                                           : result == Claim::unsupported ? "This controller could not be identified. Try another one."
+                                           : "The controller could not be reserved. Try again.";
+                        }
+                    }
+                    continue;
+                }
+                if (id && (!pairing.active() || SDL_GetGamepadID(pairing.active()) != id)) continue;
             }
 #ifdef SPIKEOUT_GPU
             // (the Controls page open: what each controller sends, as it changes, in the log: the controller's own
@@ -6902,15 +7033,28 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+        if (pairing.finish_press()) {
+            pairing_detail.clear();
+#ifdef SPIKEOUT_GPU
+            controls_device = SDL_GetGamepadID(pairing.active());
+            if (menu_ready && menu.is_open()) menu.refresh();
+#endif
+        }
+        const bool waiting_for_pad = pairing_pending();
         const bool menu_open = menu_ready && menu.is_open();
+        if (waiting_for_pad != was_waiting_for_pad) {
+            shared.paused = menu_open || (waiting_for_pad && !shared.netplay);
+            was_waiting_for_pad = waiting_for_pad;
+        }
         if (menu_open != menu_was_open) {
+            if (!menu_open && instance_id) pad_waiting_for_neutral = true;
             {
                 const std::size_t board = shared.netplay ? shared.local : 0;
                 std::printf("spikeout: menu %s (board %zu at frame %llu)\n", menu_open ? "opened" : "closed", board + 1,
                             static_cast<unsigned long long>(shared.screens[board].frame_number));
                 std::fflush(stdout);
             }
-            shared.paused = menu_open;
+            shared.paused = menu_open || (waiting_for_pad && !shared.netplay);
             // (closing it always plays the sound again: a network game started from the menu was paused before it began)
             if (sound && (!menu_open || !shared.netplay)) sound->pause(menu_open);
             // (the log: what the player changed in the menu, a line each; the arcade's own settings as they go in. A
@@ -6945,6 +7089,7 @@ int main(int argc, char** argv) {
                 arcade_changed = false;
                 shared.paused = false;
                 reset_game(apply_arcade_settings);
+                shared.paused = waiting_for_pad && !shared.netplay;
             }
             menu_was_open = menu_open;
         }
@@ -6955,7 +7100,7 @@ int main(int argc, char** argv) {
 #endif
         const auto now = std::chrono::steady_clock::now();
         lap("menu");
-        read_inputs(shared, focus, settings, player_pads(), now < test_until, now < service_until);
+        read_inputs(shared, focus, settings, gameplay_pads(), now < test_until, now < service_until, waiting_for_pad);
         lap("inputs read");
         // Network play: the game, as it gathers its players, starts; the
         // lobby told of players joining; the menu's lobby page kept up to
@@ -7682,7 +7827,9 @@ int main(int argc, char** argv) {
                     joining_said = now_why;
                 }
             }
-            if (join.stage == Stage::receiving || seating || catching || to_seat) {
+            if (waiting_for_pad && !menu_open) {
+                menu.set_loading(pairing_title, -1, pairing_detail.empty() ? "Select this window first." : pairing_detail);
+            } else if (join.stage == Stage::receiving || seating || catching || to_seat) {
                 if (join.stage == Stage::receiving && !join_shown) { // (once: the room page closed for the screen)
                     join_shown = true;
                     if (menu_ready && menu.is_open()) menu.close();
@@ -7912,14 +8059,14 @@ int main(int argc, char** argv) {
         if (!reported && now - fps_start >= std::chrono::seconds(1)) {
             const double secs = std::chrono::duration<double>(now - fps_start).count();
             char title[96];
-            std::snprintf(title, sizeof title, "Spikeout: Final Edition  (%.1f fps)", static_cast<double>(fps_frames) / secs);
+            std::snprintf(title, sizeof title, "%s  (%.1f fps)", window_title.c_str(), static_cast<double>(fps_frames) / secs);
             static const bool shown_debug = std::getenv("SPIKEOUT_NET_DEBUG") != nullptr; // (tests: frames run and shown a second)
             if (shown_debug) {
                 std::printf("spikeout: %.1f frames run, %.1f shown a second\n", static_cast<double>(fps_frames) / secs,
                             static_cast<double>(frames_shown) / secs);
                 std::fflush(stdout);
             }
-            SDL_SetWindowTitle(window, title);
+            SDL_SetWindowTitle(window, !menu_ready && waiting_for_pad ? pairing_title.c_str() : title);
             const int missed = smooth.missed; // (smooth motion's refreshes missed in this second)
             smooth.missed = 0;
 #ifdef SPIKEOUT_GPU

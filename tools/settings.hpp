@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -210,12 +211,7 @@ inline std::string clean_name(const std::string& name) {
     return out.substr(first, out.find_last_not_of(' ') - first + 1);
 }
 
-// The data folder, ending in a separator.
-inline std::string data_folder() {
-    if (const char* base = SDL_GetBasePath()) {
-        const std::string here = base;
-        if (std::ifstream(here + "portable.txt")) return here;
-    }
+inline std::string user_data_folder() {
     std::string path;
     if (char* pref = SDL_GetPrefPath("spikeout-recomp", "Spikeout")) {
         path = pref;
@@ -224,7 +220,16 @@ inline std::string data_folder() {
     return path;
 }
 
-inline Settings load_settings(const std::string& path) {
+// The data folder, ending in a separator.
+inline std::string data_folder() {
+    if (const char* base = SDL_GetBasePath()) {
+        const std::string here = base;
+        if (std::ifstream(std::filesystem::u8path(here + "portable.txt"))) return here;
+    }
+    return user_data_folder();
+}
+
+inline Settings load_settings(const std::filesystem::path& path) {
     Settings s;
     std::ifstream in(path);
     std::map<std::string, std::string> v;
@@ -362,7 +367,7 @@ inline std::string settings_text(const Settings& s) {
     return o.str();
 }
 
-inline bool save_settings(const std::string& path, const Settings& s) {
+inline bool save_settings(const std::filesystem::path& path, const Settings& s) {
     std::ofstream out(path, std::ios::trunc);
     out << settings_text(s);
     return static_cast<bool>(out);

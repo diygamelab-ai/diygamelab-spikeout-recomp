@@ -284,6 +284,20 @@ log (`spikeout.log`) are in your user data folder:
 Save states (<kbd>F9</kbd>) go in its `saves` folder, screenshots (<kbd>F12</kbd>) in its `screenshots` folder. Put an
 empty file named `portable.txt` next to the program and all of it is kept in the program's folder instead.
 
+### Four player windows on one computer
+
+Start the windowed executable once for each player with `--instance auto`, or
+pass `--instance 1` through `--instance 4` to choose a slot. On macOS, start an
+additional app window with `open -n Spikeout.app --args --instance auto`.
+Each slot keeps settings, saves and its translation cache in a separate
+`player-1` through `player-4` data folder.
+
+Focus each window, press a button on that player's controller and release it.
+Open a nearby Network play room in one window and join from the others. Use
+**Controls → Re-pair controller** to change controllers. On macOS, build with
+`-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON` to use the bundled SDL with the controller
+path needed for pairing.
+
 ## Controls
 
 Change them in the menu (<kbd>Esc</kbd>), under Controls: the cabinet's buttons, and the menu, save state, load state
