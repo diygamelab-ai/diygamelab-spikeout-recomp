@@ -6,7 +6,9 @@
 
 ## 繁體中文
 
-DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。
+DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
+
+<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.17 暫停選單，包括 Network play、Player account、Friends、Sound、Controls 和 Bot settings" width="440">
 
 ### 1. 下載、安裝與便攜模式
 
@@ -20,11 +22,19 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 2. 依次點擊各自的視窗，按一下該玩家控制器上的按鈕，再鬆開。每個視窗使用自己的控制器、設定、存檔和編譯快取。需要更換控制器時，在對應視窗開啟 **Controls → Re-pair controller** 並重新配對。
 3. 一個視窗開啟 **Network play → Host a game**，將 **Where** 設為 **This network** 後選擇 **Start hosting**。其他視窗透過 **Network play → Join a game** 加入附近的房間。
 
+<img src="docs/images/diy-menu/controls.jpg" alt="Controls 選單中可選擇輸入裝置，亦可設定 Push-to-talk 和執行 Microphone test" width="440">
+
 ### 3. Network Play、Arcade Link 與房間設定
 
-- **Network Play**：開啟 **Network play → Host a game** 建立房間，或開啟 **Network play → Join a game** 選擇房間。使用房間代碼時，在加入頁面選擇 **Join by code**。房主準備好後選擇 **Start game**。
-- **Arcade Link**：開啟 **Network play → Arcade link → Host a room** 建立房間。其他玩家在 **Arcade link** 頁面選擇房間，或使用 **Join by code**。所有玩家在自己的座位選擇準備就緒後，房主選擇 **START**。此模式使用直接連接，適合區域網路或低延遲連接，開局後不能加入。
-- 普通遊戲連接無需 DIY Game Lab 帳戶。加入前請確認雙方的遊戲版本相容。
+**Network Play**：開啟 **Network play → Host a game** 建立房間，或開啟 **Network play → Join a game** 選擇房間。使用房間代碼時，在加入頁面選擇 **Join by code**。房主準備好後選擇 **Start game**。
+
+<img src="docs/images/diy-menu/network-host.jpg" alt="Host a game 畫面，Where 設為 This network" width="440">
+
+**Arcade Link**：開啟 **Network play → Arcade link → Host a room** 建立房間。其他玩家在 **Arcade link** 頁面選擇房間，或使用 **Join by code**。所有玩家在自己的座位選擇準備就緒後，房主選擇 **START**。此模式使用直接連接，適合區域網路或低延遲連接，開局後不能加入。
+
+<img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link 畫面，提供 Host a room 與 Join by code" width="440">
+
+普通遊戲連接無需 DIY Game Lab 帳戶。加入前請確認雙方的遊戲版本相容。
 
 | 設定 | 用途 |
 | --- | --- |
@@ -36,6 +46,8 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 ### 4. 電腦隊友（Bot）
 
 進入有空位的房間，開啟 **Bot settings → Open Bot**，選擇格鬥角色，等待 **Bot 1–3** 顯示入座後再開局。**Arcade Link** 必須在開局前加入 Bot。**Network Play** 開局後仍可讓 Bot 加入從未使用過的機位。一名真人最多可帶三名 Bot，房間總人數最多四名。
+
+<img src="docs/images/diy-menu/bot-settings.jpg" alt="Bot settings 畫面，選中 Open Bot，並列出快捷鍵" width="440">
 
 在 **Bot settings** 選擇一項指令或選取 Bot 的快捷鍵，再按鍵盤按鍵或已配對控制器的按鈕進行綁定。按 **Delete** 或控制器 **Y** 清除該項快捷鍵。在遊戲中關閉選單後使用快捷鍵。
 
@@ -51,9 +63,11 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 ### 5. Network Play 與 Arcade Link 隊伍語音
 
-1. 開啟 **Player account → Sign up** 註冊並驗證電子郵件地址，然後選擇 **Sign in**，使用已驗證的電子郵件地址登入。語音使用獨立的轉送連接，即使在區域網路遊戲中也需要連接 DIY Game Lab 服務。
-2. 加入支援語音的 **Network Play** 或 **Arcade Link** 房間。開啟 **Sound → Voice chat** 並開啟，選擇 **Voice mode**。離開選單後，使用語音快捷鍵通話。
+1. 按照[玩家帳戶](#6-玩家帳戶好友與隱私)一節完成註冊、驗證與登入。語音使用獨立的轉送連接，即使在區域網路遊戲中也需要連接 DIY Game Lab 服務。
+2. 加入支援語音的 **Network Play** 或 **Arcade Link** 房間。在 **Sound** 中將 **Voice chat** 設為 **On**，再選擇 **Voice mode**。離開選單後，使用語音快捷鍵通話。
 3. 預設是鍵盤 **B** 或按下控制器右搖桿。遊戲內的麥克風圖示顯示語音活動。遇到問題可以先檢查作業系統的麥克風使用權限，再用 **Microphone test** 檢查輸入。
+
+<img src="docs/images/diy-menu/voice-settings.jpg" alt="Sound 選單中 Voice chat 已開啟，Voice mode 為 Hold" width="440">
 
 | 設定 | 用途 |
 | --- | --- |
@@ -66,9 +80,21 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 ### 6. 玩家帳戶、好友與隱私
 
-1. 在 **Player account** 註冊、登入或離開。**Resend verification email** 用於重新寄送驗證郵件，**Forgot password** 用於重置密碼。
-2. 登入後開啟 **Friends → Add friend**，輸入對方的固定帳戶名稱，區分大小寫。對方在 **Friends** 選擇請求並按 **Accept** 後成為好友。
-3. 選擇好友可設定上線通知、移除或封鎖。**Friends → Recently played** 顯示最近 30 天內與你一起遊玩並向你共享帳戶名稱的玩家，最多 100 人。可以從該列表發送或接受好友邀請。
+#### 註冊與登入
+
+1. 按 **Esc** 開啟暫停選單，再選擇 **Player account → Sign up**。遊戲會在瀏覽器開啟 DIY Game Lab 註冊頁面。
+2. 填寫 **Email**、**Player account name**、**Password** 和 **Confirm password**，然後按 **Create account**。無需邀請碼。帳戶名稱註冊後無法更改。登入時使用電子郵件地址，好友則使用你的帳戶名稱來搜尋你。
+3. 打開驗證郵件的連結，並在瀏覽器按 **Confirm email**。如未收到郵件，先查看垃圾郵件資料夾，也可從遊戲選擇 **Resend verification email** 重新寄送。
+4. 回到遊戲，在 **Player account → Sign in** 輸入已驗證的電子郵件地址，按 **Enter**，再輸入密碼並按 **Enter**。成功後可使用好友及語音。要登出時選 **Sign out**，忘記密碼時選 **Forgot password**。
+
+<img src="docs/images/diy-menu/player-account.jpg" alt="Player account 選單中選擇 Sign up" width="440">
+
+<img src="docs/images/diy-menu/signup-form.jpg" alt="空白註冊表單，欄位為電子郵件地址、帳戶名稱、密碼和確認密碼" width="360">
+
+#### 好友與隱私設定
+
+1. 登入後開啟 **Friends → Add friend**，輸入對方的固定帳戶名稱，區分大小寫。對方在 **Friends** 選擇請求並按 **Accept** 後成為好友。
+2. 選擇好友可設定上線通知、移除或封鎖。**Friends → Recently played** 顯示最近 30 天內與你一起遊玩並向你共享帳戶名稱的玩家，最多 100 人。可以從該列表發送或接受好友邀請。
 
 | 設定 | 用途 |
 | --- | --- |
@@ -88,13 +114,21 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 | **Sound → Sound effects / Music** | 分別調整音效或音樂，最高 200%。隊伍語音使用獨立的 **Voice volume**。 |
 | **DIY Game Lab 標誌與版本** | 應用圖示隨發行包提供。遊戲自動顯示當前版本，無需手動開啟。 |
 
+### 8. 在遊戲內更新
+
+1. 若正在使用 0.2.16，請先從 [DIY Game Lab 發行頁面](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases) 手動下載並解壓 0.2.17。
+2. 在 **Game → Check for updates** 開啟啟動時檢查。當有新版本時，暫停選單會顯示 **Version … is out**。
+3. 離開連線房間後，選擇 **Install now**。下載和驗證完成後，選擇 **Restart as version …**。如果需要回到上一版，開啟 **Game → Go back to version …**。
+
 ### 建置與授權
 
 [Mac 建置指引](docs/building-macos.md) · [Windows x64 建置及打包](docs/windows-release.md) · [原始項目與鳴謝](https://github.com/tastyrepublic/spikeout-recomp) · [GPL-3.0-only 許可證](LICENSE) · [參考資料](docs/REFERENCES.md)
 
 ## English
 
-DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu.
+DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
+
+<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.17 pause menu showing Network play, Player account, Friends, Sound, Controls and Bot settings" width="440">
 
 ### 1. Download, installation and portable mode
 
@@ -108,11 +142,19 @@ DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / 
 2. Focus each player's window in turn, then press and release a button on that player's controller. Each window has its own controller, settings, saves and translation cache. To change a controller, open **Controls → Re-pair controller** in that window and pair again.
 3. In one window, open **Network play → Host a game**, set **Where** to **This network**, and select **Start hosting**. Join the nearby room from the other windows via **Network play → Join a game**.
 
+<img src="docs/images/diy-menu/controls.jpg" alt="Controls menu showing the input device, Push-to-talk and Microphone test" width="440">
+
 ### 3. Network Play, Arcade Link and room settings
 
-- **Network Play**: Open **Network play → Host a game** to create a room or **Network play → Join a game** to choose one. To use a room code, choose **Join by code** on the join page. The host selects **Start game** when ready.
-- **Arcade Link**: Open **Network play → Arcade link → Host a room** to create a room. Other players select the room on the **Arcade link** page or use **Join by code**. Each player marks their own seat ready, then the host selects **START**. This mode uses direct connections suited to a LAN or low-latency links. Players cannot join after the start.
-- Ordinary game connections work without a DIY Game Lab account. Check that both builds are compatible before joining.
+**Network Play**: Open **Network play → Host a game** to create a room or **Network play → Join a game** to choose one. To use a room code, choose **Join by code** on the join page. The host selects **Start game** when ready.
+
+<img src="docs/images/diy-menu/network-host.jpg" alt="Host a game with Where set to This network" width="440">
+
+**Arcade Link**: Open **Network play → Arcade link → Host a room** to create a room. Other players select the room on the **Arcade link** page or use **Join by code**. Each player marks their own seat ready, then the host selects **START**. This mode uses direct connections suited to a LAN or low-latency links. Players cannot join after the start.
+
+<img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link menu with Host a room and Join by code" width="440">
+
+Ordinary game connections work without a DIY Game Lab account. Check that both builds are compatible before joining.
 
 | Setting | Purpose |
 | --- | --- |
@@ -124,6 +166,8 @@ DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / 
 ### 4. Bot teammates
 
 Enter a room with a free seat, open **Bot settings → Open Bot**, select a fighter, and wait for **Bot 1–3** to show that a seat has been taken before starting. Add **Arcade Link** Bots before the game starts. **Network Play** can also fill a never-used cabinet after the start. One human player can bring up to three Bots, with four seats in total.
+
+<img src="docs/images/diy-menu/bot-settings.jpg" alt="Bot settings with Open Bot selected and the shortcut list" width="440">
 
 In **Bot settings**, select a command or selection shortcut, then press a keyboard key or a button on the paired controller to bind it. Press **Delete** or controller **Y** to clear that binding. Use the shortcuts during play with the menu closed.
 
@@ -139,9 +183,11 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 
 ### 5. Team voice in Network Play and Arcade Link
 
-1. Open **Player account → Sign up** to register and verify your email, then choose **Sign in** and use your verified email. Voice uses a separate relay connection to the DIY Game Lab service, including in LAN games.
-2. Join a voice-capable **Network Play** or **Arcade Link** room. Turn on **Sound → Voice chat** and choose a **Voice mode**. Close the menu and use the voice shortcut to talk.
+1. Follow the [player accounts](#6-player-accounts-friends-and-privacy) section to register, verify your email and sign in. Voice uses a separate relay connection to the DIY Game Lab service, including in LAN games.
+2. Join a voice-capable **Network Play** or **Arcade Link** room. In **Sound**, set **Voice chat** to **On**, then choose a **Voice mode**. Close the menu and use the voice shortcut to talk.
 3. The defaults are keyboard **B** and pressing the controller's right stick. The in-game microphone icon shows voice activity. If you have trouble, check your operating system's microphone permission and use **Microphone test** to check input.
+
+<img src="docs/images/diy-menu/voice-settings.jpg" alt="Sound menu with Voice chat on and Voice mode set to Hold" width="440">
 
 | Setting | Purpose |
 | --- | --- |
@@ -154,9 +200,21 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 
 ### 6. Player accounts, friends and privacy
 
-1. Open **Player account** to register, sign in or sign out. Use **Resend verification email** to send another verification email or **Forgot password** to reset your password.
-2. After signing in, open **Friends → Add friend** and enter the other player's fixed account name, including its capitalization. The other player selects the request under **Friends** and chooses **Accept** to complete the request.
-3. Select a friend to change online notifications, remove them or block them. **Friends → Recently played** lists up to 100 players from the past 30 days who played with you and shared their account name with you. You can send or accept requests from this list.
+#### Registration and sign-in
+
+1. Press **Esc**, then select **Player account → Sign up**. The game opens the DIY Game Lab registration page in your browser.
+2. Fill in **Email**, **Player account name**, **Password** and **Confirm password**, then select **Create account**. No invitation code is needed. Your account name is permanent. Sign in with your email address. Friends use your account name to find you.
+3. Open the link in your verification email and select **Confirm email** in the browser. If the email hasn't arrived, check your spam folder or use **Resend verification email** in the game.
+4. Return to the game and choose **Player account → Sign in**. Enter your verified email address and press **Enter**, then enter your password and press **Enter** again. Once signed in, you can use friends and voice. Use **Sign out** to sign out or **Forgot password** to reset your password.
+
+<img src="docs/images/diy-menu/player-account.jpg" alt="Sign up selected in the Player account menu" width="440">
+
+<img src="docs/images/diy-menu/signup-form.jpg" alt="Empty registration form with email, account name, password and password confirmation" width="360">
+
+#### Friends and privacy settings
+
+1. After signing in, open **Friends → Add friend** and enter the other player's fixed account name, including its capitalization. The other player selects the request under **Friends** and chooses **Accept** to complete the request.
+2. Select a friend to change online notifications, remove them or block them. **Friends → Recently played** lists up to 100 players from the past 30 days who played with you and shared their account name with you. You can send or accept requests from this list.
 
 | Setting | Purpose |
 | --- | --- |
@@ -175,6 +233,12 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 | **Sound → Volume** | Adjusts the overall volume of game sound effects and music. |
 | **Sound → Sound effects / Music** | Adjusts effects or music separately, up to 200%. Team voice has its own **Voice volume** setting. |
 | **DIY Game Lab logo and version** | The app icon comes with the release package. The game shows its current version automatically. |
+
+### 8. In-game updates
+
+1. If you are on 0.2.16, first download and extract 0.2.17 manually from [DIY Game Lab Releases](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases).
+2. Turn on **Game → Check for updates** to check at startup. When an update is available, the pause menu shows **Version … is out**.
+3. Leave any online room before selecting **Install now**. After the download and verification finish, choose **Restart as version …**. To return to the previous version, open **Game → Go back to version …**.
 
 ### Building and licence
 
