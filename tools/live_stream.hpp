@@ -17,6 +17,7 @@
 #include <memory>
 #include "ui/test_hud.hpp"
 #include "live_controller_hud.hpp"
+#include "live_art.hpp"
 #include <numeric>
 #include <span>
 #include <string>
@@ -116,7 +117,7 @@ public:
         hud_ = std::make_shared<const std::vector<ui::HudPixel>>(std::move(pixels));
     }
 
-    void start(std::string destination, LiveQuality quality) {
+    void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}) {
         if (state() != State::idle && state() != State::failed) return;
         join();
         {
@@ -134,8 +135,9 @@ public:
         repeated_ = 0;
         state_ = State::connecting;
         capture_ = true;
-        worker_ = std::jthread([this, destination = std::move(destination), quality](std::stop_token stop) {
-            run(stop, destination, quality);
+        worker_ = std::jthread([this, destination = std::move(destination), quality,
+                                art_directory = std::move(art_directory)](std::stop_token stop) {
+            run(stop, destination, quality, art_directory);
         });
     }
 
@@ -160,7 +162,8 @@ public:
         ready_.clear();
     }
 
-    void picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels, std::size_t views, LiveControls controls) {
+    void picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels, std::size_t views, LiveControls controls,
+                 LiveFighter fighter = LiveFighter::none) {
         if (!running() || !views || views > kSeats || pixels.size() != kWidth * kHeight) return;
         const auto player = seat;
         if (views == 1) seat = 0;
@@ -180,6 +183,7 @@ public:
         pending_.pixels[seat].swap(copy);
         pending_.controls[seat] = controls;
         pending_.seats[seat] = player;
+        pending_.fighters[seat] = fighter;
         pending_.mask |= 1u << seat;
         if (pending_.mask == (1u << views) - 1) {
             if (ready_.size() == kMaxPictures) ready_.pop_front();
@@ -258,6 +262,7 @@ private:
         std::array<std::vector<uint32_t>, kSeats> pixels;
         std::array<LiveControls, kSeats> controls{};
         std::array<std::size_t, kSeats> seats{};
+        std::array<LiveFighter, kSeats> fighters{};
     };
 
     static void big(Bytes& out, uint64_t value, unsigned bytes) {
@@ -378,7 +383,9 @@ private:
         return process;
     }
 
-    void run(std::stop_token stop, const std::string& destination, LiveQuality quality) {
+    void run(std::stop_token stop, const std::string& destination, LiveQuality quality,
+             const std::filesystem::path& art_directory) {
+        LiveArt art(art_directory);
         SDL_Process* process = encoder(destination, quality);
         bool okay = process != nullptr;
         if (process) {
@@ -449,6 +456,12 @@ private:
                 if (updated || hud != previous_hud) {
                     okay = SDL_BlitSurfaceScaled(native.get(), nullptr, final.get(), &picture, SDL_SCALEMODE_LINEAR);
                     if (!okay) break;
+                    std::array<LiveArt::Tile, kSeats> tiles{};
+                    for (std::size_t seat = 0; seat < current.views; ++seat) {
+                        const auto view = viewport(size, current.views, seat);
+                        tiles[seat] = {current.fighters[seat], view.y, view.h, current.views > 1 && seat % 2 == 0};
+                    }
+                    art.draw(final.get(), picture, {tiles.data(), current.views});
                     if (hud) for (const auto& pixel : *hud) {
                         auto& background = video[pixel.index];
                         const unsigned inverse = 255 - (pixel.argb >> 24);
@@ -459,8 +472,7 @@ private:
                     }
                     for (std::size_t seat = 0; seat < current.views; ++seat) {
                         const auto view = viewport(size, current.views, seat);
-                        const bool left_side = current.views > 1 && seat % 2 == 0;
-                        const auto box = live_control_box(size.width, size.picture_width, view.y, view.h, left_side);
+                        const auto box = live_control_box(view.x, view.y, view.w, view.h);
                         draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
                     }
                     previous_hud = hud;

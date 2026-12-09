@@ -153,6 +153,10 @@ Live stream: install FFmpeg, then copy youtube-live.example.ini to
 youtube-live.ini in this player's settings folder. Fill in your private RTMPS
 address and stream key. Choose Live stream in the game menu to start or stop.
 The broadcast includes the shown game's sound and any enabled room voice.
+Optional transparent PNGs go in the automatically created live-art directory
+under the same settings folder. Use spike/spike.png, white/white.png,
+linda/linda.png and tenshin/tenshin.png. The broadcaster loads them at start.
+Missing art leaves the corresponding side space black.
 EOF
         cat > "$stage/youtube-live.example.ini" <<'EOF'
 # Copy as youtube-live.ini into this player's settings folder.

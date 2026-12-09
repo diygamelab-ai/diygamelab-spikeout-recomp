@@ -35,8 +35,8 @@ int main() {
         CHECK_EQ(pixels[(box.y + box.height) * stride + left], background);
     }
 
-    constexpr int button_x[] = {64, 91, 64, 91};
-    constexpr int button_y[] = {13, 13, 35, 35};
+    constexpr int button_x[] = {65, 90, 55, 115};
+    constexpr int button_y[] = {13, 13, 35, 13};
     for (unsigned held = 0; held < 4; ++held) {
         std::fill(pixels.begin(), pixels.end(), background);
         tools::draw_live_controls(pixels, stride, box, held, {static_cast<uint8_t>(~(1u << held)), 0});
@@ -47,18 +47,19 @@ int main() {
     for (const auto& size : {std::array{1280, 720, 930}, std::array{1920, 1080, 1396},
                              std::array{2560, 1440, 1860}, std::array{3840, 2160, 2792}}) {
         const auto [width, height, picture_width] = size;
-        const int screen_left = (width - picture_width) / 2, screen_right = screen_left + picture_width;
+        const int screen_left = (width - picture_width) / 2;
         for (int views = 1; views <= 4; ++views) {
             for (int tile = 0; tile < views; ++tile) {
-                const bool left_side = views > 1 && tile % 2 == 0;
                 const int view_height = views == 1 ? height : height / 2;
+                const int view_width = views == 1 ? picture_width : picture_width / 2;
+                const int view_x = screen_left + (tile % 2) * view_width;
                 const int view_y = views == 2 ? height / 4 : tile / 2 * view_height;
-                const auto panel = tools::live_control_box(width, picture_width, view_y, view_height, left_side);
+                const auto panel = tools::live_control_box(view_x, view_y, view_width, view_height);
                 CHECK(panel.width > tools::kLiveControllerWidth);
-                CHECK(panel.x >= 0 && panel.x + panel.width <= width);
-                CHECK(panel.y >= view_y && panel.y + panel.height <= view_y + view_height);
-                CHECK(left_side ? panel.x + panel.width < screen_left : panel.x > screen_right);
-                CHECK(std::abs(panel.y + panel.height / 2 - (view_y + view_height / 2)) <= 1);
+                CHECK(panel.x >= view_x && panel.x + panel.width < view_x + view_width);
+                CHECK(panel.y >= view_y && panel.y + panel.height < view_y + view_height);
+                CHECK_EQ(panel.y + panel.height, view_y + view_height * 85 / 100);
+                CHECK(std::abs(2 * panel.x + panel.width - (2 * view_x + view_width)) <= 1);
             }
         }
     }

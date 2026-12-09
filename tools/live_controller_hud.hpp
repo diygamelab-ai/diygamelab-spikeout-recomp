@@ -43,22 +43,19 @@ struct LiveControllerBox {
     int x, y, width, height;
 };
 
-constexpr int kLiveControllerWidth = 110, kLiveControllerHeight = 62;
+constexpr int kLiveControllerWidth = 130, kLiveControllerHeight = 62;
 constexpr int kLiveControllerBodyY = 13;
 
-inline LiveControllerBox live_control_box(int output_width, int picture_width, int view_y,
-                                          int view_height, bool left_side) {
-    const int left_width = (output_width - picture_width) / 2;
-    const int rail_x = left_side ? 0 : left_width + picture_width;
-    const int rail_width = left_side ? left_width : output_width - rail_x;
-    const int margin = std::max(6, rail_width / 20);
-    const int width = std::min(rail_width - 2 * margin, view_height / 2);
+inline LiveControllerBox live_control_box(int view_x, int view_y, int view_width, int view_height) {
+    const int width = std::min(view_width * 33 / 100, view_height * 43 / 100);
     if (width <= 0) return {};
     const int height = width * kLiveControllerHeight / kLiveControllerWidth;
-    return {rail_x + (rail_width - width) / 2, view_y + (view_height - height) / 2, width, height};
+    // Leave the arcade's bottom score panel, teammate bars and minimap readable.
+    const int bottom = view_y + view_height * 85 / 100;
+    return {view_x + (view_width - width) / 2, bottom - height, width, height};
 }
 
-// Draw at output resolution, in the side rail next to the corresponding player's view.
+// Draw at output resolution in the lower centre of the corresponding player's view.
 inline void draw_live_controls(std::span<uint32_t> pixels, int stride, LiveControllerBox box,
                                std::size_t seat, LiveControls controls) {
     if (box.width <= 0 || box.height <= 0) return;
@@ -99,15 +96,15 @@ inline void draw_live_controls(std::span<uint32_t> pixels, int stride, LiveContr
             const int edge_y = std::min(y, kLiveControllerHeight - 1 - y);
             if (edge_x + edge_y < 4) continue;
             const bool border = std::min(edge_x, edge_y) == 0 || edge_x + edge_y == 4;
-            put(x, y, border ? 0x77768a : 0x17151f);
+            put(x, y, border ? 0x9290a5 : 0x17151f, border ? 245 : 233);
         }
     constexpr std::array<uint8_t, 7> numbers[] = {
         {4, 12, 4, 4, 4, 4, 14}, {14, 17, 1, 2, 4, 8, 31},
         {30, 1, 1, 14, 1, 1, 30}, {2, 6, 10, 18, 31, 2, 2},
     };
     if (seat < std::size(numbers)) {
-        letter(49, 5, numbers[seat], 0xf6f3ff);
-        letter(55, 5, {30, 17, 17, 30, 16, 16, 16}, 0xf6f3ff);
+        letter(59, 5, numbers[seat], 0xf6f3ff);
+        letter(65, 5, {30, 17, 17, 30, 16, 16, 16}, 0xf6f3ff);
     }
     for (int x = 8; x < kLiveControllerWidth - 8; ++x) put(x, 15, 0x39364a);
 
@@ -141,10 +138,10 @@ inline void draw_live_controls(std::span<uint32_t> pixels, int stride, LiveContr
         std::array<uint8_t, 7> glyph;
     };
     constexpr Button buttons[] = {
-        {64, 13, 0, 0xffaa26, {30, 17, 17, 30, 17, 17, 30}}, // Beat
-        {91, 13, 1, 0xff555c, {14, 17, 16, 16, 16, 17, 14}}, // Charge
-        {64, 35, 2, 0xc782ff, {15, 16, 16, 14, 1, 1, 30}},   // Shift
-        {91, 35, 3, 0xffdc37, {7, 2, 2, 2, 2, 18, 12}},      // Jump
+        {65, 13, 0, 0xffaa26, {30, 17, 17, 30, 17, 17, 30}}, // Beat
+        {90, 13, 1, 0xff555c, {14, 17, 16, 16, 16, 17, 14}}, // Charge
+        {55, 35, 2, 0xc782ff, {15, 16, 16, 14, 1, 1, 30}},   // Shift
+        {115, 13, 3, 0xffdc37, {7, 2, 2, 2, 2, 18, 12}},     // Jump
     };
     for (const auto& b : buttons) {
         const int y = b.y + kLiveControllerBodyY;

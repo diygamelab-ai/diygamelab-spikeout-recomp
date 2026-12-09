@@ -1069,6 +1069,18 @@ std::vector<TestPress> parse_test_presses(const char* list) {
     return out;
 }
 
+tools::LiveFighter live_fighter(m3::Bus& bus) {
+    // The local character pointer is at r13 - 16348. The link copies the
+    // confirmed selection to the player's object at +0x3f00 (guest 0x7338c).
+    if (!bus.read32(0x110000)) return tools::LiveFighter::none;
+    const uint32_t player = bus.read32(0x104024);
+    if (player < 0x1a0000 || player >= 0x1b0000 || (player & 0x3fff) || !bus.read16(player + 0x3f02))
+        return tools::LiveFighter::none;
+    const uint8_t fighter = bus.read8(player + 0x3f00);
+    return fighter < tools::kLiveFighterFolders.size() ? static_cast<tools::LiveFighter>(fighter)
+                                                     : tools::LiveFighter::none;
+}
+
 void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, tools::Turns& turns, Shared& shared) {
     static constexpr const char* kBoardNames[] = {"game board 1", "game board 2", "game board 3", "game board 4"};
     tools::report::name_thread(index < std::size(kBoardNames) ? kBoardNames[index] : "a game board"); // (a crash report says which)
@@ -1595,7 +1607,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
             tilegen.composite(live_pixels, real3d.image());
-            shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls);
+            shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls, live_fighter(bus));
         }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)
         if (unseen) {
@@ -3330,6 +3342,8 @@ int main(int argc, char** argv) {
     const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
     const auto live_settings = tools::LiveSettings::read(utf8_path(data_folder + "youtube-live.ini"));
+    const auto live_art_directory = utf8_path(data_folder + "live-art");
+    tools::create_live_art_folders(live_art_directory);
     const std::string live_destination = live_test_port
         ? "rtmp://127.0.0.1:" + std::to_string(live_test_port) + "/live/spikeout" : live_settings.destination();
     // Whether a newer version is out (GitHub's release list, on its own thread; the menu says so). Not for builds that
@@ -7139,7 +7153,7 @@ int main(int argc, char** argv) {
                            }, {}, [&] {
                                if (shared.live.running()) shared.live.stop();
                                else if (!live_destination.empty()) {
-                                   shared.live.start(live_destination, live_settings.quality);
+                                   shared.live.start(live_destination, live_settings.quality, live_art_directory);
                                    menu.close();
                                }
                            }});
@@ -7872,7 +7886,7 @@ int main(int argc, char** argv) {
             static bool started = false;
             if (!started) {
                 started = true;
-                shared.live.start(live_destination, live_settings.quality);
+                shared.live.start(live_destination, live_settings.quality, live_art_directory);
             }
         }
 #ifdef SPIKEOUT_GPU
