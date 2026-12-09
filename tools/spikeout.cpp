@@ -1595,7 +1595,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
             tilegen.composite(live_pixels, real3d.image());
-            shared.live.picture(index, timing.frames(), live_pixels, live_views(), live_controls);
+            shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls);
         }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)
         if (unseen) {

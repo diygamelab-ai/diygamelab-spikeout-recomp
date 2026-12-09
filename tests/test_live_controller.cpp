@@ -22,29 +22,45 @@ int main() {
         {0x10, 0, 20}, {0x90, -14, 14}, {0x80, -20, 0}, {0xa0, -14, -14},
     };
     constexpr int stride = 400, height = 250;
-    constexpr int view_x = 125, view_y = 21, view_w = 200, view_h = 180;
-    constexpr int left = view_x + view_w - 116, top = view_y + view_h * 59 / 100 - 55;
+    constexpr tools::LiveControllerBox box{22, 20, tools::kLiveControllerWidth, tools::kLiveControllerHeight};
+    constexpr int left = box.x, top = box.y + tools::kLiveControllerBodyY;
     constexpr uint32_t background = 0xff334455;
     std::vector<uint32_t> pixels(stride * height);
     for (auto direction : directions) {
         std::fill(pixels.begin(), pixels.end(), background);
-        tools::draw_live_controls(pixels, stride, view_x, view_y, view_w, view_h,
-                                  {static_cast<uint8_t>(~direction.mask), 0});
+        tools::draw_live_controls(pixels, stride, box, 0, {static_cast<uint8_t>(~direction.mask), 0});
         CHECK_EQ(pixels[(top + 24 + direction.y) * stride + left + 26 + direction.x], 0xffe1b4ff);
         CHECK_EQ(pixels[(top + 24 - direction.y) * stride + left + 26 - direction.x], 0xff767487);
         CHECK_EQ(pixels[top * stride + left - 1], background);
-        CHECK_EQ(pixels[(view_y + view_h) * stride + left], background);
+        CHECK_EQ(pixels[(box.y + box.height) * stride + left], background);
     }
 
     constexpr int button_x[] = {64, 91, 64, 91};
     constexpr int button_y[] = {13, 13, 35, 35};
     for (unsigned held = 0; held < 4; ++held) {
         std::fill(pixels.begin(), pixels.end(), background);
-        tools::draw_live_controls(pixels, stride, view_x, view_y, view_w, view_h,
-                                  {static_cast<uint8_t>(~(1u << held)), 0});
+        tools::draw_live_controls(pixels, stride, box, held, {static_cast<uint8_t>(~(1u << held)), 0});
         for (unsigned button = 0; button < 4; ++button)
             CHECK_EQ(pixels[(top + button_y[button]) * stride + left + button_x[button] + 8],
                      button == held ? 0xfffff3e9 : 0xff101018);
+    }
+    for (const auto& size : {std::array{1280, 720, 930}, std::array{1920, 1080, 1396},
+                             std::array{2560, 1440, 1860}, std::array{3840, 2160, 2792}}) {
+        const auto [width, height, picture_width] = size;
+        const int screen_left = (width - picture_width) / 2, screen_right = screen_left + picture_width;
+        for (int views = 1; views <= 4; ++views) {
+            for (int tile = 0; tile < views; ++tile) {
+                const bool left_side = views > 1 && tile % 2 == 0;
+                const int view_height = views == 1 ? height : height / 2;
+                const int view_y = views == 2 ? height / 4 : tile / 2 * view_height;
+                const auto panel = tools::live_control_box(width, picture_width, view_y, view_height, left_side);
+                CHECK(panel.width > tools::kLiveControllerWidth);
+                CHECK(panel.x >= 0 && panel.x + panel.width <= width);
+                CHECK(panel.y >= view_y && panel.y + panel.height <= view_y + view_height);
+                CHECK(left_side ? panel.x + panel.width < screen_left : panel.x > screen_right);
+                CHECK(std::abs(panel.y + panel.height / 2 - (view_y + view_height / 2)) <= 1);
+            }
+        }
     }
     return test::failures() == 0 ? 0 : 1;
 }

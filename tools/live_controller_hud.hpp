@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <span>
 
 namespace tools {
@@ -38,19 +39,41 @@ private:
     std::array<uint64_t, 4> release_until_{};
 };
 
-// Draw in output pixels after scaling the game. Each viewport owns its bounds.
-inline void draw_live_controls(std::span<uint32_t> pixels, int stride, int view_x, int view_y,
-                               int view_w, int view_h, LiveControls controls) {
-    const int scale = std::max(1, view_h / 320);
-    constexpr int width = 110, height = 49;
-    if (view_w < (width + 12) * scale || view_h < (height + 12) * scale) return;
-    const int left = view_x + view_w - (width + 6) * scale;
-    // The arcade minimap starts around the bottom 40% of the viewport.
-    const int top = view_y + view_h * 59 / 100 - (height + 6) * scale;
+struct LiveControllerBox {
+    int x, y, width, height;
+};
+
+constexpr int kLiveControllerWidth = 110, kLiveControllerHeight = 62;
+constexpr int kLiveControllerBodyY = 13;
+
+inline LiveControllerBox live_control_box(int output_width, int picture_width, int view_y,
+                                          int view_height, bool left_side) {
+    const int left_width = (output_width - picture_width) / 2;
+    const int rail_x = left_side ? 0 : left_width + picture_width;
+    const int rail_width = left_side ? left_width : output_width - rail_x;
+    const int margin = std::max(6, rail_width / 20);
+    const int width = std::min(rail_width - 2 * margin, view_height / 2);
+    if (width <= 0) return {};
+    const int height = width * kLiveControllerHeight / kLiveControllerWidth;
+    return {rail_x + (rail_width - width) / 2, view_y + (view_height - height) / 2, width, height};
+}
+
+// Draw at output resolution, in the side rail next to the corresponding player's view.
+inline void draw_live_controls(std::span<uint32_t> pixels, int stride, LiveControllerBox box,
+                               std::size_t seat, LiveControls controls) {
+    if (box.width <= 0 || box.height <= 0) return;
     const auto put = [&](int x, int y, uint32_t rgb, unsigned alpha = 255) {
-        for (int dy = 0; dy < scale; ++dy)
-            for (int dx = 0; dx < scale; ++dx) {
-                auto& dest = pixels[(top + y * scale + dy) * stride + left + x * scale + dx];
+        const int left = box.x + x * box.width / kLiveControllerWidth;
+        const int right = box.x + (x + 1) * box.width / kLiveControllerWidth;
+        const int top = box.y + y * box.height / kLiveControllerHeight;
+        const int bottom = box.y + (y + 1) * box.height / kLiveControllerHeight;
+        for (int row = top; row < bottom; ++row)
+            for (int col = left; col < right; ++col) {
+                auto& dest = pixels[row * stride + col];
+                if (alpha == 255) {
+                    dest = 0xff000000 | rgb;
+                    continue;
+                }
                 uint32_t mixed = 0xff000000;
                 for (unsigned shift : {0u, 8u, 16u}) {
                     const unsigned src = (rgb >> shift) & 255;
@@ -60,20 +83,35 @@ inline void draw_live_controls(std::span<uint32_t> pixels, int stride, int view_
                 dest = mixed;
             }
     };
+    const auto letter = [&](int left, int top, const std::array<uint8_t, 7>& glyph, uint32_t colour) {
+        for (int y = 0; y < 7; ++y)
+            for (int x = 0; x < 5; ++x)
+                if (glyph[y] & (16 >> x)) put(left + x, top + y, colour);
+    };
     const auto disk = [&](int cx, int cy, int radius, uint32_t rgb, unsigned alpha = 255) {
         for (int y = -radius; y <= radius; ++y)
             for (int x = -radius; x <= radius; ++x)
                 if (x * x + y * y <= radius * radius) put(cx + x, cy + y, rgb, alpha);
     };
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x) {
-            const int edge_x = std::min(x, width - 1 - x);
-            const int edge_y = std::min(y, height - 1 - y);
+    for (int y = 0; y < kLiveControllerHeight; ++y)
+        for (int x = 0; x < kLiveControllerWidth; ++x) {
+            const int edge_x = std::min(x, kLiveControllerWidth - 1 - x);
+            const int edge_y = std::min(y, kLiveControllerHeight - 1 - y);
             if (edge_x + edge_y < 4) continue;
             const bool border = std::min(edge_x, edge_y) == 0 || edge_x + edge_y == 4;
-            put(x, y, border ? 0x858595 : 0x17151f, border ? 200 : 215);
+            put(x, y, border ? 0x77768a : 0x17151f);
         }
-    constexpr int cx = 26, cy = 24;
+    constexpr std::array<uint8_t, 7> numbers[] = {
+        {4, 12, 4, 4, 4, 4, 14}, {14, 17, 1, 2, 4, 8, 31},
+        {30, 1, 1, 14, 1, 1, 30}, {2, 6, 10, 18, 31, 2, 2},
+    };
+    if (seat < std::size(numbers)) {
+        letter(49, 5, numbers[seat], 0xf6f3ff);
+        letter(55, 5, {30, 17, 17, 30, 16, 16, 16}, 0xf6f3ff);
+    }
+    for (int x = 8; x < kLiveControllerWidth - 8; ++x) put(x, 15, 0x39364a);
+
+    constexpr int cx = 26, cy = 24 + kLiveControllerBodyY;
     const int sx = int(!(controls.bits & 0x40)) - int(!(controls.bits & 0x80));
     const int sy = int(!(controls.bits & 0x10)) - int(!(controls.bits & 0x20));
     for (int y = -16; y <= 16; ++y)
@@ -109,18 +147,17 @@ inline void draw_live_controls(std::span<uint32_t> pixels, int stride, int view_
         {91, 35, 3, 0xffdc37, {7, 2, 2, 2, 2, 18, 12}},      // Jump
     };
     for (const auto& b : buttons) {
+        const int y = b.y + kLiveControllerBodyY;
         const bool held = !(controls.bits & (1u << b.bit));
         const bool glow = controls.released & (1u << b.bit);
         if (held || glow) {
-            disk(b.x, b.y, 10, b.colour, held ? 220 : 110);
-            disk(b.x, b.y, 9, held ? 0xfff3e9 : b.colour, held ? 255 : 180);
+            disk(b.x, y, 11, b.colour, held ? 255 : 130);
+            disk(b.x, y, 9, held ? 0xfff3e9 : b.colour, held ? 255 : 180);
         } else {
-            disk(b.x, b.y, 9, 0x101018);
+            disk(b.x, y, 9, 0x101018);
         }
-        disk(b.x, b.y, 7, b.colour, held ? 255 : 175);
-        for (int y = 0; y < 7; ++y)
-            for (int x = 0; x < 5; ++x)
-                if (b.glyph[y] & (16 >> x)) put(b.x + x - 2, b.y + y - 3, 0x1b1221);
+        disk(b.x, y, 7, b.colour, held ? 255 : 185);
+        letter(b.x - 2, y - 3, b.glyph, 0x1b1221);
     }
 }
 

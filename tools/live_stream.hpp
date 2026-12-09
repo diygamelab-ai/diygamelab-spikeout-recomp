@@ -162,6 +162,7 @@ public:
 
     void picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels, std::size_t views, LiveControls controls) {
         if (!running() || !views || views > kSeats || pixels.size() != kWidth * kHeight) return;
+        const auto player = seat;
         if (views == 1) seat = 0;
         if (seat >= views) return;
         std::vector<uint32_t> copy(pixels.begin(), pixels.end());
@@ -178,6 +179,7 @@ public:
         }
         pending_.pixels[seat].swap(copy);
         pending_.controls[seat] = controls;
+        pending_.seats[seat] = player;
         pending_.mask |= 1u << seat;
         if (pending_.mask == (1u << views) - 1) {
             if (ready_.size() == kMaxPictures) ready_.pop_front();
@@ -255,6 +257,7 @@ private:
         std::size_t views = 0;
         std::array<std::vector<uint32_t>, kSeats> pixels;
         std::array<LiveControls, kSeats> controls{};
+        std::array<std::size_t, kSeats> seats{};
     };
 
     static void big(Bytes& out, uint64_t value, unsigned bytes) {
@@ -456,7 +459,9 @@ private:
                     }
                     for (std::size_t seat = 0; seat < current.views; ++seat) {
                         const auto view = viewport(size, current.views, seat);
-                        draw_live_controls(video, size.width, view.x, view.y, view.w, view.h, current.controls[seat]);
+                        const bool left_side = current.views > 1 && seat % 2 == 0;
+                        const auto box = live_control_box(size.width, size.picture_width, view.y, view.h, left_side);
+                        draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
                     }
                     previous_hud = hud;
                 }
