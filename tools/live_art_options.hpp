@@ -13,8 +13,8 @@ struct LiveArtOptions {
 };
 
 inline constexpr std::array kLiveFighterFolders{"spike", "white", "linda", "tenshin"};
-inline constexpr std::array kLiveArtFolders{"spike", "white", "linda", "tenshin", "empty-seat", "empty-side"};
-inline constexpr std::array kLiveArtLabels{"Spike", "White", "Linda", "Tenshin", "Empty seat", "Empty side"};
+inline constexpr std::array kLiveArtFolders{"spike", "white", "linda", "tenshin", "empty-seat", "empty-side", "solo-left", "solo-right"};
+inline constexpr std::array kLiveArtLabels{"Spike", "White", "Linda", "Tenshin", "Empty seat", "Empty side", "Solo left", "Solo right"};
 using LiveArtProfiles = std::array<LiveArtOptions, kLiveArtFolders.size()>;
 
 } // namespace tools

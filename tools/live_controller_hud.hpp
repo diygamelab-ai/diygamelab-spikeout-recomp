@@ -46,12 +46,12 @@ struct LiveControllerBox {
 constexpr int kLiveControllerWidth = 130, kLiveControllerHeight = 62;
 constexpr int kLiveControllerBodyY = 13;
 
-inline LiveControllerBox live_control_box(int view_x, int view_y, int view_width, int view_height, bool many_views) {
+inline LiveControllerBox live_control_box(int view_x, int view_y, int view_width, int view_height, bool near_bottom) {
     const int width = std::min(view_width * 33 / 100, view_height * 43 / 100);
     if (width <= 0) return {};
     const int height = width * kLiveControllerHeight / kLiveControllerWidth;
-    // Keep any teammate bars readable when the broadcast has only one view.
-    const int bottom = view_y + view_height * (many_views ? 98 : 85) / 100;
+    // Leave room for the teammate bars in a network game shown from one view.
+    const int bottom = view_y + view_height * (near_bottom ? 98 : 85) / 100;
     return {view_x + (view_width - width) / 2, bottom - height, width, height};
 }
 

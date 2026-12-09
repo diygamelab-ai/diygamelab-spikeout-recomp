@@ -21,7 +21,7 @@
 namespace tools {
 
 // The arcade's character numbers, independent of the cabinet/seat number.
-enum class LiveFighter : uint8_t { spike, white, linda, tenshin, empty_seat, empty_side, none = 0xff };
+enum class LiveFighter : uint8_t { spike, white, linda, tenshin, empty_seat, empty_side, solo_left, solo_right, none = 0xff };
 
 inline void create_live_art_folders(const std::filesystem::path& root) {
     for (const char* fighter : kLiveArtFolders) {

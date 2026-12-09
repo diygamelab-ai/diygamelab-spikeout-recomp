@@ -156,8 +156,9 @@ The game saves protected settings to youtube-live.ini on macOS or Windows.
 The broadcast includes the shown game's sound and any enabled room voice.
 
 Put optional transparent PNG or animated GIF files in live-art alongside
-settings.ini. Folders are spike, white, linda, tenshin, empty-seat and
-empty-side. Same-name files come first, followed by filename order.
+settings.ini. Folders are spike, white, linda, tenshin, empty-seat,
+empty-side, solo-left and solo-right. Same-name files come first,
+followed by filename order.
 Choose a single PNG, a PNG slideshow or a looping GIF for each folder.
 EOF
     fi

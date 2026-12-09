@@ -21,7 +21,7 @@ struct HudViewport {
     int x = 0, y = 0, width = 0, height = 0;
     HudPlayer player;
     int seat = -1; // Broadcast viewport, with its own seat label.
-    int name_x = 0, name_width = 0; // Optional side-rail name, in output pixels.
+    int name_x = 0, name_width = 0, name_y = -1; // Optional broadcast name, in output pixels.
 };
 
 struct HudPixel {

@@ -1262,9 +1262,9 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             return a.x + a.width < b.x + b.width;
         });
         const int rail_width = static_cast<int>(width) - rightmost->x - rightmost->width;
-        if (rail_width > 0)
-            markup += "<div class='net-brand' style='right:0px;bottom:" + px(8 * scale) +
-                      ";min-width:0px;width:" + px(static_cast<float>(rail_width)) +
+        const float brand_width = rail_width > 0 ? static_cast<float>(rail_width) : 132 * scale;
+        markup += "<div class='net-brand' style='right:0px;bottom:" + px(8 * scale) +
+                      ";min-width:0px;width:" + px(brand_width) +
                       ";font-size:" + px(14 * scale) + ";'>" + network_brand(version, "Version ") + "</div>";
     }
     for (const auto& view : views) {
@@ -1288,7 +1288,7 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
                 1.55f * static_cast<float>(view.name_width) / static_cast<float>(view.player.name.size()));
             markup += std::string("<div class='hud-text") + (view.player.local ? " gold" : "") +
                       "' style='left:" + px(static_cast<float>(view.name_x)) +
-                      ";top:" + px(static_cast<float>(view.y) + 5 * scale) +
+                      ";top:" + px(static_cast<float>(view.name_y >= 0 ? view.name_y : view.y) + 5 * scale) +
                       ";width:" + px(static_cast<float>(view.name_width)) +
                       ";text-align:center;font-size:" + px(size) + ";'>" + escape(view.player.name) + "</div>";
         }

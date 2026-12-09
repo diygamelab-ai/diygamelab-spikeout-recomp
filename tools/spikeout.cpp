@@ -1629,7 +1629,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (live_picture) {
                 if (const auto views = shared.live_direct_views.load(); views > 1)
                     shared.live.direct_picture(ring_place, timing.frames(), live_pixels, views, live_controls, fighter);
-                else shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls, fighter);
+                else shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls, fighter,
+                                         !networked && !shared.direct && live_views() == 1);
             }
         }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)
@@ -8220,8 +8221,17 @@ int main(int argc, char** argv) {
                     for (std::size_t tile = 0; tile < views; ++tile) {
                         const auto rect = tools::LiveStream::viewport(size, views, tile);
                         const auto seat = views == 1 ? shown_seat : tile;
-                        const auto rail = tools::LiveStream::side_viewport(size, views, tile);
-                        layout[tile] = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat), rail.x, rail.w};
+                        auto& view = layout[tile];
+                        view = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat)};
+                        if (views == 2) {
+                            view.name_x = rect.x;
+                            view.name_width = rect.w;
+                            view.name_y = std::max(0, rect.y - ui::kBroadcastNameHeaderAt720 * size.height / 720);
+                        } else if (views > 2 || (!network_playing && !direct_running)) {
+                            const auto rail = tools::LiveStream::side_viewport(size, views, tile);
+                            view.name_x = rail.x;
+                            view.name_width = rail.w;
+                        }
                         if (direct_running && views == 1) layout[tile].seat = static_cast<int>(direct_link.local_seat);
                     }
                     std::vector<ui::HudPixel> pixels;

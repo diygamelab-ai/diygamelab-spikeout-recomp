@@ -14,7 +14,7 @@ int main() {
         ~Cleanup() { std::error_code error; std::filesystem::remove_all(root, error); }
     } cleanup{root};
     tools::create_live_art_folders(root);
-    for (const char* name : tools::kLiveFighterFolders) CHECK(std::filesystem::is_directory(root / name));
+    for (const char* name : tools::kLiveArtFolders) CHECK(std::filesystem::is_directory(root / name));
 
     const SDL_Rect slot{10, 20, 80, 80};
     const auto tall = tools::live_art_fit(40, 80, slot);

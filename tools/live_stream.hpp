@@ -117,23 +117,20 @@ public:
         const int left = (size.width - size.picture_width) / 2;
         if (views == 1) return {left, 0, size.picture_width, size.height};
         if (views == 2) {
-            const int rail = left / 2;
-            const int width = (size.width - 2 * rail) / 2;
+            const int width = std::min(size.width / 2, size.height * kWidth / kHeight);
             const int height = width * kHeight / kWidth;
-            return {rail + static_cast<int>(seat) * width, (size.height - height) / 2, width, height};
+            const int margin = (size.width - 2 * width) / 2;
+            return {margin + static_cast<int>(seat) * width, (size.height - height) / 2, width, height};
         }
         return {left + static_cast<int>(seat % 2) * size.picture_width / 2,
                 static_cast<int>(seat / 2) * size.height / 2, size.picture_width / 2, size.height / 2};
     }
     static SDL_Rect side_viewport(Output size, std::size_t views, std::size_t tile) {
-        if (views == 1) return {};
-        const auto view = viewport(size, views, tile);
+        const auto view = viewport(size, views, views == 1 ? 0 : tile);
         const int left = viewport(size, views, 0).x;
         const int right = size.width - left;
-        const int top = views == 2 ? 0 : view.y;
-        const int height = views == 2 ? size.height : view.h;
-        return tile % 2 == 0 ? SDL_Rect{0, top, left, height}
-                             : SDL_Rect{right, top, size.width - right, height};
+        return tile % 2 == 0 ? SDL_Rect{0, view.y, left, view.h}
+                             : SDL_Rect{right, view.y, size.width - right, view.h};
     }
     void set_hud(std::vector<ui::HudPixel> pixels) {
         std::lock_guard guard(frame_lock_);
@@ -187,7 +184,7 @@ public:
     }
 
     void picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels, std::size_t views, LiveControls controls,
-                 LiveFighter fighter = LiveFighter::none) {
+                 LiveFighter fighter = LiveFighter::none, bool solo = false) {
         if (!running() || !views || views > kSeats || pixels.size() != kWidth * kHeight) return;
         const auto player = seat;
         if (views == 1) seat = 0;
@@ -208,6 +205,7 @@ public:
         pending_.controls[seat] = controls;
         pending_.seats[seat] = player;
         pending_.fighters[seat] = fighter;
+        pending_.solo = solo;
         pending_.mask |= 1u << seat;
         if (pending_.mask == (1u << views) - 1) {
             if (ready_.size() == kMaxPictures) ready_.pop_front();
@@ -300,6 +298,7 @@ private:
         uint64_t frame = 0;
         unsigned mask = 0;
         std::size_t views = 0;
+        bool solo = false;
         std::array<std::vector<uint32_t>, kSeats> pixels;
         std::array<LiveControls, kSeats> controls{};
         std::array<std::size_t, kSeats> seats{};
@@ -478,14 +477,21 @@ private:
                 }
                 if (!updated) ++repeated_;
                 std::array<LiveArt::Tile, kSeats> tiles{};
-                const auto decorated = current.views == 3 ? kSeats : current.views;
-                for (std::size_t seat = 0; seat < decorated && current.views > 1; ++seat) {
-                    const auto rail = side_viewport(size, current.views, seat);
-                    const auto fighter = seat < current.views ? current.fighters[seat] : LiveFighter::empty_side;
-                    tiles[seat] = {fighter, rail.y, rail.h, rail.x == 0, seat};
+                std::size_t decorated = 0;
+                if (current.views > 2) {
+                    decorated = kSeats;
+                    for (std::size_t seat = 0; seat < decorated; ++seat) {
+                        const auto rail = side_viewport(size, current.views, seat);
+                        const auto fighter = seat < current.views ? current.fighters[seat] : LiveFighter::empty_side;
+                        tiles[seat] = {fighter, rail.y, rail.h, seat % 2 == 0, seat};
+                    }
+                } else if (current.solo && current.views == 1) {
+                    decorated = 2;
+                    tiles[0] = {LiveFighter::solo_left, 0, size.height, true, 0};
+                    tiles[1] = {LiveFighter::solo_right, 0, size.height, false, 0};
                 }
                 const uint64_t ms = ticks * 1000 / kRate;
-                const bool art_changed = art.advance({tiles.data(), current.views > 1 ? decorated : 0}, ms);
+                const bool art_changed = art.advance({tiles.data(), decorated}, ms);
                 if (updated || hud != previous_hud || art_changed || current.views == 3) {
                     SDL_FillSurfaceRect(final.get(), nullptr, 0xff000000);
                     for (std::size_t seat = 0; seat < current.views && okay; ++seat) {
@@ -499,7 +505,7 @@ private:
                     if (!okay) break;
                     const int margin = viewport(size, current.views, 0).x;
                     const SDL_Rect picture{margin, 0, size.width - 2 * margin, size.height};
-                    if (current.views > 1)
+                    if (decorated)
                         art.draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
                                  ui::kBroadcastNameHeaderAt720 * size.height / 720);
                     if (current.views == 3) art.draw_empty_seat(final.get(), viewport(size, 3, 3), ms);
@@ -513,7 +519,7 @@ private:
                     }
                     for (std::size_t seat = 0; seat < current.views; ++seat) {
                         const auto view = viewport(size, current.views, seat);
-                        const auto box = live_control_box(view.x, view.y, view.w, view.h, current.views > 1);
+                        const auto box = live_control_box(view.x, view.y, view.w, view.h, current.views > 1 || current.solo);
                         draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
                     }
                     previous_hud = hud;
