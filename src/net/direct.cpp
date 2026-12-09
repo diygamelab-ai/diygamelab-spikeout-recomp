@@ -51,6 +51,8 @@ enum Kind : uint8_t {
     kBye,        // leaving
     kBeacon,     // host -> every network it is on (kDirectDiscoveryPort): build, room, name, seats, taken, started, port
     kPunch,      // host -> a joiner's addresses (the lobby's): only to open the host's router to them
+    kLiveRequest = 241,
+    kLivePicture = 242,
     kVoiceControl = 240, // optional extension, never holds up the arcade link
 };
 
@@ -150,6 +152,18 @@ struct DirectRoom::Impl {
     bool voice_capable = false;
     bool voice_only = false;
     std::vector<VoiceRoomLink::Control> voice_control;
+    static constexpr std::size_t live_pieces = (DirectRoom::kLivePreviewBytes + kPiece - 1) / kPiece;
+    struct Preview {
+        uint32_t sequence = 0;
+        std::array<bool, live_pieces> parts{};
+        std::vector<uint8_t> assembling, ready;
+    };
+    std::array<Preview, kDirectSeats> previews;
+    std::vector<uint8_t> live_out;
+    std::size_t live_out_piece = 0;
+    uint32_t live_sequence = 0;
+    bool live_requested = false;
+    Clock::time_point live_request_until{}, live_last_request{}, live_last_piece{};
     uint64_t session = 0;
     uint64_t expected_room = 0;
     uint8_t seats = 0, my_seat = 0xFF;
@@ -435,6 +449,35 @@ struct DirectRoom::Impl {
         const uint8_t from = r.u8();
         if (!r.ok || from >= seats || from == my_seat) return;
         Peer& p = peer[from];
+        if (kind == kLiveRequest || kind == kLivePicture) {
+            if (!started || !p.present || !p.mine.direct || !p.address || !p.address->same_place(d.from)) return;
+            if (kind == kLiveRequest) {
+                if (!hosting && from == 0 && r.p == r.end)
+                    live_request_until = Clock::now() + std::chrono::seconds(2);
+                return;
+            }
+            if (!hosting || !live_requested) return;
+            const uint32_t sequence = r.u32();
+            const auto piece = r.u8();
+            if (!r.ok || piece >= live_pieces) return;
+            const auto offset = static_cast<std::size_t>(piece) * kPiece;
+            const auto length = std::min(kPiece, DirectRoom::kLivePreviewBytes - offset);
+            if (static_cast<std::size_t>(r.end - r.p) != length) return;
+            auto& preview = previews[from];
+            if (sequence < preview.sequence) return;
+            if (sequence != preview.sequence) {
+                preview.sequence = sequence;
+                preview.parts.fill(false);
+                preview.assembling.resize(DirectRoom::kLivePreviewBytes);
+            }
+            if (preview.parts[piece] || preview.assembling.empty()) return;
+            preview.parts[piece] = true;
+            std::memcpy(preview.assembling.data() + offset, r.p, length);
+            if (std::all_of(preview.parts.begin(), preview.parts.end(), [](bool part) { return part; })) {
+                preview.ready = std::move(preview.assembling);
+            }
+            return;
+        }
         if (kind == kVoiceControl) {
             if (!voice_capable || !p.voice_capable || !p.present || !p.mine.direct ||
                 !p.address || !p.address->same_place(d.from) || static_cast<std::size_t>(r.end - r.p) > kVoiceControlBytes) return;
@@ -592,6 +635,24 @@ struct DirectRoom::Impl {
                     for (const Address& a : host_candidates) send_raw(a, w.out);
                 }
                 continue;
+            }
+            if (started && live_requested && now - live_last_request >= std::chrono::milliseconds(400)) {
+                live_last_request = now;
+                auto w = head(kLiveRequest);
+                w.u8(my_seat);
+                for (uint8_t s = 1; s < seats; ++s) send_peer(s, w);
+            }
+            if (!live_out.empty() && now - live_last_piece >= std::chrono::milliseconds(1)) {
+                live_last_piece = now;
+                if (now >= live_request_until) live_out.clear();
+                for (int budget = 0; budget < 3 && !live_out.empty(); ++budget) {
+                    const auto offset = live_out_piece * kPiece;
+                    auto w = head(kLivePicture);
+                    w.u8(my_seat); w.u32(live_sequence); w.u8(static_cast<uint8_t>(live_out_piece));
+                    w.bytes(live_out.data() + offset, std::min(kPiece, live_out.size() - offset));
+                    send_peer(0, w);
+                    if (++live_out_piece == live_pieces) live_out.clear();
+                }
             }
             // Pings, 20 a second before the start, 10 in the game.
             if (now - last_ping > std::chrono::milliseconds(started ? 100 : 50)) {
@@ -829,6 +890,34 @@ void DirectRoom::send_voice_control(uint8_t seat, std::span<const uint8_t> data)
     w.u8(m.my_seat);
     w.out.insert(w.out.end(), data.begin(), data.end());
     m.send_peer(seat, w);
+}
+
+void DirectRoom::request_live_previews(bool enabled) {
+    auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.hosting || enabled == m.live_requested) return;
+    m.live_requested = enabled;
+    if (!enabled) m.previews = {};
+}
+bool DirectRoom::live_preview_wanted() const {
+    auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    return !m.hosting && m.started && !m.stopped && m.ended.empty() && Clock::now() < m.live_request_until;
+}
+void DirectRoom::submit_live_preview(std::vector<uint8_t> frame) {
+    auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (frame.size() != kLivePreviewBytes || !m.live_out.empty() || Clock::now() >= m.live_request_until) return;
+    m.live_out = std::move(frame);
+    m.live_out_piece = 0;
+    ++m.live_sequence;
+}
+DirectRoom::LivePreviews DirectRoom::take_live_previews() {
+    auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    LivePreviews result;
+    for (std::size_t i = 0; i < result.size(); ++i) result[i].swap(m.previews[i].ready);
+    return result;
 }
 
 void DirectRoom::set_ready(bool ready) {

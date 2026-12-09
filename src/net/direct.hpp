@@ -115,6 +115,14 @@ public:
     View view() const;
     VoiceRoomLink voice_link();
     void send_voice_control(uint8_t seat, std::span<const uint8_t> data);
+    // Best-effort, bounded broadcast previews on the existing room path.
+    static constexpr std::size_t kLivePreviewWidth = 248, kLivePreviewHeight = 192;
+    static constexpr std::size_t kLivePreviewBytes = kLivePreviewWidth * kLivePreviewHeight + 3;
+    using LivePreviews = std::array<std::vector<uint8_t>, kDirectSeats>;
+    void request_live_previews(bool enabled);
+    bool live_preview_wanted() const;
+    void submit_live_preview(std::vector<uint8_t> frame);
+    LivePreviews take_live_previews();
     // This player ready (or not any more), before the start.
     void set_ready(bool ready);
     // The host: whether the room can start (every seat taken, ready, every pair connected directly), and why not.

@@ -150,22 +150,15 @@ EOF
     if [ "$local_multiplayer" = 1 ]; then
         cat <<'EOF'
 
-Live stream: install FFmpeg, then copy youtube-live.example.ini to
-youtube-live.ini in this player's settings folder. Fill in your private RTMPS
-address and stream key. Choose Live stream in the game menu to start or stop.
+Live stream: install FFmpeg and sign in under Player account. Fill in the
+YouTube push address, stream key, and an unused watching link in Live settings.
+The game saves protected settings to youtube-live.ini on macOS or Windows.
 The broadcast includes the shown game's sound and any enabled room voice.
-Put optional transparent PNG or animated GIF files in the automatically
-created live-art directory alongside settings.ini. Use the spike, white,
-linda and tenshin subfolders, with names such as spike.png or spike.gif.
-Live settings chooses a single PNG, a PNG slideshow or a looping GIF.
-Same-name files come first, then filename order. Settings and files are
-loaded when the broadcaster confirms Start stream.
-EOF
-        cat > "$stage/youtube-live.example.ini" <<'EOF'
-# Copy as youtube-live.ini into this player's settings folder.
-stream_url = rtmps://a.rtmps.youtube.com:443/live2
-stream_key =
-stream_quality = 720p
+
+Put optional transparent PNG or animated GIF files in live-art alongside
+settings.ini. Folders are spike, white, linda, tenshin, empty-seat and
+empty-side. Same-name files come first, followed by filename order.
+Choose a single PNG, a PNG slideshow or a looping GIF for each folder.
 EOF
     fi
     case $platform in

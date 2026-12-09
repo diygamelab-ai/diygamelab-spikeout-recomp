@@ -59,5 +59,28 @@ int main(){
   CHECK_EQ(bot.view().id, room.id);
   CHECK_EQ(host.view().seat[1].name, std::string("Bot"));
  }
+ {
+  DirectRoom host(42), guest(42);
+  CHECK(host.host("preview host", 2));
+  CHECK(guest.join({0x7f000001u, host.port()}, "preview guest"));
+  CHECK(until([&] { return guest.view().my_seat == 1; }));
+  guest.set_ready(true);
+  host.set_ready(true);
+  CHECK(until([&] { return host.can_start(); }));
+  CHECK(host.start());
+  CHECK(until([&] { return guest.started(); }));
+  CHECK(!guest.live_preview_wanted());
+  host.request_live_previews(true);
+  CHECK(until([&] { return guest.live_preview_wanted(); }));
+  std::vector<uint8_t> frame(DirectRoom::kLivePreviewBytes);
+  for (std::size_t i = 0; i < frame.size(); ++i) frame[i] = static_cast<uint8_t>(i);
+  guest.submit_live_preview(frame);
+  DirectRoom::LivePreviews received;
+  CHECK(until([&] { received = host.take_live_previews(); return !received[1].empty(); }));
+  CHECK(received[1] == frame);
+  CHECK(received[0].empty());
+  host.request_live_previews(false);
+  CHECK(until([&] { return !guest.live_preview_wanted(); }));
+ }
  return test::failures()?1:0;
 }

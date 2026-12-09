@@ -20,6 +20,7 @@ struct Result {
 
 // Fixed DIY Game Lab coordinator. Release builds do not accept runtime overrides.
 std::string base_url();
+Result live_request(const std::string& action, const std::string& value, const std::string& token);
 Result player_request(const std::string& action, const std::string& body, const std::string& token);
 Result login(const std::string& username, const std::string& password);
 Result game_login(const std::string& username, const std::string& password, const std::string& launch_id,

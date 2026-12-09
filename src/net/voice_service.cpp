@@ -94,6 +94,18 @@ std::string base_url() {
     return "https://spikeout-vos-server.diygamelab.com";
 }
 
+Result live_request(const std::string& action, const std::string& value, const std::string& token) {
+    Result result;
+    auto body = Json::object();
+    body.set(action == "reserve" ? "watchUrl" : "id", value);
+    const auto response = request("/v1/live/" + action, body, token, result.error, &result.http_status);
+    if (response && action == "reserve") {
+        result.room_id = (*response)["id"].as_string();
+        if (result.room_id.empty()) result.error = "Invalid live registration";
+    }
+    return result;
+}
+
 Result player_request(const std::string& action, const std::string& body, const std::string& token) {
     Result r;
     if (action != "state" && action != "profile" && action != "friends" && action != "ticket" && action != "resolve") { r.error = "Invalid player action"; return r; }

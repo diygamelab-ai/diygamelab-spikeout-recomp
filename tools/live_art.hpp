@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <iterator>
 #include <span>
 #include <string>
@@ -20,11 +21,10 @@
 namespace tools {
 
 // The arcade's character numbers, independent of the cabinet/seat number.
-enum class LiveFighter : uint8_t { spike, white, linda, tenshin, none = 0xff };
-inline constexpr std::array kLiveFighterFolders{"spike", "white", "linda", "tenshin"};
+enum class LiveFighter : uint8_t { spike, white, linda, tenshin, empty_seat, empty_side, none = 0xff };
 
 inline void create_live_art_folders(const std::filesystem::path& root) {
-    for (const char* fighter : kLiveFighterFolders) {
+    for (const char* fighter : kLiveArtFolders) {
         std::error_code error;
         std::filesystem::create_directories(root / fighter, error);
     }
@@ -52,11 +52,23 @@ public:
 
     explicit LiveArt(const std::filesystem::path& directory, LiveArtOptions options = {}) {
         if (directory.empty()) return;
-        const bool gif = options.mode == LiveArtMode::gif;
-        const std::string extension = gif ? ".gif" : ".png";
-        const auto hold_ms = static_cast<uint64_t>(std::clamp(options.seconds, 1, 60)) * 1000;
+        LiveArtProfiles profiles;
+        profiles.fill(options);
+        load(directory, profiles);
+    }
+
+    LiveArt(const std::filesystem::path& directory, const LiveArtProfiles& profiles) {
+        if (!directory.empty()) load(directory, profiles);
+    }
+
+private:
+    void load(const std::filesystem::path& directory, const LiveArtProfiles& profiles) {
         for (std::size_t i = 0; i < media_.size(); ++i) {
-            const std::string name = kLiveFighterFolders[i];
+            const auto options = profiles[i];
+            const bool gif = options.mode == LiveArtMode::gif;
+            const std::string extension = gif ? ".gif" : ".png";
+            const auto hold_ms = static_cast<uint64_t>(std::clamp(options.seconds, 1, 60)) * 1000;
+            const std::string name = kLiveArtFolders[i];
             auto& clip = media_[i];
             std::size_t memory_left = 96 * 1024 * 1024; // decoded image cache, per role
             for (const auto& path : files(directory / name, name + extension, extension)) {
@@ -74,14 +86,19 @@ public:
         }
     }
 
+public:
     bool advance(std::span<const Tile> tiles, uint64_t ms) {
+        for (const auto& tile : tiles) {
+            auto& start = started_[static_cast<uint8_t>(tile.fighter)];
+            if (!start || *start > ms) start = ms;
+        }
         bool changed = active_.size() != tiles.size();
         active_.resize(tiles.size());
         for (std::size_t i = 0; i < tiles.size(); ++i) {
             auto& item = active_[i];
             if (item.tile != tiles[i] || ms < item.since) {
                 item.tile = tiles[i];
-                item.since = ms;
+                item.since = std::min(ms, started_[static_cast<uint8_t>(tiles[i].fighter)].value_or(ms));
                 changed = true;
             }
             const auto index = static_cast<std::size_t>(tiles[i].fighter);
@@ -91,6 +108,15 @@ public:
         }
         redraw_ |= changed;
         return changed;
+    }
+
+    void draw_empty_seat(SDL_Surface* frame, SDL_Rect slot, uint64_t ms) {
+        const auto index = static_cast<uint8_t>(LiveFighter::empty_seat);
+        if (!started_[index]) started_[index] = ms;
+        auto* picture = media_[index].at(ms - *started_[index]);
+        if (!picture) return;
+        const auto fit = live_art_fit(picture->w, picture->h, slot);
+        if (fit.w && fit.h) SDL_BlitSurfaceScaled(picture, nullptr, frame, &fit, SDL_SCALEMODE_LINEAR);
     }
 
     void draw(SDL_Surface* frame, SDL_Rect game, int right_footer = 0, int name_header = 0) {
@@ -249,7 +275,8 @@ private:
         return IMG_GetAnimationDecoderStatus(decoder.get()) == IMG_DECODER_STATUS_COMPLETE ? std::move(clip) : Clip{};
     }
 
-    std::array<Clip, kLiveFighterFolders.size()> media_{};
+    std::array<Clip, kLiveArtFolders.size()> media_{};
+    std::array<std::optional<uint64_t>, 256> started_{};
     std::array<Surface, 2> backgrounds_{};
     std::vector<Active> active_;
     int footer_ = 0, header_ = 0;

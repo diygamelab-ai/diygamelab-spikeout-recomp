@@ -135,9 +135,14 @@ int main() {
         key(SDL_SCANCODE_RIGHT);
         CHECK(artwork.mode == tools::LiveArtMode::gif);
         CHECK_EQ(art_page().items.size(), std::size_t(1));
-        saved.live_art = artwork;
+        saved.live_art[0] = artwork;
+        saved.live_art[4] = {tools::LiveArtMode::gif, 11};
         CHECK(tools::save_settings(settings_file, saved));
-        const auto restored_artwork = tools::load_settings(settings_file).live_art;
+        const auto profiles = tools::load_settings(settings_file).live_art;
+        CHECK(profiles[4].mode == tools::LiveArtMode::gif);
+        CHECK_EQ(profiles[4].seconds, 11);
+        CHECK(profiles[3].mode == tools::LiveArtMode::single);
+        const auto restored_artwork = tools::load_settings(settings_file).live_art[0];
         CHECK(restored_artwork.mode == tools::LiveArtMode::gif);
         CHECK_EQ(restored_artwork.seconds, 6);
         std::filesystem::remove(settings_file);

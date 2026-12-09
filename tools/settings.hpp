@@ -80,7 +80,7 @@ constexpr bool menu_navigation_button(SDL_GamepadButton button) {
 }
 
 struct Settings {
-    LiveArtOptions live_art;
+    LiveArtProfiles live_art;
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
     // Picture shape: 0 the arcade's (496 x 384), 1 the window's, 2 16:10, 3 16:9,
@@ -261,10 +261,18 @@ inline Settings load_settings(const std::filesystem::path& path) {
     auto get_bool = [&](const char* key, bool& out) {
         if (auto it = v.find(key); it != v.end()) out = it->second == "1" || it->second == "on" || it->second == "true";
     };
-    int artwork_mode = static_cast<int>(s.live_art.mode);
-    get("live_art_mode", artwork_mode, 0, static_cast<int>(LiveArtMode::gif));
-    s.live_art.mode = static_cast<LiveArtMode>(artwork_mode);
-    get("live_art_seconds", s.live_art.seconds, 1, 60);
+    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
+        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
+        auto& art = s.live_art[i];
+        int mode = 0;
+        if (i < kLiveFighterFolders.size()) {
+            get("live_art_mode", mode, 0, static_cast<int>(LiveArtMode::gif));
+            get("live_art_seconds", art.seconds, 1, 60);
+        }
+        get((prefix + "_mode").c_str(), mode, 0, static_cast<int>(LiveArtMode::gif));
+        get((prefix + "_seconds").c_str(), art.seconds, 1, 60);
+        art.mode = static_cast<LiveArtMode>(mode);
+    }
     get("render_scale", s.render_scale, 0, 6);
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
@@ -369,8 +377,12 @@ inline std::string settings_text(const Settings& s) {
     o << "show_fps = " << (s.show_fps ? 1 : 0) << "\n";
     o << "show_net = " << (s.show_net ? 1 : 0) << "\n";
     o << "check_updates = " << (s.check_updates ? 1 : 0) << "\n";
-    o << "live_art_mode = " << static_cast<int>(s.live_art.mode) << "\n";
-    o << "live_art_seconds = " << s.live_art.seconds << "\n";
+    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
+        const auto& art = s.live_art[i];
+        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
+        o << prefix << "_mode = " << static_cast<int>(art.mode) << "\n";
+        o << prefix << "_seconds = " << art.seconds << "\n";
+    }
     o << "detailed_log = " << (s.detailed_log ? 1 : 0) << "\n";
     o << "send_reports = " << s.send_reports << "\n";
     o << "speakers = " << s.speakers << "\n";

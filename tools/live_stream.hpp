@@ -18,6 +18,7 @@
 #include "ui/test_hud.hpp"
 #include "live_controller_hud.hpp"
 #include "live_art.hpp"
+#include "live_secrets.hpp"
 #include <numeric>
 #include <span>
 #include <string>
@@ -35,15 +36,13 @@ namespace tools {
 enum class LiveQuality { p720, p1080, p1440, p2160 };
 
 struct LiveSettings {
-    std::string url, key;
+    std::string url, key, watch_url;
     LiveQuality quality = LiveQuality::p720;
 
     static LiveSettings read(const std::filesystem::path& file) {
-        std::ifstream in(file, std::ios::binary);
-        std::array<char, 8193> bytes{};
-        in.read(bytes.data(), bytes.size());
-        if (in.gcount() == static_cast<std::streamsize>(bytes.size())) return {};
-        std::string_view rest(bytes.data(), static_cast<std::size_t>(in.gcount()));
+        const auto loaded = live_secrets::load(file);
+        if (!loaded) return {};
+        std::string_view rest = *loaded;
         if (rest.starts_with("\xef\xbb\xbf")) rest.remove_prefix(3);
         LiveSettings result;
         while (!rest.empty()) {
@@ -55,6 +54,7 @@ struct LiveSettings {
             const auto name = trim(line.substr(0, equals)), value = trim(line.substr(equals + 1));
             if (name == "stream_url") result.url = value;
             if (name == "stream_key") result.key = value;
+            if (name == "watch_url") result.watch_url = value;
             if (name == "stream_quality") {
                 result.quality = LiveQuality::p720;
                 if (value == "1080p") result.quality = LiveQuality::p1080;
@@ -63,6 +63,14 @@ struct LiveSettings {
             }
         }
         return result;
+    }
+
+    bool save(const std::filesystem::path& path) const {
+        constexpr std::array qualities{"720p", "1080p", "1440p", "2160p"};
+        for (const auto* field : {&url, &key, &watch_url})
+            if (field->find_first_of("\r\n") != std::string::npos) return false;
+        return live_secrets::save(path, "stream_url = " + url + "\nstream_key = " + key +
+            "\nwatch_url = " + watch_url + "\nstream_quality = " + qualities[static_cast<std::size_t>(quality)] + "\n");
     }
 
     std::string destination() const {
@@ -108,28 +116,37 @@ public:
     static SDL_Rect viewport(Output size, std::size_t views, std::size_t seat) {
         const int left = (size.width - size.picture_width) / 2;
         if (views == 1) return {left, 0, size.picture_width, size.height};
+        if (views == 2) {
+            const int rail = left / 2;
+            const int width = (size.width - 2 * rail) / 2;
+            const int height = width * kHeight / kWidth;
+            return {rail + static_cast<int>(seat) * width, (size.height - height) / 2, width, height};
+        }
         return {left + static_cast<int>(seat % 2) * size.picture_width / 2,
-                views == 2 ? size.height / 4 : static_cast<int>(seat / 2) * size.height / 2,
-                size.picture_width / 2, size.height / 2};
+                static_cast<int>(seat / 2) * size.height / 2, size.picture_width / 2, size.height / 2};
     }
     static SDL_Rect side_viewport(Output size, std::size_t views, std::size_t tile) {
+        if (views == 1) return {};
         const auto view = viewport(size, views, tile);
-        const int picture_left = (size.width - size.picture_width) / 2;
-        const int picture_right = picture_left + size.picture_width;
-        return views > 1 && tile % 2 == 0 ? SDL_Rect{0, view.y, picture_left, view.h}
-                                          : SDL_Rect{picture_right, view.y, size.width - picture_right, view.h};
+        const int left = viewport(size, views, 0).x;
+        const int right = size.width - left;
+        const int top = views == 2 ? 0 : view.y;
+        const int height = views == 2 ? size.height : view.h;
+        return tile % 2 == 0 ? SDL_Rect{0, top, left, height}
+                             : SDL_Rect{right, top, size.width - right, height};
     }
     void set_hud(std::vector<ui::HudPixel> pixels) {
         std::lock_guard guard(frame_lock_);
         hud_ = std::make_shared<const std::vector<ui::HudPixel>>(std::move(pixels));
     }
 
-    void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}, LiveArtOptions art_options = {}) {
+    void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}, LiveArtProfiles art_options = {}) {
         if (state() != State::idle && state() != State::failed) return;
         join();
         {
             std::lock_guard guard(frame_lock_);
             pending_ = {};
+            direct_ = {};
             ready_.clear();
             hud_.reset();
         }
@@ -198,6 +215,23 @@ public:
             pending_ = {};
             pending_.views = views;
             pending_.frame = frame + 1;
+        }
+    }
+
+    void direct_picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels,
+                        std::size_t views, LiveControls controls, LiveFighter fighter) {
+        if (!running() || views < 2 || views > kSeats || seat >= views || pixels.size() != kWidth * kHeight) return;
+        std::lock_guard guard(frame_lock_);
+        direct_.views = views;
+        direct_.pixels[seat].assign(pixels.begin(), pixels.end());
+        direct_.controls[seat] = controls;
+        direct_.seats[seat] = seat;
+        direct_.fighters[seat] = fighter;
+        direct_.mask |= 1u << seat;
+        if (seat == 0 && direct_.mask == (1u << views) - 1) {
+            direct_.frame = frame;
+            if (ready_.size() == kMaxPictures) ready_.pop_front();
+            ready_.push_back(direct_);
         }
     }
 
@@ -391,7 +425,7 @@ private:
     }
 
     void run(std::stop_token stop, const std::string& destination, LiveQuality quality,
-             const std::filesystem::path& art_directory, LiveArtOptions art_options) {
+             const std::filesystem::path& art_directory, LiveArtProfiles art_options) {
         LiveArt art(art_directory, art_options);
         SDL_Process* process = encoder(destination, quality);
         bool okay = process != nullptr;
@@ -404,13 +438,10 @@ private:
             const auto start = Clock::now();
             auto due = start;
             Pictures current;
-            std::vector<uint32_t> grid(4 * kWidth * kHeight);
             std::vector<uint32_t> video(static_cast<std::size_t>(size.width) * size.height, 0xff000000);
             using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
-            Surface native(SDL_CreateSurfaceFrom(2 * kWidth, 2 * kHeight, SDL_PIXELFORMAT_ARGB8888, grid.data(), 8 * kWidth), SDL_DestroySurface);
             Surface final(SDL_CreateSurfaceFrom(size.width, size.height, SDL_PIXELFORMAT_ARGB8888, video.data(), 4 * size.width), SDL_DestroySurface);
-            const SDL_Rect picture{(size.width - size.picture_width) / 2, 0, size.picture_width, size.height};
-            if (!native || !final || !SDL_SetSurfaceBlendMode(native.get(), SDL_BLENDMODE_NONE)) okay = false;
+            if (!final) okay = false;
             std::shared_ptr<const std::vector<ui::HudPixel>> hud, previous_hud;
 
             std::array<int16_t, kAudioSamples> sound;
@@ -420,8 +451,11 @@ private:
             while (okay && !stop.stop_requested() && !SDL_WaitProcess(process, false, nullptr)) {
                 // Drain the child's progress pipe, keeping FFmpeg's diagnostic output private.
                 char report[4096];
-                if (progress && SDL_ReadIO(progress, report, sizeof(report)) && state() == State::connecting)
-                    state_ = State::streaming;
+                if (progress) {
+                    const auto count = SDL_ReadIO(progress, report, sizeof(report));
+                    if (ticks && count && state() == State::connecting)
+                        state_ = State::streaming;
+                }
                 if (Clock::now() < due) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     continue;
@@ -442,35 +476,33 @@ private:
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     continue;
                 }
-                if (updated) {
-                    if (current.views == 1) {
-                        for (int y = 0; y < 2 * kHeight; ++y)
-                            for (int x = 0; x < 2 * kWidth; ++x)
-                                grid[y * 2 * kWidth + x] = current.pixels[0][(y / 2) * kWidth + x / 2];
-                    } else {
-                        if (current.views < kSeats) std::fill(grid.begin(), grid.end(), 0xff14171c);
-                        for (std::size_t seat = 0; seat < current.views; ++seat) {
-                            const std::size_t top = current.views == 2 ? kHeight / 2 : (seat / 2) * kHeight;
-                            const auto left = (seat % 2) * kWidth;
-                            for (int y = 0; y < kHeight; ++y)
-                                std::copy_n(current.pixels[seat].begin() + y * kWidth, kWidth,
-                                            grid.begin() + (top + y) * 2 * kWidth + left);
-                        }
-                    }
-                } else {
-                    ++repeated_;
-                }
+                if (!updated) ++repeated_;
                 std::array<LiveArt::Tile, kSeats> tiles{};
-                for (std::size_t seat = 0; seat < current.views; ++seat) {
+                const auto decorated = current.views == 3 ? kSeats : current.views;
+                for (std::size_t seat = 0; seat < decorated && current.views > 1; ++seat) {
                     const auto rail = side_viewport(size, current.views, seat);
-                    tiles[seat] = {current.fighters[seat], rail.y, rail.h, rail.x == 0, current.seats[seat]};
+                    const auto fighter = seat < current.views ? current.fighters[seat] : LiveFighter::empty_side;
+                    tiles[seat] = {fighter, rail.y, rail.h, rail.x == 0, seat};
                 }
-                const bool art_changed = art.advance({tiles.data(), current.views}, ticks * 1000 / kRate);
-                if (updated || hud != previous_hud || art_changed) {
-                    okay = SDL_BlitSurfaceScaled(native.get(), nullptr, final.get(), &picture, SDL_SCALEMODE_LINEAR);
+                const uint64_t ms = ticks * 1000 / kRate;
+                const bool art_changed = art.advance({tiles.data(), current.views > 1 ? decorated : 0}, ms);
+                if (updated || hud != previous_hud || art_changed || current.views == 3) {
+                    SDL_FillSurfaceRect(final.get(), nullptr, 0xff000000);
+                    for (std::size_t seat = 0; seat < current.views && okay; ++seat) {
+                        std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> source(
+                            SDL_CreateSurfaceFrom(kWidth, kHeight, SDL_PIXELFORMAT_ARGB8888,
+                                                  current.pixels[seat].data(), kWidth * sizeof(uint32_t)),
+                            SDL_DestroySurface);
+                        const auto rect = viewport(size, current.views, seat);
+                        okay = source && SDL_BlitSurfaceScaled(source.get(), nullptr, final.get(), &rect, SDL_SCALEMODE_LINEAR);
+                    }
                     if (!okay) break;
-                    art.draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
-                             ui::kBroadcastNameHeaderAt720 * size.height / 720);
+                    const int margin = viewport(size, current.views, 0).x;
+                    const SDL_Rect picture{margin, 0, size.width - 2 * margin, size.height};
+                    if (current.views > 1)
+                        art.draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
+                                 ui::kBroadcastNameHeaderAt720 * size.height / 720);
+                    if (current.views == 3) art.draw_empty_seat(final.get(), viewport(size, 3, 3), ms);
                     if (hud) for (const auto& pixel : *hud) {
                         auto& background = video[pixel.index];
                         const unsigned inverse = 255 - (pixel.argb >> 24);
@@ -564,7 +596,7 @@ private:
     std::atomic<bool> capture_{false};
     std::atomic<uint64_t> repeated_{0};
     std::mutex frame_lock_, audio_lock_;
-    Pictures pending_;
+    Pictures pending_, direct_;
     std::shared_ptr<const std::vector<ui::HudPixel>> hud_;
     std::deque<Pictures> ready_;
     std::deque<int16_t> audio_;

@@ -78,7 +78,7 @@ int main() {
     LiveArt first(root);
     CHECK((draw_spike(first, 0) & 0x00ff0000u) != 0);
     CHECK((draw_spike(first, 5000) & 0x0000ff00u) == 0);
-    LiveArt slideshow(root, {tools::LiveArtMode::slideshow, 2});
+    LiveArt slideshow(root, tools::LiveArtOptions{tools::LiveArtMode::slideshow, 2});
     CHECK((draw_spike(slideshow, 0) & 0x00ff0000u) != 0);
     CHECK((draw_spike(slideshow, 1999) & 0x0000ff00u) == 0);
     CHECK_EQ(draw_spike(slideshow, 2000), 0xff00ff00u);
@@ -99,7 +99,7 @@ int main() {
         std::ofstream file(root / "spike" / "spike.gif", std::ios::binary);
         file.write(reinterpret_cast<const char*>(gif), sizeof gif);
     }
-    LiveArt animation(root, {tools::LiveArtMode::gif, 5});
+    LiveArt animation(root, tools::LiveArtOptions{tools::LiveArtMode::gif, 5});
     CHECK_EQ(draw_spike(animation, 20), 0xffff0000u);
     CHECK_EQ(pixel(3, 25), black);
     CHECK_EQ(draw_spike(animation, 119), 0xffff0000u);
