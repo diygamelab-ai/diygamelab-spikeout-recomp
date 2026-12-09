@@ -7943,6 +7943,21 @@ int main(int argc, char** argv) {
                 show_voice(player, direct_link.local_seat);
             }
             menu.set_play_hud(network_playing || direct_running, shared.gpu_3d ? shared.extend.load() : 0, players[shown_seat]);
+            if (shared.live.running() && !network_playing && !direct_running) {
+                players[0].name = player_name(settings);
+                players[0].local = true;
+                if (live_test_inputs) {
+                    // Exercise the normal broadcast HUD using named seats and known microphone states.
+                    players[0].voice_visible = true;
+                    players[0].voice_status = "Mic off";
+                    if (shared.boards > 1) {
+                        players[1].name = "QA Voice";
+                        players[1].speaking = shown_number[0] >= 2000;
+                    }
+                    if (shared.boards > 2) players[2].name = "QA Third";
+                    if (shared.boards > 3) players[3].name = "QA Fourth";
+                }
+            }
             static std::array<ui::HudPlayer, net::kMaxSeats> last_players;
             static std::size_t last_views = 0, last_shown = 0;
             if (shared.live.running() && menu_ready) {
