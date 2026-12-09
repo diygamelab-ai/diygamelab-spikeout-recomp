@@ -7,6 +7,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "live_art_options.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -78,6 +80,7 @@ constexpr bool menu_navigation_button(SDL_GamepadButton button) {
 }
 
 struct Settings {
+    LiveArtOptions live_art;
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
     // Picture shape: 0 the arcade's (496 x 384), 1 the window's, 2 16:10, 3 16:9,
@@ -258,6 +261,10 @@ inline Settings load_settings(const std::filesystem::path& path) {
     auto get_bool = [&](const char* key, bool& out) {
         if (auto it = v.find(key); it != v.end()) out = it->second == "1" || it->second == "on" || it->second == "true";
     };
+    int artwork_mode = static_cast<int>(s.live_art.mode);
+    get("live_art_mode", artwork_mode, 0, static_cast<int>(LiveArtMode::gif));
+    s.live_art.mode = static_cast<LiveArtMode>(artwork_mode);
+    get("live_art_seconds", s.live_art.seconds, 1, 60);
     get("render_scale", s.render_scale, 0, 6);
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
@@ -362,6 +369,8 @@ inline std::string settings_text(const Settings& s) {
     o << "show_fps = " << (s.show_fps ? 1 : 0) << "\n";
     o << "show_net = " << (s.show_net ? 1 : 0) << "\n";
     o << "check_updates = " << (s.check_updates ? 1 : 0) << "\n";
+    o << "live_art_mode = " << static_cast<int>(s.live_art.mode) << "\n";
+    o << "live_art_seconds = " << s.live_art.seconds << "\n";
     o << "detailed_log = " << (s.detailed_log ? 1 : 0) << "\n";
     o << "send_reports = " << s.send_reports << "\n";
     o << "speakers = " << s.speakers << "\n";

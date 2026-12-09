@@ -1,6 +1,7 @@
 #include "test.hpp"
 #include "ui/menu.hpp"
 #include "voice_playback.hpp"
+#include "live_menu.hpp"
 #include "voice_volume_menu.hpp"
 #include "settings.hpp"
 #include <RmlUi/Core.h>
@@ -100,6 +101,47 @@ int main() {
         CHECK(doc->GetElementById("r1")->IsClassSet("dim"));CHECK(doc->GetElementById("r2")->IsClassSet("dim"));
         key(SDL_SCANCODE_UP);CHECK(doc->GetElementById("r0")->IsClassSet("selected"));
         key(SDL_SCANCODE_DOWN);CHECK(doc->GetElementById("r3")->IsClassSet("selected"));
+        int streams_started = 0;
+        menu.open({"Live test", {}, {{"Live stream", {}, {}, {}, [&] {
+            menu.push(tools::confirm_live_stream([&] { ++streams_started; menu.close(); }, [&] { menu.pop(); }));
+        }}}});
+        key(SDL_SCANCODE_RETURN);
+        CHECK_EQ(menu.top_name(), std::string("Start live stream?"));
+        CHECK_EQ(streams_started, 0);
+        key(SDL_SCANCODE_RETURN); // Cancel is selected on open.
+        CHECK_EQ(menu.top_name(), std::string("Live test"));
+        CHECK_EQ(streams_started, 0);
+        key(SDL_SCANCODE_RETURN);
+        key(SDL_SCANCODE_ESCAPE);
+        CHECK_EQ(menu.top_name(), std::string("Live test"));
+        CHECK_EQ(streams_started, 0);
+        key(SDL_SCANCODE_RETURN);
+        key(SDL_SCANCODE_DOWN);
+        key(SDL_SCANCODE_RETURN);
+        CHECK_EQ(streams_started, 1);
+
+        tools::LiveArtOptions artwork;
+        std::function<ui::MenuPage()> art_page;
+        art_page = [&] { return tools::live_art_settings_page(artwork, [] {}, [&] { menu.replace(art_page()); }); };
+        menu.open(art_page());
+        CHECK_EQ(art_page().items.size(), std::size_t(1));
+        key(SDL_SCANCODE_RIGHT);
+        CHECK(artwork.mode == tools::LiveArtMode::slideshow);
+        CHECK_EQ(art_page().items.size(), std::size_t(2));
+        key(SDL_SCANCODE_DOWN);
+        key(SDL_SCANCODE_RIGHT);
+        CHECK_EQ(artwork.seconds, 6);
+        key(SDL_SCANCODE_UP);
+        key(SDL_SCANCODE_RIGHT);
+        CHECK(artwork.mode == tools::LiveArtMode::gif);
+        CHECK_EQ(art_page().items.size(), std::size_t(1));
+        saved.live_art = artwork;
+        CHECK(tools::save_settings(settings_file, saved));
+        const auto restored_artwork = tools::load_settings(settings_file).live_art;
+        CHECK(restored_artwork.mode == tools::LiveArtMode::gif);
+        CHECK_EQ(restored_artwork.seconds, 6);
+        std::filesystem::remove(settings_file);
+
         // Four complete seat rows, long account labels and existing connection/mode fields.
         for(const auto dimensions : {Rml::Vector2i{960,720},Rml::Vector2i{1280,720},Rml::Vector2i{1920,1080}}) {
             context->SetDimensions(dimensions);context->SetDensityIndependentPixelRatio(static_cast<float>(dimensions.y)/720);

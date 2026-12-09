@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.23
+    VERSION 0.2.24
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -323,7 +323,7 @@ include(FetchContent)
 if(SPIKEOUT_FRONTEND OR SPIKEOUT_GPU)
     # On macOS use the bundled SDL so controller pairing can identify IOKit devices.
     if(NOT APPLE)
-        find_package(SDL3 CONFIG QUIET)
+        find_package(SDL3 3.4.0 CONFIG QUIET)
     endif()
     if(APPLE OR NOT SDL3_FOUND)
         set(SDL_SHARED OFF CACHE BOOL "" FORCE)
@@ -354,6 +354,25 @@ endif()
 # All fork builds use the same DIY Game Lab logo. CMake embeds the PNG for
 # SDL and adds the generated Explorer resource to Windows executables.
 if(SPIKEOUT_FRONTEND)
+    # SDL handles PNG itself. Build just the GIF decoder from SDL_image.
+    function(spikeout_fetch_gif_decoder)
+        set(BUILD_SHARED_LIBS OFF)
+        foreach(codec ANI AVIF BMP JPG JXL LBM PCX PNG PNM QOI SVG TGA TIF WEBP XCF XPM XV)
+            set(SDLIMAGE_${codec} OFF CACHE BOOL "" FORCE)
+        endforeach()
+        foreach(option BACKEND_IMAGEIO BACKEND_STB BACKEND_WIC GIF_SAVE SAMPLES TESTS VENDORED)
+            set(SDLIMAGE_${option} OFF CACHE BOOL "" FORCE)
+        endforeach()
+        set(SDLIMAGE_GIF ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(SDL3_image
+            GIT_REPOSITORY https://github.com/libsdl-org/SDL_image.git
+            GIT_TAG release-3.4.10
+            GIT_SHALLOW TRUE
+            GIT_SUBMODULES "")
+        FetchContent_MakeAvailable(SDL3_image)
+    endfunction()
+    spikeout_fetch_gif_decoder()
+
     set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(opus GIT_REPOSITORY https://github.com/xiph/opus.git GIT_TAG v1.5.2 GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(opus)
@@ -630,7 +649,7 @@ if(SPIKEOUT_ROM_DIR)
     # through the GPU.
     if(SPIKEOUT_FRONTEND)
         add_executable(spikeout tools/spikeout.cpp)
-        target_link_libraries(spikeout PRIVATE game_ram boot_rom m3net m3install SDL3::SDL3 spikeout_warnings)
+        target_link_libraries(spikeout PRIVATE game_ram boot_rom m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
         spikeout_window_app(spikeout)
         if(SPIKEOUT_GPU)
             target_link_libraries(spikeout PRIVATE m3gpu m3ui)
@@ -713,7 +732,7 @@ if(SPIKEOUT_LLVM_JIT)
     # game" screen on its first start, from the ROM set chosen in the window.
     if(SPIKEOUT_FRONTEND)
         add_executable(spikeout-jit tools/spikeout.cpp)
-        target_link_libraries(spikeout-jit PRIVATE spikeout_jit m3net m3install SDL3::SDL3 spikeout_warnings)
+        target_link_libraries(spikeout-jit PRIVATE spikeout_jit m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
         spikeout_window_app(spikeout-jit)
         target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_JIT)
         if(SPIKEOUT_GPU)
@@ -733,10 +752,10 @@ if(SPIKEOUT_BUILD_TESTS)
     target_include_directories(spikeout_live_controller_tests PRIVATE tools)
     target_link_libraries(spikeout_live_controller_tests PRIVATE spikeout_warnings)
     add_test(NAME live_controller COMMAND spikeout_live_controller_tests)
-    if(TARGET SDL3::SDL3)
+    if(TARGET SDL3_image::SDL3_image-static)
         add_executable(spikeout_live_art_tests tests/test_live_art.cpp)
         target_include_directories(spikeout_live_art_tests PRIVATE tools)
-        target_link_libraries(spikeout_live_art_tests PRIVATE SDL3::SDL3 spikeout_warnings)
+        target_link_libraries(spikeout_live_art_tests PRIVATE SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
         add_test(NAME live_art COMMAND spikeout_live_art_tests)
     endif()
     add_executable(spikeout_tests

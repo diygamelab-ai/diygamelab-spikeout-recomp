@@ -112,12 +112,19 @@ public:
                 views == 2 ? size.height / 4 : static_cast<int>(seat / 2) * size.height / 2,
                 size.picture_width / 2, size.height / 2};
     }
+    static SDL_Rect side_viewport(Output size, std::size_t views, std::size_t tile) {
+        const auto view = viewport(size, views, tile);
+        const int picture_left = (size.width - size.picture_width) / 2;
+        const int picture_right = picture_left + size.picture_width;
+        return views > 1 && tile % 2 == 0 ? SDL_Rect{0, view.y, picture_left, view.h}
+                                          : SDL_Rect{picture_right, view.y, size.width - picture_right, view.h};
+    }
     void set_hud(std::vector<ui::HudPixel> pixels) {
         std::lock_guard guard(frame_lock_);
         hud_ = std::make_shared<const std::vector<ui::HudPixel>>(std::move(pixels));
     }
 
-    void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}) {
+    void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}, LiveArtOptions art_options = {}) {
         if (state() != State::idle && state() != State::failed) return;
         join();
         {
@@ -136,8 +143,8 @@ public:
         state_ = State::connecting;
         capture_ = true;
         worker_ = std::jthread([this, destination = std::move(destination), quality,
-                                art_directory = std::move(art_directory)](std::stop_token stop) {
-            run(stop, destination, quality, art_directory);
+                                art_directory = std::move(art_directory), art_options](std::stop_token stop) {
+            run(stop, destination, quality, art_directory, art_options);
         });
     }
 
@@ -384,8 +391,8 @@ private:
     }
 
     void run(std::stop_token stop, const std::string& destination, LiveQuality quality,
-             const std::filesystem::path& art_directory) {
-        LiveArt art(art_directory);
+             const std::filesystem::path& art_directory, LiveArtOptions art_options) {
+        LiveArt art(art_directory, art_options);
         SDL_Process* process = encoder(destination, quality);
         bool okay = process != nullptr;
         if (process) {
@@ -453,16 +460,17 @@ private:
                 } else {
                     ++repeated_;
                 }
-                if (updated || hud != previous_hud) {
+                std::array<LiveArt::Tile, kSeats> tiles{};
+                for (std::size_t seat = 0; seat < current.views; ++seat) {
+                    const auto rail = side_viewport(size, current.views, seat);
+                    tiles[seat] = {current.fighters[seat], rail.y, rail.h, rail.x == 0, current.seats[seat]};
+                }
+                const bool art_changed = art.advance({tiles.data(), current.views}, ticks * 1000 / kRate);
+                if (updated || hud != previous_hud || art_changed) {
                     okay = SDL_BlitSurfaceScaled(native.get(), nullptr, final.get(), &picture, SDL_SCALEMODE_LINEAR);
                     if (!okay) break;
-                    std::array<LiveArt::Tile, kSeats> tiles{};
-                    for (std::size_t seat = 0; seat < current.views; ++seat) {
-                        const auto view = viewport(size, current.views, seat);
-                        tiles[seat] = {current.fighters[seat], view.y, view.h, current.views > 1 && seat % 2 == 0};
-                    }
-                    art.draw(final.get(), picture, {tiles.data(), current.views},
-                             ui::kBroadcastBrandFooterAt720 * size.height / 720);
+                    art.draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
+                             ui::kBroadcastNameHeaderAt720 * size.height / 720);
                     if (hud) for (const auto& pixel : *hud) {
                         auto& background = video[pixel.index];
                         const unsigned inverse = 255 - (pixel.argb >> 24);

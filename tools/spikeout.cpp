@@ -143,6 +143,7 @@ int gamerun_main(int argc, char** argv);
 #include "gpu/real3d_gpu.hpp"
 #include "ui/menu.hpp"
 #include "ui/test_hud.hpp"
+#include "live_menu.hpp"
 #endif
 
 #include <SDL3/SDL.h>
@@ -7085,6 +7086,17 @@ int main(int argc, char** argv) {
         return p;
     };
 #endif
+    std::function<ui::MenuPage()> live_options_page;
+    live_options_page = [&] {
+        return tools::live_art_settings_page(settings.live_art, changed,
+            [&] { menu.replace(live_options_page()); });
+    };
+    auto start_live = [&] {
+        if (live_destination.empty() || shared.live.running() ||
+            shared.live.state() == tools::LiveStream::State::stopping) return;
+        shared.live.start(live_destination, live_settings.quality, live_art_directory, settings.live_art);
+        menu.close();
+    };
     auto root_page = [&] {
         ui::MenuPage p{"", "", {}};
         // In a room (the menu closed with Esc doesn't leave it): first, and
@@ -7152,11 +7164,12 @@ int main(int argc, char** argv) {
                                return std::string{};
                            }, {}, [&] {
                                if (shared.live.running()) shared.live.stop();
-                               else if (!live_destination.empty()) {
-                                   shared.live.start(live_destination, live_settings.quality, live_art_directory);
-                                   menu.close();
-                               }
+                               else if (!live_destination.empty() &&
+                                        shared.live.state() != tools::LiveStream::State::stopping)
+                                   menu.push(tools::confirm_live_stream(start_live, [&] { menu.pop(); }));
                            }});
+        p.items.push_back({"Live settings", "Choose still pictures, a slideshow or a looping GIF.", {}, {},
+                           [&] { menu.push(live_options_page()); }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
             p.items.push_back({"Game", "Reset, the arcade's test menu, a service credit.", {}, {}, [&] { menu.push(game_page()); }});
@@ -7886,7 +7899,7 @@ int main(int argc, char** argv) {
             static bool started = false;
             if (!started) {
                 started = true;
-                shared.live.start(live_destination, live_settings.quality, live_art_directory);
+                shared.live.start(live_destination, live_settings.quality, live_art_directory, settings.live_art);
             }
         }
 #ifdef SPIKEOUT_GPU
@@ -7972,6 +7985,10 @@ int main(int argc, char** argv) {
                     if (shared.boards > 3) players[3].name = "QA Fourth";
                 }
             }
+            if (shared.live.running() && direct_running && players[0].name.empty()) {
+                players[0].name = player_name(settings);
+                players[0].local = true;
+            }
             static std::array<ui::HudPlayer, net::kMaxSeats> last_players;
             static std::size_t last_views = 0, last_shown = 0;
             if (shared.live.running() && menu_ready) {
@@ -7982,7 +7999,8 @@ int main(int argc, char** argv) {
                     for (std::size_t tile = 0; tile < views; ++tile) {
                         const auto rect = tools::LiveStream::viewport(size, views, tile);
                         const auto seat = views == 1 ? shown_seat : tile;
-                        layout[tile] = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat)};
+                        const auto rail = tools::LiveStream::side_viewport(size, views, tile);
+                        layout[tile] = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat), rail.x, rail.w};
                         if (direct_running) layout[tile].seat = static_cast<int>(direct_link.local_seat);
                     }
                     std::vector<ui::HudPixel> pixels;

@@ -1282,6 +1282,16 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             markup += std::string("<img class='hud-img' src='") + source + "' style='" + position(x, y) +
                       "width:" + px(size * sx) + ";height:" + px(size * sy) + ";'/>";
         };
+        if (view.name_width > 0 && !view.player.name.empty()) {
+            const float scale = static_cast<float>(height) / 720.0f;
+            const auto size = std::min(23.0f * scale,
+                1.55f * static_cast<float>(view.name_width) / static_cast<float>(view.player.name.size()));
+            markup += std::string("<div class='hud-text") + (view.player.local ? " gold" : "") +
+                      "' style='left:" + px(static_cast<float>(view.name_x)) +
+                      ";top:" + px(static_cast<float>(view.y) + 5 * scale) +
+                      ";width:" + px(static_cast<float>(view.name_width)) +
+                      ";text-align:center;font-size:" + px(size) + ";'>" + escape(view.player.name) + "</div>";
+        }
         const std::string name = view.player.name.empty() && view.seat >= 0
             ? std::to_string(view.seat + 1) + "P" : view.player.name;
         if (!name.empty()) {

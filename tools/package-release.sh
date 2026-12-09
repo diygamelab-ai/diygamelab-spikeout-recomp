@@ -59,6 +59,7 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
         [ -f "$2" ] || { echo "package-release.sh: no licence file for: $1 ($2): is it built in?" >&2; exit 1; }
         echo; printf '=%.0s' {1..78}; echo; echo "$1"; printf '=%.0s' {1..78}; echo; cat "$2"; }
     part "SDL 3 (zlib licence)" "$(dep sdl3)/LICENSE.txt"
+    part "SDL_image 3 (zlib licence, GIF decoder)" "$(dep sdl3_image)/LICENSE.txt"
     part "RmlUi (MIT)" "$(dep rmlui)/LICENSE.txt"
     part "RmlUi's SDL GPU renderer" "$repo/third_party/rmlui_sdl_gpu/LICENSE.txt"
     part "FreeType (FreeType Licence). Portions of this software are copyright (c) The FreeType Project (www.freetype.org). All rights reserved." "$(dep freetype)/docs/FTL.TXT"
@@ -153,10 +154,12 @@ Live stream: install FFmpeg, then copy youtube-live.example.ini to
 youtube-live.ini in this player's settings folder. Fill in your private RTMPS
 address and stream key. Choose Live stream in the game menu to start or stop.
 The broadcast includes the shown game's sound and any enabled room voice.
-Optional transparent PNGs go in the automatically created live-art directory
-under the same settings folder. Use spike/spike.png, white/white.png,
-linda/linda.png and tenshin/tenshin.png. The broadcaster loads them at start.
-Missing art leaves the corresponding side space black.
+Put optional transparent PNG or animated GIF files in the automatically
+created live-art directory alongside settings.ini. Use the spike, white,
+linda and tenshin subfolders, with names such as spike.png or spike.gif.
+Live settings chooses a single PNG, a PNG slideshow or a looping GIF.
+Same-name files come first, then filename order. Settings and files are
+loaded when the broadcaster confirms Start stream.
 EOF
         cat > "$stage/youtube-live.example.ini" <<'EOF'
 # Copy as youtube-live.ini into this player's settings folder.
