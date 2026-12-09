@@ -53,7 +53,7 @@ public:
         }
     }
 
-    void draw(SDL_Surface* frame, SDL_Rect game, std::span<const Tile> tiles) {
+    void draw(SDL_Surface* frame, SDL_Rect game, std::span<const Tile> tiles, int right_footer = 0) {
         const int left_width = game.x, right_x = game.x + game.w;
         const int right_width = frame->w - right_x;
         const std::array<SDL_Rect, 2> rails{{{0, 0, left_width, frame->h}, {right_x, 0, right_width, frame->h}}};
@@ -76,9 +76,11 @@ public:
                 if (!layer) continue;
                 const int margin_x = std::max(2, layer->w / 25);
                 const int margin_y = std::max(2, tile.height / 25);
+                const int bottom = tile.left ? tile.y + tile.height :
+                    std::min(tile.y + tile.height, frame->h - right_footer);
                 auto* portrait = portraits_[index].get();
                 const auto destination = live_art_fit(portrait->w, portrait->h,
-                    {margin_x, tile.y + margin_y, layer->w - 2 * margin_x, tile.height - 2 * margin_y});
+                    {margin_x, tile.y + margin_y, layer->w - 2 * margin_x, bottom - tile.y - 2 * margin_y});
                 if (destination.w && destination.h)
                     SDL_BlitSurfaceScaled(portrait, nullptr, layer, &destination, SDL_SCALEMODE_LINEAR);
             }

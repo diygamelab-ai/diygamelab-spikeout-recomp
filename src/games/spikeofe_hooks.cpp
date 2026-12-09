@@ -137,7 +137,12 @@ uint8_t hud_part(uint32_t by) {
 }
 void set_hud(TileSides& sides, int layer, int row, int column, uint32_t by) {
     const bool hud = by != 0;
-    sides.hud_mark(layer, row, column, hud_part(by));
+    // The face routine also draws the other players' names and energy bars.
+    // Its teammate rows start at 43-45, with a two-tile stride and a variant
+    // 18 columns to the left. The own portrait/bar is in the upper rows.
+    const bool teammate = by == 0x137D8 && layer == kHudLayer &&
+                          row >= 41 && row <= 48 && column >= 24 && column < 62;
+    sides.hud_mark(layer, row, column, hud_part(by), teammate);
     if (hud && layer == kHudLayer && row >= 0 && row < TileSides::kRows && column >= 0 && column < TileSides::kColumns)
         sides.hud_watch.touched[static_cast<std::size_t>(row * TileSides::kColumns + column)] = 1;
 }

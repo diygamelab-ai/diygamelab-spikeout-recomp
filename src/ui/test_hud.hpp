@@ -5,6 +5,8 @@
 
 namespace ui {
 
+inline constexpr int kBroadcastBrandFooterAt720 = 43;
+
 struct HudPlayer {
     std::string name;
     bool speaking = false;

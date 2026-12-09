@@ -48,9 +48,9 @@ constexpr const char* kNetworkBrandStyle =
     ".net-brand-title { position: absolute; top: 0; left: 0; width: 100%; color: #ffd34a; font-size: 1.18em; } "
     ".net-brand-version { display: block; padding-top: 1.24em; } ";
 
-std::string network_brand(std::string_view version) {
-    return "<div class='net-brand-title'>DIY Game Lab</div><div class='net-brand-version'>Version - " +
-           escape(std::string(version)) + "</div>";
+std::string network_brand(std::string_view version, std::string_view version_label = "Version - ") {
+    return "<div class='net-brand-title'>DIY Game Lab</div><div class='net-brand-version'>" +
+           std::string(version_label) + escape(std::string(version)) + "</div>";
 }
 
 int first_selectable(const MenuPage& p) {
@@ -387,6 +387,7 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
         ".hud-text { position: absolute; color: #ffffff; font-effect: outline(2dp #000000); white-space: nowrap; } "
         ".hud-text.gold { color: #ffd34a; } "
+        + std::string(kNetworkBrandStyle) +
         ".hud-img { position: absolute; } "
         "</style></head><body><div id='players'></div></body></rml>");
     if (!impl_->hud_doc) {
@@ -1257,8 +1258,14 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
     const auto px = [](float v) { return std::to_string(std::lround(v)) + "px"; };
     if (!views.empty() && views.front().seat >= 0 && !version.empty()) {
         const float scale = static_cast<float>(height) / 720.0f;
-        markup += "<div class='hud-text' style='right:" + px(12 * scale) + ";bottom:" + px(8 * scale) +
-                  ";font-size:" + px(12 * scale) + ";'>Test Version - " + escape(std::string(version)) + "</div>";
+        const auto rightmost = std::max_element(views.begin(), views.end(), [](const auto& a, const auto& b) {
+            return a.x + a.width < b.x + b.width;
+        });
+        const int rail_width = static_cast<int>(width) - rightmost->x - rightmost->width;
+        if (rail_width > 0)
+            markup += "<div class='net-brand' style='right:0px;bottom:" + px(8 * scale) +
+                      ";min-width:0px;width:" + px(static_cast<float>(rail_width)) +
+                      ";font-size:" + px(14 * scale) + ";'>" + network_brand(version, "Version ") + "</div>";
     }
     for (const auto& view : views) {
         const float sx = static_cast<float>(view.width) / 496.0f, sy = static_cast<float>(view.height) / 384.0f;

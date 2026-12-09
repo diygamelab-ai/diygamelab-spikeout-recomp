@@ -88,17 +88,21 @@ void TileSides::copy(int layer) {
         const uint8_t* pending = hud_pending_.data() + at;
         uint8_t* shown = hud_shown_.data() + at;
         std::fill_n(shown, kColumns, uint8_t{0});
+        const auto part_at = [&](int col) { return pending[col] & ~kHudTeammate; };
         std::array<bool, kScreen> placed{};
         for (int column = 0; column < kScreen; ++column) {
-            const uint8_t part = pending[column];
+            const auto part = part_at(column);
             if (!part || placed[static_cast<std::size_t>(column)]) continue;
             int end = column + 1; // (past the piece's last cell)
             for (int next = end; next < kScreen && next <= end + kHudGap; ++next)
-                if (pending[next] == part) end = next + 1;
+                if (part_at(next) == part) end = next + 1;
             const int twice_middle = column + end; // (in half columns)
             const uint8_t way = std::abs(twice_middle - kScreen) < 2 * kHudMiddle ? 0 : twice_middle < kScreen ? kHudLeft : kHudRight;
             for (int c = column; c < end; ++c)
-                if (pending[c] == part) shown[c] = way, placed[static_cast<std::size_t>(c)] = true;
+                if (part_at(c) == part) {
+                    shown[c] = static_cast<uint8_t>(way | (pending[c] & kHudTeammate));
+                    placed[static_cast<std::size_t>(c)] = true;
+                }
         }
     }
     for (int row = 0; row < kRows; ++row)

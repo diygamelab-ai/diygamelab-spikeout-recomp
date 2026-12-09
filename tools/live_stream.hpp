@@ -461,7 +461,8 @@ private:
                         const auto view = viewport(size, current.views, seat);
                         tiles[seat] = {current.fighters[seat], view.y, view.h, current.views > 1 && seat % 2 == 0};
                     }
-                    art.draw(final.get(), picture, {tiles.data(), current.views});
+                    art.draw(final.get(), picture, {tiles.data(), current.views},
+                             ui::kBroadcastBrandFooterAt720 * size.height / 720);
                     if (hud) for (const auto& pixel : *hud) {
                         auto& background = video[pixel.index];
                         const unsigned inverse = 255 - (pixel.argb >> 24);
@@ -472,7 +473,7 @@ private:
                     }
                     for (std::size_t seat = 0; seat < current.views; ++seat) {
                         const auto view = viewport(size, current.views, seat);
-                        const auto box = live_control_box(view.x, view.y, view.w, view.h);
+                        const auto box = live_control_box(view.x, view.y, view.w, view.h, current.views > 1);
                         draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
                     }
                     previous_hud = hud;

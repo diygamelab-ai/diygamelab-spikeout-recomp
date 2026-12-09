@@ -32,9 +32,10 @@ Offset colour_offset(uint32_t reg) { // signed 8 bits each, doubled
 
 TilegenRenderer::TilegenRenderer() : bottom_(kWidth * kHeight), top_(kWidth * kHeight) {}
 
-void TilegenRenderer::begin_frame() {
+void TilegenRenderer::begin_frame(bool filter_teammate_hud) {
     std::fill(bottom_.begin(), bottom_.end(), 0u);
     std::fill(top_.begin(), top_.end(), 0u);
+    broadcast_top_.assign(filter_teammate_hud ? top_.size() : 0, 0u);
     extend_ = next_extend_;
     row_look_ = {};
     const auto side = static_cast<std::size_t>(2 * extend_ * kHeight);
@@ -273,6 +274,10 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                 base = entry & 0x7F00;
             }
             uint32_t* out;
+            uint32_t* broadcast = nullptr;
+            if (!side && l.above && !broadcast_top_.empty() &&
+                !(sides && sides->hud_teammate(l.index, static_cast<int>(py / 8), static_cast<int>(px / 8))))
+                broadcast = broadcast_top_.data() + row + sx;
             uint32_t* moved = nullptr; // (Widescreen HUD: its pixels there too, and where they were marked)
             uint8_t* home = nullptr;
             uint32_t* under = nullptr; // (and what was under them: the layers drawn before)
@@ -301,6 +306,7 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                         std::copy_n(out, n, under), std::fill_n(moved, n, c), std::fill_n(home, n, uint8_t{1});
                     }
                     std::fill_n(out, n, c);
+                    if (broadcast) std::fill_n(broadcast, n, c);
                 }
                 sx += static_cast<int>(n);
                 continue;
@@ -309,6 +315,7 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                 if (const uint32_t c = pixel_colour(base, pixels[fx])) { // (0: transparent)
                     if (moved) under[i] = out[i], moved[i] = c, home[i] = 1;
                     out[i] = c;
+                    if (broadcast) broadcast[i] = c;
                 }
             sx += static_cast<int>(n);
         }

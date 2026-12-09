@@ -54,11 +54,11 @@ int main() {
                 const int view_width = views == 1 ? picture_width : picture_width / 2;
                 const int view_x = screen_left + (tile % 2) * view_width;
                 const int view_y = views == 2 ? height / 4 : tile / 2 * view_height;
-                const auto panel = tools::live_control_box(view_x, view_y, view_width, view_height);
+                const auto panel = tools::live_control_box(view_x, view_y, view_width, view_height, views > 1);
                 CHECK(panel.width > tools::kLiveControllerWidth);
                 CHECK(panel.x >= view_x && panel.x + panel.width < view_x + view_width);
                 CHECK(panel.y >= view_y && panel.y + panel.height < view_y + view_height);
-                CHECK_EQ(panel.y + panel.height, view_y + view_height * 85 / 100);
+                CHECK_EQ(panel.y + panel.height, view_y + view_height * (views > 1 ? 98 : 85) / 100);
                 CHECK(std::abs(2 * panel.x + panel.width - (2 * view_x + view_width)) <= 1);
             }
         }

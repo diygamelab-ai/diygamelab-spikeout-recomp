@@ -1266,7 +1266,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         if (((pictured && !skip_this) || live_picture) && !(shared.catching_up && !shared.watching) &&
             !shared.to_seat && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
             const auto drawing = clock::now();
-            if (line == 0) tilegen.begin_frame();
+            if (line == 0) tilegen.begin_frame(live_picture && live_views() > 1);
             tilegen.draw_line(bus, static_cast<int>(line));
             const double drawn = std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             draw_ms += drawn;
@@ -1606,7 +1606,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             real3d.set_quads(shared.quads);
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
-            tilegen.composite(live_pixels, real3d.image());
+            m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
             shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls, live_fighter(bus));
         }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)

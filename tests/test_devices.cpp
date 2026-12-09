@@ -383,6 +383,39 @@ TEST_CASE("tilegen: 4- and 8-bit tiles, scroll, line mask, transparency, colour 
     CHECK_EQ(out[TilegenRenderer::kWidth], 0xFF000000u); // line 1 not drawn: black
 }
 
+TEST_CASE("tilegen: the broadcast can omit teammate HUD without hiding it in the game") {
+    TileRam ram;
+    std::array<uint32_t, 64> regs{};
+    regs[0x20 / 4] = 1u << 12 | 1u << 8; // Layer 0, 4-bit, above the 3D.
+    regs[0x60 / 4] = 0x80000000u;
+    ram.put(0xF8000, 0x00110011u); // The first two cells both draw a solid red tile.
+    ram.put(0x22 * 32, 0x11111111u);
+    ram.put(0x100000 + 0x11 * 4, 0x001fu);
+    ram.put(0xF7000, 0xffff0000u);
+
+    TileSides sides;
+    sides.hud_mark(0, 0, 0, 3, true);
+    sides.hud_mark(0, 0, 1, 3);
+    sides.copy(0);
+    CHECK(sides.hud_teammate(0, 0, 0));
+    CHECK(!sides.hud_teammate(0, 0, 1));
+    CHECK_EQ(sides.hud(0, 0, 0), sides.hud(0, 0, 1)); // The normal widescreen HUD moves both.
+
+    TilegenRenderer renderer;
+    renderer.begin_frame(true);
+    renderer.draw_line(ram.bytes, regs, 0, &sides);
+    CHECK_EQ(renderer.top()[0], 0xffff0000u);
+    CHECK_EQ(renderer.broadcast_top()[0], 0u);
+    CHECK_EQ(renderer.broadcast_top()[8], 0xffff0000u);
+
+    renderer.begin_frame();
+    renderer.draw_line(ram.bytes, regs, 0, &sides);
+    CHECK_EQ(renderer.broadcast_top()[0], renderer.top()[0]);
+    sides.hud_mark(0, 0, 0, 0);
+    sides.copy(0);
+    CHECK(!sides.hud_teammate(0, 0, 0)); // A different screen can reuse the tile.
+}
+
 TEST_CASE("widescreen: the 2D layers' sides") {
     constexpr int w = TilegenRenderer::kWidth, h = TilegenRenderer::kHeight, e = 50, wide = w + 2 * e;
     std::vector<uint32_t> layer(w * h, 0xFF808080u), out;
