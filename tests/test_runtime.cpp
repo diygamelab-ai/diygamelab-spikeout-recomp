@@ -3,6 +3,7 @@
 #include "games/games.hpp"
 #include "runtime/memory_map.hpp"
 #include "runtime/rom.hpp"
+#include "runtime/tile_sides.hpp"
 
 #include <array>
 #include <cstring>
@@ -187,4 +188,22 @@ TEST_CASE("rom: load_rom_set reads, verifies and interleaves files from disk") {
     CHECK((set.region(RomRegionId::Vrom) == std::vector<uint8_t>{0x00, 0x11, 0x44, 0x55, 0x22, 0x33, 0x66, 0x77}));
 
     fs::remove_all(dir);
+}
+
+// The Widescreen HUD's pieces are one part's cells: the middle slot's HIT!! (or CHARGE) beside the hit's CHARGED
+// ATTACK on the right, two parts, stays in the middle while the other goes right (it went right with it).
+TEST_CASE("tile sides: a HUD piece is one part's cells") {
+    TileSides sides;
+    constexpr int row = 10, hit = 5, points = 1;
+    for (int c = 25; c < 37; ++c) sides.hud_mark(0, row, c, hit);
+    for (int c = 37; c < 62; ++c) sides.hud_mark(0, row, c, points);
+    for (int c = 3; c < 9; ++c) sides.hud_mark(0, row + 1, c, hit);   // (one part, a gap of two: one piece)
+    for (int c = 11; c < 20; ++c) sides.hud_mark(0, row + 1, c, hit);
+    for (int c = 25; c < 62; ++c) sides.hud_mark(0, row + 2, c, hit); // (one part over both: right, as before)
+    sides.copy(0);
+    for (int c = 25; c < 37; ++c) CHECK_EQ(sides.hud(0, row, c), uint8_t{0});
+    for (int c = 37; c < 62; ++c) CHECK_EQ(sides.hud(0, row, c), TileSides::kHudRight);
+    for (int c : {3, 8, 11, 19}) CHECK_EQ(sides.hud(0, row + 1, c), TileSides::kHudLeft);
+    CHECK_EQ(sides.hud(0, row + 1, 9), uint8_t{0}); // (the gap itself: nothing there)
+    CHECK_EQ(sides.hud(0, row + 2, 25), TileSides::kHudRight);
 }

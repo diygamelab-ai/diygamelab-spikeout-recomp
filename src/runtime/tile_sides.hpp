@@ -96,6 +96,41 @@ public:
     // state from before them still loads): set again as the game next draws them.
     void state(State& s);
 
+    // ---- The game's HUD (the window's "Widescreen HUD") ----
+    // Which of a layer's cells the game's HUD routines drew last (its energy,
+    // score, credits, other players' slots, radar panel: games/spikeofe_hooks.cpp),
+    // as against anything else drawn there since (a banner over the middle,
+    // a screen's text): set as the game draws, shown from its next copy of the
+    // layer, as the tiles are. In save states (a panel drawn once, the credits,
+    // would stay unmoved after a load until drawn again).
+    // `part`: which HUD part drew the cell (0: not the HUD's; the hooks' own numbers), so that two parts' texts side
+    // by side stay apart (the middle slot's HIT!! or CHARGE beside the hit's CHARGED ATTACK on the right).
+    void hud_mark(int layer, int row, int column, uint8_t part) {
+        if (layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns)
+            hud_pending_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)] = part;
+    }
+    // Where a HUD cell goes, as shown: 0 nowhere (not the HUD's, or a piece about the screen's middle: the
+    // continue screen's PRESS START BUTTON), kHudLeft or kHudRight. Each row's pieces (one part's cells, with
+    // gaps of up to kHudGap columns) go whole to the side their middle is on (the attract's (C)SEGA 1998 1999 starts
+    // just left of the middle), unless within kHudMiddle columns of the screen's middle.
+    static constexpr uint8_t kHudLeft = 1, kHudRight = 2;
+    static constexpr int kHudGap = 2, kHudMiddle = 4;
+    uint8_t hud(int layer, int row, int column) const {
+        return layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns
+                   ? hud_shown_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)]
+                   : 0;
+    }
+    // For the hooks: each layer's buffer in work RAM (0: not seen yet; from the copy routine), and the HUD layer's
+    // buffer as a HUD routine found it (`until`: the address it returns to, 0 none), so that what it wrote straight
+    // into the buffer is marked too (the energy bars: each entry it writes gets the buffer's changed bit).
+    std::array<uint32_t, kLayers> buffers{};
+    struct HudWatch {
+        uint32_t until = 0;
+        std::array<uint8_t, kRows * kColumns * 2> before{};
+        std::array<uint8_t, kRows * kColumns * 2> seen{};   // (the buffer at its last copy)
+        std::array<uint8_t, kRows * kColumns> touched{};    // (the cells a HUD part wrote since)
+    } hud_watch;
+
 private:
     struct Cell {
         uint16_t entry = 0;  // the layer buffer's form
@@ -113,6 +148,7 @@ private:
     std::array<uint32_t, kCells> shown_ = filled();
     std::array<uint16_t, kLayers> picture_{}; // (the picture's map; 0: none)
     bool black_ = false;                     // (the credits)
+    std::array<uint8_t, kLayers * kRows * kColumns> hud_pending_{}, hud_shown_{}; // (the HUD's cells)
     static constexpr std::array<uint32_t, kCells> filled() {
         std::array<uint32_t, kCells> a{};
         for (uint32_t& v : a) v = kEmpty;

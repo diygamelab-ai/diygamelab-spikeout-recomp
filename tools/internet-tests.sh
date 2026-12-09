@@ -119,11 +119,18 @@ judge() { # NAME FILE-TEXT [MAX_GAP_MS]
     local verdict=ok
     [ "$diff" = 0 ] || verdict=FAILED
     if [ "$max" -gt 0 ] && [ -n "$gap" ] && [ "$gap" -gt "$max" ]; then verdict="FAILED (a gap over $max ms)"; fi
+    # (what must never happen (tools/faults.hpp: a board failed, rollback refusing to go back): on stderr only before
+    # 2026-12-04, never read)
+    local fault
+    fault=$(printf '%s\n' "$text" | grep -E '^Faults: [1-9]' | tail -1 | tr -d '\r')
+    [ -n "$fault" ] && verdict="FAILED ($fault)"
+    # (and one with none: its run never came to its end (a crash, a hang killed, the game stopped))
+    printf '%s\n' "$text" | grep -qE '^Faults: ' || verdict="FAILED (never finished: no fault count)"
     [ "$verdict" = ok ] || failed=$((failed + 1))
     [ "${slow:-0}" -gt 0 ] && verdict="$verdict, SLOW ($slow seconds under 56.5 frames or with a stutter)"
     say "  $name: $verdict; ${diff:-?} hash checks differed; longest gap ${gap:-?} ms; $(printf '%s\n' "$text" | grep -oE '^Network: links:.*' | head -1 | sed 's/^Network: //'); $(printf '%s\n' "$text" | grep -oE '(caught up at frame [0-9]+: [^)]*\)?|seat [0-9] taken from frame [0-9]+)' | head -1)"
 }
-cs_text() { cs "$1" "grep -E '^Network|^Pace|^speed:|caught up|seat [0-9] taken|^Rollback: went' ~/$2.log"; }
+cs_text() { cs "$1" "grep -E '^Network|^Pace|^speed:|caught up|seat [0-9] taken|^Rollback: went|^Faults:' ~/$2.log"; } # (Faults: left out before 2026-12-04: the Codespaces' never read)
 
 rb="--net-rollback 12 --input-delay auto${NET_EXTRA:+ $NET_EXTRA}" # (as the window's Auto: tools::DelayTuner;
 # NET_EXTRA: more options for every machine, e.g. NET_EXTRA="--net-cut-through off" to compare the old link)
@@ -194,6 +201,27 @@ run_case() {
         else
             say "  a fifth spectator: FAILED (let in, or no word why)"; failed=$((failed + 1))
         fi ;;
+    spectator-window | spectator-window-one)
+        # (not in the default list: the window on this PC, alone, watching the UK host's game by code
+        # (SPIKEOUT_TEST_WATCH), India the second player; on every board, or on one (-one). Judged by
+        # tools/speed-check.ps1, as tools/spectate-window-test.ps1 judges its three windows on one PC: whether that
+        # test's SLOW is the shared PC's, 2026-12-03)
+        local exe="$repo/build/spikeout.exe" dir="$out/$name"
+        local mode="--net-every-board"; [ "$name" = spectator-window-one ] && mode="--net-one-board"
+        rm -rf "$dir"; mkdir -p "$dir"; cp "$exe" "$dir/spikeout.exe"; : > "$dir/portable.txt"
+        printf 'player_name = WATCHER\nshow_fps = 1\ncheck_updates = 0\nsend_reports = 0\n' > "$dir/settings.ini"
+        cs_play "$UK" h-$name FRAMES=7000 -- host 2 $rb --press 0:coin@1200 --press 0:start@1300 --press 0:beat@1700
+        local code; code=$(room_of "$UK" h-$name)
+        cs_play "$IN" i-$name FRAMES=6600 -- join "$code" $rb --press 1:coin@2400 --press 1:start@2500
+        seat_taken "$UK" h-$name 2
+        (cd "$dir" && SPIKEOUT_TEST_WATCH="$code" SPIKEOUT_NET_DEBUG=1 ./spikeout.exe "$roms" --frames 5000 $mode \
+            > "$dir/window.txt" 2> "$dir/window.err")
+        cs_done "$UK" h-$name; cs_done "$IN" i-$name
+        judge "UK (host)" "$(cs_text "$UK" h-$name)"; judge "India" "$(cs_text "$IN" i-$name)"
+        if grep -q 'watching a network game' "$dir/window.txt"; then say "  the window watched"
+        else say "  the window: FAILED (never watched)"; failed=$((failed + 1)); fi
+        powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$repo/tools/speed-check.ps1")" "$(cygpath -w "$dir/window.txt")" |
+            sed 's/^/  /' | head -24 ;;
     oneboard | oneboard-rb | mixed | mixed-host1)
         # (one board a PC on every machine: oneboard as weak devices play, no rollback, a delay of 2; oneboard-rb with
         # the window's Auto for players this far apart, rollback. Mixed, with rollback: mixed the host and this PC on

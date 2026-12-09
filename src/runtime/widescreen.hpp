@@ -55,6 +55,13 @@ public:
     static void composite(std::span<uint32_t> out, std::span<const uint32_t> bottom, std::span<const uint32_t> top,
                           std::span<const uint32_t> three_d, int extend);
 
+    // Widescreen HUD (TilegenRenderer::set_hud_shift): the picture above the 3D without the game's HUD
+    // (`home`: TilegenRenderer::hud_home, those pixels as `under`: hud_under; `top` as is when empty), to build the wide picture from; and the HUD as
+    // moved out (TilegenRenderer::hud, as wide as `wide`) put over that wide picture.
+    static std::span<const uint32_t> without_hud(std::span<const uint32_t> top, std::span<const uint8_t> home,
+                                                 std::span<const uint32_t> under, std::vector<uint32_t>& scratch);
+    static void put_hud(std::vector<uint32_t>& wide, std::span<const uint32_t> hud);
+
 private:
     // Fades: the pixels in from the edge their rate is measured over, the
     // pixels averaged at each end, the rows averaged each way (weighted to

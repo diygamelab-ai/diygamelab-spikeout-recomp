@@ -87,6 +87,7 @@
 // game).
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
+#include "games/spikeofe_hooks.hpp"
 #include "games/spikeofe_models.hpp"
 #include "recomp/context.hpp"
 #include "recomp/frame_timing.hpp"
@@ -105,6 +106,7 @@
 #include "net_frame.hpp"
 #include "netplay.hpp"
 #include "direct_link.hpp"
+#include "net/room_access.hpp"
 #include "net/compress.hpp"
 #include "net/install.hpp"
 #include "net/update.hpp"
@@ -115,6 +117,18 @@
 #include "bot_presses.hpp" // (tests: SPIKEOUT_TEST_BOT)
 #include "speed_report.hpp"
 #include "settings.hpp"
+#include "controller_pairing.hpp"
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+#include "bot_processes.hpp"
+#endif
+#ifdef SPIKEOUT_TEAMMATES
+int gamerun_main(int argc, char** argv);
+#endif
+#include "voice_chat.hpp"
+#include "voice_volume_menu.hpp"
+#include "voice_account.hpp"
+#include "player_social.hpp"
+#include "net/voice_service.hpp"
 #include "player_report.hpp" // (spikeout.log, crash reports, Report a problem)
 #include "pad_layouts.hpp"   // (layouts for pads and sticks SDL has none for: the community database, a generic one)
 #include "net_record.hpp"    // (a network game recorded: its state and every seat's inputs, gamerun --net-replay)
@@ -127,6 +141,7 @@
 #include "gpu/present.hpp"
 #include "gpu/real3d_gpu.hpp"
 #include "ui/menu.hpp"
+#include "ui/test_hud.hpp"
 #endif
 
 #include <SDL3/SDL.h>
@@ -143,6 +158,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -161,6 +177,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <set>
 #include <thread>
 #include <vector>
@@ -370,6 +387,9 @@ struct Shared {
     bool midi_burst = false;        // Supermodel's MIDI timing
     bool dma_instant = false;       // Real3D DMA done at once (Supermodel, MAME)
     bool sleep_pacing = false;      // board 0 sleeps between frames, not waits busy
+#ifdef SPIKEOUT_GPU
+    std::array<std::atomic<bool>, net::kMaxSeats> hud_playing{};
+#endif
     Sound* sound = nullptr;         // nullptr: muted
 
     // The 3D drawn by the GPU (one board): the game thread leaves each
@@ -378,6 +398,8 @@ struct Shared {
     // Widescreen: how far the full-screen viewports are opened out each side,
     // in screen pixels (m3::Real3dSceneBuilder::set_extend; 0: the arcade's).
     std::atomic<int> extend{0};
+    // And how far the game's HUD is moved out (Settings::hud_corners: the picture's sides, extend; 0 where it stays).
+    std::atomic<int> hud_by{0};
     struct GpuFrame {
         m3::Real3dScene scene;
         std::vector<uint32_t> bottom, top;
@@ -511,6 +533,13 @@ struct Shared {
     std::atomic<uint64_t> rollback_from{0}; // (rollback's snapshots and guesses from this frame on: a joiner's, once caught up)
     std::unique_ptr<tools::one_board::Game> one_board_game; // (this run's, else none)
     std::array<tools::one_board::Board*, kMaxBoards> one_board_parts{};
+    // (the game threads whose part (its board, bus, context: run_game's own) is still there: none is let go until no
+    // thread runs any more (run_game's PartsKept). The staying board's rules read the others' parts; one let go first, a
+    // bad memory access as the game stopped for a watcher's fresh state, net-window-cases w5, 2026-12-04. gamerun's
+    // boards outlive its threads as is)
+    std::mutex parts_lock;
+    std::condition_variable parts_left;
+    std::size_t parts_kept = 0;
     std::atomic<bool> one_board_wanted{false};            // (asked: set up at the next meeting)
     std::atomic<bool> one_board_back{false};              // (every board again: the module gone at a meeting, once it can be)
     m3::LinkRing* ring = nullptr;                         // (the run's: a board's packets counted with its state)
@@ -566,6 +595,38 @@ StickDirections stick_directions(int x, int y) {
     d.left = slice >= 3 && slice <= 5;
     d.down = slice >= 5 && slice <= 7;
     return d;
+}
+
+bool pad_input_held(SDL_Gamepad* pad, int code) {
+    if (!pad || !code) return false;
+    if (code < tools::kPadAxis) return SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(code - 1));
+    const auto axis = static_cast<SDL_GamepadAxis>((code - tools::kPadAxis) / 2);
+    const int value = SDL_GetGamepadAxis(pad, axis);
+    return (code - tools::kPadAxis) % 2 ? value > kAxisPressed : value < -kAxisPressed;
+}
+
+bool voice_key_conflicts(const tools::Settings& settings, int key) {
+    return tools::reserved_key(key) || std::find(settings.hotkey_keys.begin(), settings.hotkey_keys.end(), key) != settings.hotkey_keys.end() || key == SDL_SCANCODE_UNKNOWN || key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_BACKSPACE ||
+           key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER || key == SDL_SCANCODE_SPACE ||
+           key == SDL_SCANCODE_DELETE || key == SDL_SCANCODE_TAB || key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F2 ||
+           (key >= SDL_SCANCODE_F5 && key <= SDL_SCANCODE_F12) ||
+           std::any_of(settings.keys.begin(), settings.keys.end(), [key](const auto& keys) {
+               return std::find(keys.begin(), keys.end(), key) != keys.end();
+           });
+}
+
+bool voice_pad_conflicts(const tools::Settings& settings, int code) {
+    if (!code || !tools::valid_pad_input(code) || code == settings.pad_menu_button || tools::pad_hotkey_used(settings, code)) return true;
+    if (code >= tools::kPadAxis) {
+        const auto axis = static_cast<SDL_GamepadAxis>((code - tools::kPadAxis) / 2);
+        if (axis == SDL_GAMEPAD_AXIS_LEFTX || axis == SDL_GAMEPAD_AXIS_LEFTY) return true;
+    } else {
+        const auto button = static_cast<SDL_GamepadButton>(code - 1);
+        if (tools::menu_navigation_button(button) || button == SDL_GAMEPAD_BUTTON_GUIDE || button == SDL_GAMEPAD_BUTTON_TOUCHPAD)
+            return true;
+    }
+    const auto& buttons = settings.pad_buttons[0];
+    return std::find(buttons.begin(), buttons.end(), code) != buttons.end();
 }
 
 // A player's pad: which of the actions it holds, by their buttons (tools::Settings::pad_buttons).
@@ -728,7 +789,7 @@ std::string pad_input_name(int code, SDL_Gamepad* pad) {
 // no lock (issue 7, 2026-11-18: they were set to 0xFF, nothing held, and then to the buttons held; a frame starting in
 // between saw every button let go for that frame, a charge fired early a level lower: c2 as c1, c4 as c3).
 void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& settings, const std::array<SDL_Gamepad*, 2>& pads,
-                 bool test, bool service) {
+                 bool test, bool service, bool pairing_pending = false) {
     const bool* k = SDL_GetKeyboardState(nullptr);
     using Bytes = Screen::InputBytes;
     std::array<Bytes, kMaxBoards> bytes{};
@@ -741,11 +802,13 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
             else s.controls = static_cast<uint8_t>(s.controls & ~(1u << kActionBits[a].bit));
         }
     };
-    if (shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
+    if (!pairing_pending && shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
     Bytes& p1 = bytes[focus];
-    apply(p1, 0);
-    if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
-    if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
+    if (!pairing_pending) {
+        apply(p1, 0);
+        if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
+        if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
+    }
     for (std::size_t i = 0; i < bytes.size(); ++i) shared.screens[i].set_input(bytes[i]);
     shared.fast = k[SDL_SCANCODE_TAB];
 }
@@ -1120,6 +1183,25 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         std::lock_guard guard(shared.lock);
         shared.one_board_parts[index] = &part;
     }
+    // (this part, and the board it is made of, kept until every game thread has stopped running: Shared::parts_kept.
+    // Its turn finished first, so that none waits on it at a meeting meanwhile)
+    bool turn_finished = false;
+    {
+        std::lock_guard guard(shared.parts_lock);
+        ++shared.parts_kept;
+    }
+    struct PartsKept {
+        Shared& shared;
+        tools::Turns& turns;
+        std::size_t index;
+        bool& finished;
+        ~PartsKept() {
+            if (!finished) turns.finish(index), finished = true;
+            std::unique_lock lock(shared.parts_lock);
+            if (--shared.parts_kept == 0) shared.parts_left.notify_all();
+            else shared.parts_left.wait(lock, [this] { return shared.parts_kept == 0; });
+        }
+    } parts_kept{shared, turns, index, turn_finished};
     const bool goes = one_board && index != shown; // (handed over at shared.one_board_frame, if it comes)
     tools::net_frame::AutoBoard& auto_board = *shared.auto_board; // (Auto: this game's)
     m3::TilegenRenderer tilegen;
@@ -1163,11 +1245,18 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         if (linked && line % kTurnLines == kTurnLines - 1) {
             bus.netboard().sync(c.cycles());
             const auto met = meet_timing ? clock::now() : clock::time_point{};
+            // (the other cabinets' side runs waiting for their players' buttons in it: not this PC's work either. Counted
+            // as work, a far room without rollback (the side runs waiting ~5 ms a frame for a 140 ms player's buttons)
+            // made a fast PC "22.7 ms a frame": it stepped aside, and watched for good, the internet case oneboard,
+            // 2026-12-05. held_wait_seconds is this thread's alone)
+            const bool staying = one_board && part.cabinets; // (the board whose side runs wait: the others' threads only read)
+            const double held_before = staying ? one_board->held_wait_seconds() : 0.0;
             tools::one_board::Game::meet(part, line); // (--net-one-board: the other cabinet's blocks due)
+            const double held_ms = staying ? 1000 * (one_board->held_wait_seconds() - held_before) : 0.0;
             const auto passing = clock::now();
             turns.pass(index, !(one_board && shared.one_board_frame != ~0ull)); // (a board running its frame, every board here: spun on a while at the meeting)
             const double waited = std::chrono::duration<double, std::milli>(clock::now() - passing).count();
-            auto_board.wait(index, waited); // (Auto: not this board's work)
+            auto_board.wait(index, waited + held_ms); // (Auto: not this board's work)
             if (meet_timing) // (SPIKEOUT_NET_DEBUG: the module's link runs at the meetings, and the meetings' waits)
                 meet_ms += std::chrono::duration<double, std::milli>(passing - met).count(), pass_ms += waited;
             if (shared.rollback && shared.rollback->rewind(index)) throw tools::rollback::Rewound{}; // (gone back, with the others)
@@ -1270,10 +1359,18 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (shared.capture_armed)
                 start += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(0.3 / recomp::FrameTiming::kRefreshHz));
         }
-        const auto due = start + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
+        auto due = start + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
                                      static_cast<double>(timing.frames() - paced_from) / recomp::FrameTiming::kRefreshHz));
         auto now = clock::now();
         paced_known = true; // (frame skip: measured)
+        if (shared.spectating && shared.inputs) { // (a spectator: a late frame kept as lag, not caught up: tools::WatchPace)
+            const double moved = tools::WatchPace::shift(std::chrono::duration<double>(now - due).count(),
+                                                         tools::WatchPace::spare(*shared.inputs, shared.boards, timing.frames()));
+            if (moved != 0) {
+                const auto by = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(moved));
+                start += by, due += by;
+            }
+        }
         if (now - due > std::chrono::milliseconds(250)) { // too far behind: don't try to catch up
             start = now;
             paced_from = timing.frames();
@@ -1319,6 +1416,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     builder.set_model_nodes(model_names.nodes());
     builder.set_fog_over_nothing(shared.fog_over_nothing);
     m3::WideLayer wide_bottom, wide_top;
+    std::vector<uint32_t> no_hud; // (Widescreen HUD: the picture above the 3D without it)
     Shared::GpuFrame gpu_frame;
     int built_extend = 0;  // the widescreen extension the last frame was made with (asked for)
     uint64_t rebuilt = 0;  // frames made again, paused (GpuFrame::version)
@@ -1326,6 +1424,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto build_gpu_frame = [&] {
         built_extend = shared.extend;
         builder.set_extend(built_extend);
+        // (the HUD as the 2D was drawn: the tile generator's shift was set with its extension, a frame ago)
+        builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
+                                 tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
         model_names.refresh(bus.ram());
         builder.build(bus.real3d(), gpu_frame.scene);
         model_names.tag(gpu_frame.scene);
@@ -1339,11 +1440,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                               gpu_frame.extend, gpu_frame.bottom_wide, false,
                               drawn ? tilegen.bottom_own() : std::span<const uint32_t>(),
                               drawn ? tilegen.bottom_real() : std::span<const uint8_t>());
-            wide_top.build(tilegen.top(), drawn ? tilegen.top_side() : std::span<const uint32_t>(), gpu_frame.extend,
+            wide_top.build(drawn ? m3::WideLayer::without_hud(tilegen.top(), tilegen.hud_home(), tilegen.hud_under(), no_hud) : tilegen.top(),
+                           drawn ? tilegen.top_side() : std::span<const uint32_t>(), gpu_frame.extend,
                            gpu_frame.top_wide, true, drawn ? tilegen.top_own() : std::span<const uint32_t>(),
                            drawn ? tilegen.top_real() : std::span<const uint8_t>());
+            if (drawn) m3::WideLayer::put_hud(gpu_frame.top_wide, tilegen.hud()); // (Widescreen HUD)
         }
         tilegen.set_extend(gpu_frame.extend);
+        tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
         {
             const std::vector<uint32_t>& above = gpu_frame.extend > 0 ? gpu_frame.top_wide : gpu_frame.top;
             gpu_frame.covered = !above.empty() && std::all_of(above.begin(), above.end(), [](uint32_t p) { return (p >> 24) != 0; });
@@ -1362,6 +1466,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto run_started = clock::now(), frame_ended = clock::now();
     double run_ms = 0, input_ms = 0, frame_ms = 0, end_ms = 0;
     timing.on_frame_end = [&] {
+#ifdef SPIKEOUT_GPU
+        if (networked) shared.hud_playing[index] = bus.read32(0x110000) != 0;
+#endif
         // (rollback: a frame run again after going back, drawn and heard nothing: shown and heard the first time)
         const bool quiet = shared.rollback && shared.rollback->quiet(index, timing.frames());
         // (and catching up with the others, run on from a state: nobody looks; the sound still plays, so the music goes on)
@@ -1622,11 +1729,19 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         if (linked && timing.frames() < tools::kLinkSettingFrames) bus.write8(tools::kLinkSettingAddr, link_setting);
         // The menu: held here, between frames, until it closes. The picture
         // shape changed meanwhile: this frame made again for it (its 3D from
-        // the Real3D's memory as it is, its 2D's sides from the layers; those
-        // the tile generator draws itself come with the next frame).
+        // the Real3D's memory as it is, its 2D drawn again from the layers as
+        // they are).
         while (shared.paused && !networked && !shared.direct && !shared.quit) { // (network play goes on: the others play)
             repace = true;
-            if (shared.gpu_3d && index == shown && shared.extend != built_extend) {
+            const int extend_wanted = shared.extend;
+            const int hud_wanted = std::min(shared.hud_by.load(), extend_wanted);
+            if (shared.gpu_3d && index == shown &&
+                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift())) {
+                // (the 2D drawn again for it too, its sides and the HUD (Widescreen HUD turned on or off) where they
+                // now go: the layers as the frame left them)
+                tilegen.set_extend(extend_wanted);
+                tilegen.set_hud_shift(hud_wanted);
+                tilegen.redraw(bus);
                 build_gpu_frame();
                 gpu_frame.version = ++rebuilt;
                 std::lock_guard<std::mutex> guard(shared.lock);
@@ -1702,6 +1817,17 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 const bool aside_now = shared.aside_frame && frame == shared.aside_frame; // (our board's state to all, as leaving)
                 const bool parting = (shared.parting_frame && frame == shared.parting_frame) || aside_now;
                 const std::vector<uint8_t> seats = tools::net_frame::board_requests(*shared.netplay, shared.boards, index, frame, parting);
+                // (leaving with no machine wanting this board's state (every other runs every board): parted here, as
+                // gamerun's leave_next. The run's end waited on the state's sending that never came: the window ran on
+                // past its parting, its own inputs stopped there, and stood for good: net-window-cases w5, 2026-12-07)
+                if (parting && !aside_now && seats.empty()) {
+                    shared.parted = true;
+                    if (shared.parting_ends_run) {
+                        shared.quit = true;
+                        if (shared.watchdog) shared.watchdog->arm(false);
+                        shared.inputs->close();
+                    }
+                }
                 if (!seats.empty()) // (one state for all who asked)
                     c.request_snapshot([&, seats, frame, parting, aside_now, backup_now, board_walk](uint32_t) {
                         const auto when = tools::net_frame::board_state_when(*shared.netplay, *shared.inputs, shared.rollback != nullptr,
@@ -1713,7 +1839,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                             return;
                         }
                         if (when == tools::net_frame::StateNow::again) return;
-                        if (!parting && shared.real_netboard) { // (by backup to those that get them; whole to the rest)
+                        if (tools::net_frame::state_by_backup(shared.real_netboard, parting, aside_now, shared.backups)) {
+                            // (by backup to those that get them; whole to the rest)
                             const auto [by_backup, whole] = tools::net_frame::backup_or_whole(*shared.netplay, seats);
                             if (!by_backup.empty()) {
                                 backup_now(frame, by_backup);
@@ -1735,6 +1862,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 if (aside_now) { // (stepped aside: watching from here, a joiner of our own seat; CatchUp asks for it again)
                     shared.aside_frame = 0;
                     shared.catching_up = true, shared.watching = true;
+                    shared.rollback_from = ~0ull; // (rollback: no guesses or snapshots until caught up again, as a joiner's: g22je -Players 4, 2026-12-03)
                     std::printf("spikeout: stepped aside at frame %llu: watching, the seat kept\n", static_cast<unsigned long long>(frame));
                 }
             }
@@ -1881,12 +2009,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     catch_up.on_stuck = [&shared](const std::string& what, uint64_t at) { shared.problems->note("join", what, at); };
                 // (a watcher run on from a fresh state: its boards, and this catch-up, made anew; watching on)
                 if (shared.watching && !catch_up.watching && !catch_up.from) catch_up.keep_watching();
+                // (this frame's own work, as SlowPlay measures it: a watcher's pace proved before its seat is asked for)
+                catch_up.work(one_board && shared.one_board_frame != ~0ull ? auto_board.last_work_ms(shown) : auto_board.busiest_last_ms(), "spikeout");
                 const bool done = catch_up.frame_end(*shared.netplay, shared.boards, shown, shared.spectating, frame, "spikeout");
                 shared.catch_up_behind = catch_up.behind; // (for the loading screen)
                 shared.catch_up_start = catch_up.start_behind;
                 shared.watching = catch_up.watching;
                 if (done) {
-                    shared.rollback_from = frame + 2; // (rollback: snapshots and guesses again, every board from there)
+                    shared.rollback_from = frame + tools::net_frame::kCatchUpRollbackAhead; // (rollback: snapshots and guesses again, every board from there)
                     shared.catching_up = false, shared.watching = false;
                     // (Auto: too slow catching up for every board, one board at once: docs/slow-players.md, step 3)
                     if (shared.one_board == Shared::OneBoard::automatic && !shared.spectating && shared.one_board_game &&
@@ -1897,6 +2027,12 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     }
                     shared.netplay->session().take_seat(catch_up.take_at, catch_up.take_frame, catch_up.take_rate); // (a cabinet joined in progress; else nothing)
                 }
+            } else if (index == shown && shared.netplay && !shared.spectating) {
+                // (our cabinet's frame still ahead: reached before the room gets there, else moved or not taken after
+                // all: tools::net_frame::SeatPromise; cancelled, watching again as a step aside's)
+                static tools::net_frame::SeatPromise promise;
+                if (promise.frame_end(*shared.netplay, shown, frame, "spikeout"))
+                    shared.catching_up = true, shared.watching = true, shared.rollback_from = ~0ull; // (as a step aside's)
             }
             if (index == shown) {
                 const Screen::InputBytes now = out.input();
@@ -2111,10 +2247,12 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         shared.rollback->attach(index, [&](m3::State& st) {
             // (one board: the boards on side runs, made by this one's module, their network boards with it; first:
             // board_state ends with its check that nothing follows it)
-            if (part.cabinets)
+            if (part.cabinets) {
+                std::lock_guard guard(shared.rollback->parts_lock()); // (none made whole or handed back meanwhile)
                 for (std::size_t b = 0; b < shared.boards; ++b)
                     if (b != index && shared.one_board_parts[b] && !shared.rollback->active(b))
                         shared.one_board_parts[b]->bus.netboard().state(st);
+            }
             tools::board_state(st, c, timing, {});
         });
         shared.rollback->save(index, timing.frames());
@@ -2152,6 +2290,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     if (failed) {
         std::printf("spikeout: board %zu failed at frame %llu: %s: the game stops\n", index,
                     static_cast<unsigned long long>(timing.frames()), why.c_str());
+        tools::faults::note("board " + std::to_string(index) + " failed: " + why);
         turns.abort("board " + std::to_string(index) + " failed: " + why);
     }
     tools::one_board::Game::stopped(part); // (--net-one-board: this player's board stopped, the other's shadow with it)
@@ -2168,7 +2307,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     if (index == shown && speed.measured()) std::printf("%s\n", speed.summary().c_str()); // (tools/speed_report.hpp)
     if (index == shown && shared.netplay) // (the made packets' check, all of it in one line: as gamerun's "Node check:")
         std::printf("net: node check: %s\n", shared.netplay->node_check().report().c_str());
-    turns.finish(index);
+    if (index == shown) { // (what must never happen, counted: as gamerun's "Faults:", read by the window tests: tools/faults.hpp)
+        if (tools::faults::count()) std::printf("Faults: %u (the first: %s)\n", tools::faults::count(), tools::faults::first().c_str());
+        else std::printf("Faults: 0\n");
+    }
+    turns.finish(index), turn_finished = true;
     std::lock_guard<std::mutex> guard(shared.lock);
     out.stopped = why.empty() ? "quit" : why;
     out.eeprom.assign(bus.eeprom().words().begin(), bus.eeprom().words().end());
@@ -2193,6 +2336,7 @@ void set_up_one_board(Shared& shared) {
     u.spectating = shared.spectating;
     u.rollback = shared.rollback.get();
     u.guess_ahead = shared.rollback_frames;
+    u.rollback_from = &shared.rollback_from;
     u.inputs = shared.inputs;
     shared.one_board_frame = tools::net_frame::set_up_one_board(*shared.one_board_game, u);
     std::printf("spikeout: one board here from frame %llu: the other cabinet held whole until the game is calm, then made from "
@@ -2663,11 +2807,92 @@ void save_nvram(const std::string& folder, const Shared& shared, std::size_t boa
     }
 }
 
+struct RoomVoice {
+    tools::VoiceChat voice;
+    bool voice_started = false;
+    ~RoomVoice() { stop_voice(); }
+
+    std::string voice_status() const {
+        std::lock_guard guard(voice_lock);
+        return voice_error;
+    }
+    void pause_voice() {
+        voice_worker.request_stop();
+        voice_started = false;
+    }
+    void stop_voice() {
+        pause_voice();
+        if (voice_worker.joinable()) voice_worker.join();
+    }
+    void start_voice(net::Session& session, bool host, tools::VoiceAccount& account,
+                     const std::string& game_session, const std::string& secret,
+                     const std::string& game_code, uint8_t seat) {
+        if (voice_started || !voice_worker_done.load()) return;
+        if (voice_worker.joinable()) voice_worker.join();
+        set_voice_status({});
+        voice_started = true;
+        voice_worker_done = false;
+        voice_worker = std::jthread([this, &session, host, &account, game_session, secret, game_code, seat](std::stop_token stop) {
+            run_voice(session, host, account, game_session, secret, game_code, seat, stop);
+            voice_worker_done = true;
+        });
+    }
+
+private:
+    mutable std::mutex voice_lock;
+    std::string voice_error;
+    std::atomic<bool> voice_worker_done{true};
+    std::jthread voice_worker;
+
+    void set_voice_status(std::string error) {
+        std::lock_guard guard(voice_lock);
+        voice_error = std::move(error);
+    }
+    void run_voice(net::Session& session, bool host, tools::VoiceAccount& account, const std::string& game_session,
+                   const std::string& secret, const std::string& game_code, uint8_t seat, std::stop_token stop) {
+        const std::string token = account.access_token();
+        const auto room = host ? net::voice_service::create_room(token, game_session, game_code, seat, secret)
+                               : net::voice_service::join_room(token, game_session, secret, seat);
+        if (!room.ok()) { set_voice_status(room.error); return; }
+        if (!stop.stop_requested()) {
+            if (host) session.set_voice_room_secret(room.secret);
+            account.set_room(room.room_id, room.room_grant);
+            std::string applied_credential;
+            while (!stop.stop_requested()) {
+                if (const auto ice = account.take_voice(room.room_id)) {
+                    if (!ice->ok() || !ice->voice_error.empty() || ice->turn_servers.empty()) {
+                        set_voice_status(!ice->voice_error.empty() ? ice->voice_error
+                                         : ice->error.empty() ? "Voice unavailable" : ice->error);
+                        session.clear_voice_relay();
+                        applied_credential.clear();
+                    } else if (ice->credential_id != applied_credential || !session.voice_relay_ready()) {
+                        if (session.configure_voice_relay(ice->turn_servers, ice->turn_username, ice->turn_password)) {
+                            applied_credential = ice->credential_id;
+                            set_voice_status({});
+                        } else set_voice_status("Voice relay unavailable");
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            account.clear_room(room.room_id);
+            session.clear_voice_relay();
+        }
+        if (!token.empty()) net::voice_service::leave_room(token, room.room_id);
+    }
+};
+
+struct DirectVoice {
+    explicit DirectVoice(uint64_t room_id) : id(room_id) {}
+    uint64_t id;
+    net::Session transport{{}, 0};
+    RoomVoice room;
+};
+
 // Network play from the menu: a game offered or joined, on this network
 // (LAN discovery) or through the internet lobby, its players as they come,
 // until it starts (then the window runs every board of it). Setting up
 // through the lobby takes a few seconds, so it goes on a thread of its own.
-struct NetGame {
+struct NetGame : RoomVoice {
     tools::InputTable table{net::kMaxSeats};
     std::unique_ptr<tools::NetPlay> play;
     net::LobbyClient lobby;
@@ -2687,8 +2912,10 @@ struct NetGame {
             std::printf("net: %s\n", s.c_str());
             set_status(s, true);
         });
+        session().set_diy_version(net::kVersion);
     }
     ~NetGame() {
+        stop_voice();
         if (worker.joinable()) worker.join();
         play.reset(); // (its thread first: it calls back into the table and the status)
     }
@@ -2709,6 +2936,7 @@ struct NetGame {
         failed = true;
         set_status(why, true);
     }
+
 };
 
 // This computer's player's name for the others: the one set in the menu,
@@ -2798,6 +3026,9 @@ int music_volume(const tools::Settings& s) { return s.music_volume * s.volume / 
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef SPIKEOUT_TEAMMATES
+    if (argc > 1 && std::string_view(argv[1]) == "--headless-teammate") return gamerun_main(argc - 1, argv + 1);
+#endif
 #ifdef _WIN32
     // A Windows program (no console window of its own: WIN32_EXECUTABLE). Its messages go where they're sent (a
     // script's file), else to the console it was started from, if any; started from Explorer, nowhere.
@@ -2811,6 +3042,10 @@ int main(int argc, char** argv) {
         if (!std_handle_set(STD_ERROR_HANDLE)) freopen_s(&f, "CONOUT$", "w", stderr);
     }
 #endif
+    if (argc == 2 && std::string_view(argv[1]) == "--protocol-info") {
+        std::printf("spikeout %s protocol %u\n", net::kVersion, unsigned(net::kProtocol));
+        return 0;
+    }
     // The in-game update (src/net/install.hpp): --version prints the version and quits (the update runs a download
     // that way before using it: it starts here, and is the version offered); a start after an update gets a note of
     // it (--updated-from, --update-failed with --update-why, --went-back-from). The rest of the command line is kept,
@@ -2830,6 +3065,8 @@ int main(int argc, char** argv) {
         else pass_on.push_back(a);
     }
     const char* dir = nullptr;
+    uint32_t instance_id = 0;
+    bool auto_instance = false;
     std::string record_path, load_state;
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
@@ -2844,7 +3081,21 @@ int main(int argc, char** argv) {
     std::size_t boards = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
+        if (arg == "--instance") {
+            if (instance_id || auto_instance || i + 1 == argc) {
+                std::fprintf(stderr, "spikeout: provide --instance once, followed by a player number or auto\n");
+                return 1;
+            }
+            const std::string_view id = argv[++i];
+            if (id == "auto") auto_instance = true;
+            else {
+                const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), instance_id);
+                if (error != std::errc{} || end != id.data() + id.size() || instance_id < 1 || instance_id > kMaxBoards) {
+                    std::fprintf(stderr, "spikeout: --instance needs a player number from 1 to 4 or auto\n");
+                    return 1;
+                }
+            }
+        } else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
@@ -2908,7 +3159,35 @@ int main(int argc, char** argv) {
     // Player reports (tools/player_report.hpp): what the window prints kept in spikeout.log in the data folder (the run
     // before in spikeout-prev.log), a crash report there if it crashes. SPIKEOUT_LOG=0: no log file (tests running
     // several windows from one folder).
-    const std::string report_folder = tools::data_folder();
+    std::string data_folder = tools::data_folder();
+    std::optional<tools::InstanceLock> instance_lock;
+    if (instance_id || auto_instance) {
+        if (data_folder.empty()) {
+            std::fprintf(stderr, "spikeout: cannot find the player data folder\n");
+            return 1;
+        }
+        for (uint32_t candidate = auto_instance ? 1 : instance_id; candidate <= kMaxBoards; ++candidate) {
+            const std::string candidate_folder = data_folder + "player-" + std::to_string(candidate) + "/";
+            const auto folder = utf8_path(candidate_folder);
+            std::error_code error;
+            std::filesystem::create_directories(folder, error);
+            if (!error) instance_lock.emplace(folder / "instance.lock", error);
+            if (!error) {
+                instance_id = candidate;
+                data_folder = candidate_folder;
+                break;
+            }
+            if (!auto_instance || error != std::errc::device_or_resource_busy) {
+                std::fprintf(stderr, "spikeout: cannot reserve player %u: %s\n", candidate, error.message().c_str());
+                return 1;
+            }
+        }
+        if (!instance_id) {
+            std::fprintf(stderr, "spikeout: all four player windows are open\n");
+            return 1;
+        }
+    }
+    const std::string& report_folder = data_folder;
     const char* log_env = std::getenv("SPIKEOUT_LOG");
     if (!(log_env && log_env[0] == '0')) tools::report::start_log(report_folder);
     tools::report::catch_crashes(report_folder, net::kVersion);
@@ -2916,7 +3195,7 @@ int main(int argc, char** argv) {
     const std::string last_crash = tools::report::last_crash(report_folder);
     // The in-game update: a new version that stopped twice before its first picture is gone back on here (the one
     // before started instead); leftovers of an update deleted.
-    const std::optional<net::install::Place> install_place = net::install::here();
+    const std::optional<net::install::Place> install_place = instance_id == 0 ? net::install::here() : std::nullopt;
     if (install_place) {
         net::install::tidy(*install_place);
         if (net::install::on_start(*install_place, pass_on) == net::install::Start::quit) return 0;
@@ -2924,6 +3203,12 @@ int main(int argc, char** argv) {
     auto start_went_well = [&] { // (this version reached its first picture, or closed normally)
         if (install_place) net::install::mark(*install_place, net::install::Mark::ok);
     };
+    if (instance_id) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __APPLE__
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_MFI, "0", SDL_HINT_OVERRIDE);
+#endif
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "spikeout: SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -2931,9 +3216,9 @@ int main(int argc, char** argv) {
     tools::report::watch_controllers(); // (each controller as SDL finds it: the log says what it is, and if SDL can read it)
     // (more layouts, then a generic one for any joystick still without: arcade sticks SDL didn't know, issue #11)
 #ifdef SPIKEOUT_GPU
-    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, tools::data_folder());
+    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, data_folder);
 #else
-    tools::pads::load_layouts(nullptr, 0, tools::data_folder());
+    tools::pads::load_layouts(nullptr, 0, data_folder);
 #endif
     tools::pads::make_generic_layouts();
     std::printf("spikeout: version %s\n%s%s", net::kVersion, tools::report::system_lines().c_str(),
@@ -3001,7 +3286,7 @@ int main(int argc, char** argv) {
     }
 
     // The settings, and the command line over them.
-    const std::string settings_path = tools::data_folder() + "settings.ini";
+    const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
     // Whether a newer version is out (GitHub's release list, on its own thread; the menu says so). Not for builds that
     // aren't releases ("-dev"); SPIKEOUT_UPDATE_AS=VERSION: as if this were that version (tests).
@@ -3035,7 +3320,7 @@ int main(int argc, char** argv) {
 #endif
         std::printf("spikeout: detailed logging on\n");
     }
-    if (settings.check_updates && !net::dev_build(version)) update_check.start(version);
+    if (instance_id == 0 && settings.check_updates && !net::dev_build(version)) update_check.start(version);
     if (cli_render_scale) settings.render_scale = cli_render_scale;
     if (cli_quads) settings.quads = true;
     if (cli_smooth) settings.smooth_motion = true;
@@ -3051,7 +3336,9 @@ int main(int argc, char** argv) {
     // (the size and place it was last left at, if any (a player's wish: not set again every start); test runs: the
     // usual size, so their pictures don't depend on a settings file)
     const bool remembered = !test_run && settings.window_w >= 160 && settings.window_h >= 120;
-    SDL_Window* window = SDL_CreateWindow("Spikeout: Final Edition", remembered ? settings.window_w : width * scale,
+    const std::string window_title = instance_id == 0 ? "Spikeout: Final Edition"
+        : "Spikeout: Final Edition - Player " + std::to_string(instance_id);
+    SDL_Window* window = SDL_CreateWindow(window_title.c_str(), remembered ? settings.window_w : width * scale,
                                           remembered ? settings.window_h : height * scale,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN |
                                               (remembered && settings.window_maximized ? SDL_WINDOW_MAXIMIZED : 0));
@@ -3227,8 +3514,9 @@ int main(int argc, char** argv) {
         jit::Options jo;
         jo.cancel = &cancel;
         jo.prune = true;
-        if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
-        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(tools::data_folder() + "jit-cache");
+        if (instance_id) jo.cache_dir = utf8_path(data_folder + "jit-cache");
+        else if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
+        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(data_folder + "jit-cache");
         start_step("translating the game from the ROM set (the JIT)");
         watchdog.set_step("translating the game from the ROM set (the JIT)", 2 * kStartSeconds); // (a part can take a while on a slow PC)
         jo.progress = [&](const jit::Progress& p) {
@@ -3355,6 +3643,8 @@ int main(int argc, char** argv) {
     shared.midi_burst = midi_burst;
     shared.dma_instant = dma_instant;
     shared.sleep_pacing = sleep_pacing;
+    std::optional<std::string> voice_output_name;
+    SDL_AudioDeviceID voice_output = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     std::unique_ptr<Sound> sound;
     auto speaker_setup = [&] { return SpeakerSetup{settings.speakers, settings.front_output, settings.rear_output}; };
     start_step("setting up the sound");
@@ -3406,6 +3696,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         shared.extend = e;
+        // Widescreen HUD: as far as the picture goes (21:9 too: the owner's choice). (Set before the return below:
+        // the option switched alone changes nothing else here.)
+        shared.hud_by = settings.hud_corners ? e : 0;
         if (want && real3d_gpu && s == draw_scale && e == real3d_gpu->extend()) {
             real3d_gpu->set_quads(settings.quads);
             return;
@@ -3423,7 +3716,7 @@ int main(int argc, char** argv) {
             }
         }
         shared.gpu_3d = real3d_gpu != nullptr;
-        if (!real3d_gpu) shared.extend = 0;
+        if (!real3d_gpu) shared.extend = 0, shared.hud_by = 0;
     };
     set_up_3d();
     Shared::GpuFrame gpu_frame; // the frame the window shows
@@ -3463,13 +3756,23 @@ int main(int argc, char** argv) {
     const uint64_t textures_version = 1;
     // Reads the GPU's 3D back and composes the screen (F12, the end of a test
     // run), at 496x384: drawn larger, every draw_scale-th pixel.
-    auto capture = [&] {
+    auto capture = [&](int& shot_width) {
         std::vector<uint32_t> drawn, three_d(static_cast<std::size_t>(kWidth) * kHeight);
         if (textures && real3d_gpu) real3d_gpu->render(gpu_frame.scene, texture_copy, textures_version, &drawn);
         const auto s = static_cast<std::size_t>(std::max(draw_scale, 1));
         // (widescreen: the arcade's screen from the middle)
         const auto e = static_cast<std::size_t>(real3d_gpu ? real3d_gpu->extend() : 0);
         const auto stride = (static_cast<std::size_t>(kWidth) + 2 * e) * s;
+        // (Widescreen HUD: the whole wide picture, as the window shows it, the HUD moved)
+        if (shared.hud_by > 0 && e > 0 && static_cast<std::size_t>(gpu_frame.extend) == e &&
+            gpu_frame.top_wide.size() == stride / s * kHeight && !drawn.empty()) {
+            std::vector<uint32_t> wide_3d(stride / s * kHeight), wide(stride / s * kHeight);
+            for (std::size_t y = 0; y < static_cast<std::size_t>(kHeight); ++y)
+                for (std::size_t x = 0; x < stride / s; ++x) wide_3d[y * (stride / s) + x] = drawn[y * s * stride + x * s];
+            m3::WideLayer::composite(wide, gpu_frame.bottom_wide, gpu_frame.top_wide, wide_3d, static_cast<int>(e));
+            shot_width = static_cast<int>(stride / s);
+            return wide;
+        }
         for (std::size_t y = 0; y < static_cast<std::size_t>(kHeight) && !drawn.empty(); ++y)
             for (std::size_t x = 0; x < static_cast<std::size_t>(kWidth); ++x)
                 three_d[y * kWidth + x] = drawn[y * s * stride + (x + e) * s];
@@ -3569,16 +3872,14 @@ int main(int argc, char** argv) {
                 shared.linked.finish();
                 // (one board, wanted: set up here, every board stopped; not while their states are being saved; rollback:
                 // not where going back, and only on a frame that won't be run again, every input of it in)
-                const auto settled = [&] {
-                    if (!shared.rollback) return true;
+                // (wanted: no guesses meanwhile, so that a frame settles soon: running ahead on guesses, none would; gamerun's
+                // rule, shared: tools::net_frame::one_board_due)
+                if (shared.one_board_game && shared.one_board_wanted && shared.inputs) { // (network play: its input table)
                     const uint64_t frame = shared.one_board_parts[shared.local] ? shared.one_board_parts[shared.local]->timing.frames() : 0;
-                    return back == 0 && frame >= shared.rollback_from && shared.inputs->all_set(frame, shared.boards) &&
-                           shared.inputs->wrong_from() > frame;
-                };
-                // (wanted: no guesses meanwhile, so that a frame settles soon: running ahead on guesses, none would)
-                if (shared.one_board_game && shared.one_board_wanted && shared.rollback) shared.one_board_game->hold_guesses(~0ull);
-                if (shared.one_board_game && shared.one_board_wanted && shared.linked.capture_frame == 0 && settled())
-                    set_up_one_board(shared);
+                    if (tools::net_frame::one_board_due(*shared.one_board_game, shared.rollback != nullptr, shared.linked.capture_frame,
+                                                        back, frame, shared.rollback_from, *shared.inputs, shared.boards))
+                        set_up_one_board(shared);
+                }
                 // (every board again: once the other's shadow runs, the module gone)
                 // (tests: SPIKEOUT_TEST_SWITCH_MS=N, a spectator's switch held that long, as a slow device's: its cover seen)
                 static const long test_switch_ms = std::getenv("SPIKEOUT_TEST_SWITCH_MS") ? std::atol(std::getenv("SPIKEOUT_TEST_SWITCH_MS")) : 0;
@@ -3645,7 +3946,6 @@ int main(int argc, char** argv) {
         games.clear();
     };
     // The boards' EEPROM and backup RAM from the last run (not for test runs).
-    const std::string data_folder = tools::data_folder();
     shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
     SDL_CreateDirectory(shared.saves_dir.c_str());
     SDL_CreateDirectory(shared.shots_dir.c_str());
@@ -3668,6 +3968,19 @@ int main(int argc, char** argv) {
         if (!shared.last_state.empty()) std::printf("spikeout: F10's last save: %s\n", shared.last_state.c_str());
     }
     if (!test_run) load_nvram(data_folder, shared, boards);
+    tools::ControllerPairing pairing;
+    bool pad_waiting_for_neutral = false;
+    const auto pairing_pending = [&] { return instance_id != 0 && !pairing.active(); };
+    std::filesystem::path controller_lock_file;
+    const std::string pairing_title = "Press any button on your controller";
+    std::string pairing_detail;
+    if (instance_id) {
+        const std::string user_folder = tools::user_data_folder();
+        if (!user_folder.empty()) controller_lock_file = utf8_path(user_folder) / "controller-claims.lock";
+        SDL_FlushEvents(SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP);
+        SDL_FlushEvents(SDL_EVENT_JOYSTICK_BUTTON_DOWN, SDL_EVENT_JOYSTICK_BUTTON_UP);
+        shared.paused = true;
+    }
     start_games();
 
     // Pads: players 1 and 2 each the one chosen in Controls (settings.pads, by GUID) when it's connected, else the
@@ -3699,6 +4012,10 @@ int main(int argc, char** argv) {
     };
     auto player_pads = [&] {
         std::array<SDL_Gamepad*, 2> p{};
+        if (instance_id) {
+            p[0] = pairing.active();
+            return p;
+        }
         std::vector<bool> taken(gamepads.size());
         for (std::size_t i = 0; i < 2; ++i)
             for (std::size_t g = 0; g < gamepads.size() && !settings.pads[i].empty(); ++g)
@@ -3714,6 +4031,47 @@ int main(int argc, char** argv) {
                     taken[g] = true;
                 }
         return p;
+    };
+    auto gameplay_pads = [&] {
+        const auto pads = player_pads();
+        if (pad_waiting_for_neutral) {
+            for (std::size_t i = 0; i < pads.size(); ++i) {
+                const auto held = pad_actions(pads[i], settings.pad_buttons[i]);
+                if (std::find(held.begin(), held.end(), true) != held.end()) return std::array<SDL_Gamepad*, 2>{};
+            }
+            pad_waiting_for_neutral = false;
+        }
+        return pads;
+    };
+    // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
+    // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
+    auto hotkey = [&](const SDL_Event& e, tools::Hotkey h) {
+        const auto i = static_cast<std::size_t>(h);
+        if (e.type == SDL_EVENT_KEY_DOWN)
+            return !e.key.repeat && settings.hotkey_keys[i] > 0 && static_cast<int>(e.key.scancode) == settings.hotkey_keys[i];
+        if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || settings.hotkey_pads[i] <= 0 ||
+            tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) != settings.hotkey_pads[i])
+            return false;
+        for (SDL_Gamepad* pad : player_pads())
+            if (pad && SDL_GetGamepadID(pad) == e.gbutton.which) return true;
+        return false;
+    };
+    auto hotkey_name = [&](tools::Hotkey h) {
+        const auto i = static_cast<std::size_t>(h);
+        if (settings.hotkey_keys[i] > 0) return std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(settings.hotkey_keys[i])));
+        if (settings.hotkey_pads[i] > 0) return pad_input_name(settings.hotkey_pads[i], player_pads()[0]);
+        return std::string();
+    };
+    // (for the menu's help: none set, its name in Controls)
+    auto hotkey_text = [&](tools::Hotkey h) {
+        const std::string n = hotkey_name(h);
+        return n.empty() ? std::string(tools::kHotkeyNames[static_cast<std::size_t>(h)]) + "'s hotkey (none set: Controls)" : n;
+    };
+    // (for the on-screen notices, in capitals)
+    auto hotkey_caps = [&](tools::Hotkey h) {
+        std::string s = hotkey_name(h);
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
     };
 
     // What the window shows: every board's last frame in the grid.
@@ -3799,9 +4157,26 @@ int main(int argc, char** argv) {
         std::printf("spikeout: SPIKEOUT_TEST_NET_STATE: a hosted game starts from %s (%zu KB)\n", test_net_state,
                     test_state_file.size() / 1024);
     }
+    tools::VoiceAccount voice_account(utf8_path(data_folder + "voice-account.ini"), net::kVersion);
+    tools::PlayerSocial player_social(voice_account);
     std::unique_ptr<NetGame> netgame;
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+    tools::BotProcesses bots;
+    const auto bot_program = net::install::here();
+    const char* test_teammates = std::getenv("SPIKEOUT_TEST_TEAMMATES");
+    const bool test_late_bot = test_teammates && std::string_view(test_teammates) == "late";
+#endif
     // ---- Direct connect (docs/direct-connect.md): a room of friends, each computer its own cabinet only ----
     std::unique_ptr<net::DirectRoom> direct_room;
+    std::unique_ptr<DirectVoice> direct_voice;
+    auto active_voice = [&]() -> RoomVoice* {
+        if (direct_voice) return &direct_voice->room;
+        return netgame && !netgame->spectator ? netgame.get() : nullptr;
+    };
+    auto voice_transport = [&]() -> net::Session* {
+        if (direct_voice) return &direct_voice->transport;
+        return netgame && !netgame->spectator ? &netgame->session() : nullptr;
+    };
     std::unique_ptr<net::DirectDiscovery> direct_discovery; // (rooms on this network, while the page is open)
     int direct_seats = 2;
     bool direct_running = false;
@@ -3819,6 +4194,12 @@ int main(int argc, char** argv) {
     bool direct_list_asked = false;
     std::chrono::steady_clock::time_point direct_list_at{};
     const uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
+    bool direct_voice_only = false;
+    auto make_direct_room = [&] {
+        return std::make_unique<net::DirectRoom>(direct_build, [](const std::string& message) {
+            std::printf("spikeout: %s\n", message.c_str());
+        }, true);
+    };
     // (the network game's start, for its numbers when it ends: tools/problem_report.hpp, part 2)
     std::chrono::steady_clock::time_point net_game_began{};
     uint64_t net_game_first_frame = 0;
@@ -3893,7 +4274,10 @@ int main(int argc, char** argv) {
             shared.last_state = path; // (F10 pressed twice: this one again)
         }
         undo_until = kept ? std::chrono::steady_clock::now() + std::chrono::seconds(5) : std::chrono::steady_clock::time_point{};
-        shared.say(kept ? "LOADED " + which + "  \xC2\xB7  F9 GOES BACK" : "LOADED " + which, 5);
+        shared.say(kept && !hotkey_name(tools::Hotkey::Save).empty()
+                       ? "LOADED " + which + "  \xC2\xB7  " + hotkey_caps(tools::Hotkey::Save) + " GOES BACK"
+                       : "LOADED " + which,
+                   5);
         std::printf("spikeout: loading %s%s%s%s\n", path.c_str(), kept ? " (the game before it in " : "", kept ? undo_state.c_str() : "",
                     kept ? ")" : "");
     };
@@ -3980,6 +4364,7 @@ int main(int argc, char** argv) {
         return out;
     };
     int net_seats = 2;      // a game offered: its players
+    bool net_voice_only = false; // optional capability restriction; ordinary compatible clients allowed by default
     bool net_listed = true; // on the internet: in the lobby's list, or by its code only
     int net_where = 0;      // a game offered: 0 this network, 1 the internet (listed), 2 the internet (private)
     int net_delay = cli_net_delay; // input delay in frames (-1: Auto, the default: from the furthest player, kept up in play)
@@ -4057,7 +4442,7 @@ int main(int argc, char** argv) {
         netgame->internet = internet;
         const std::string name = player_name(settings);
         if (!internet) {
-            if (netgame->session().host(name, static_cast<uint8_t>(net_seats))) {
+            if (netgame->session().host(name, static_cast<uint8_t>(net_seats), net_voice_only)) {
                 netgame->set_status("Offered on this network: waiting for players");
                 netgame->ready = true;
             } else {
@@ -4067,11 +4452,11 @@ int main(int argc, char** argv) {
         }
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, build] {
+        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, voice_only = net_voice_only, build] {
             const auto welcome = tools::lobby_hello(g->lobby, build, name, net::kLobbyUrl);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string()); // (each player's flag in the seat list)
-            if (!g->session().host(name, static_cast<uint8_t>(seats))) return g->fail("Can't offer a game: " + g->session().error());
+            if (!g->session().host(name, static_cast<uint8_t>(seats), voice_only)) return g->fail("Can't offer a game: " + g->session().error());
             g->set_status("Finding our address on the internet...");
             tools::find_addresses(g->lobby, g->session(), (*welcome)["turn"].as_bool(), {});
             const auto code = tools::lobby_offer(g->lobby, g->session(), name, static_cast<uint8_t>(seats), listed);
@@ -4137,12 +4522,70 @@ int main(int argc, char** argv) {
             netgame->listed_taken = taken;
             net::Json m = net::Json::object();
             m.set("t", "update"), m.set("taken", static_cast<int>(taken)), m.set("started", true);
+            tools::diy_room_metadata(m,netgame->session());
             netgame->lobby.send(m);
         }
     };
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+    auto arcade_seat_names = [](const net::DirectRoom::View& room) {
+        std::vector<std::string> names(room.seats);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            if (room.seat[i].present) names[i] = room.seat[i].name;
+        return names;
+    };
+    auto tick_bots = [&] {
+        bots.poll();
+        if (!bot_program || (!bots.has_waiting() && !bots.has_joining())) return;
+        std::vector<std::string> extra;
+#ifdef SPIKEOUT_JIT
+        if (!jit_cache_in_use.empty()) extra.insert(extra.end(), {"--jit-cache", path_utf8(jit_cache_in_use.parent_path())});
+#endif
+        if (direct_room) {
+            if (direct_busy) return;
+            const auto room = direct_room->view();
+            if (room.my_seat >= room.seats || !room.ended.empty() || room.started) return;
+            const std::string code = direct_lobby ? direct_lobby->code : std::string{};
+            if (room.my_seat == 0 && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", room.host.str()});
+            bots.launch(path_utf8(bot_program->program), rom_in_use, room.id, room.my_seat, room.host, room.seats,
+                        code, net::kLobbyUrl, 0, false, extra, true);
+            bots.update_arcade_seats(arcade_seat_names(room));
+            return;
+        }
+        if (!netgame || !netgame->ready || netgame->failed || netgame->spectator || !netgame->session().greeted()) return;
+        const bool in_progress = netgame->running;
+        if (in_progress != netgame->session().running()) return;
+        const auto seats = netgame->session().seats();
+        using Seat = net::Session::SeatView::State;
+        const auto me = std::find_if(seats.begin(), seats.end(), [](const auto& seat) { return seat.state == Seat::me; });
+        if (me == seats.end()) return;
+        const uint64_t id = netgame->session().session_id();
+        const auto owner = static_cast<std::size_t>(me - seats.begin());
+        const net::Address address = netgame->host ? net::Address{0x7F000001, netgame->session().port()} : netgame->session().host_address();
+        const auto count = static_cast<uint8_t>(netgame->session().players().size());
+        const uint64_t rollback = net_rollback_forced ? net_rollback : netgame->internet ? kAutoRollback : 0;
+        std::string code;
+        { std::lock_guard guard(netgame->lock); code = netgame->code; }
+        if (netgame->host && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", address.str()});
+        if (!real_netboard) extra.insert(extra.end(), {"--netboard", "sim"});
+        if (old_link) extra.push_back("--net-old-link");
+        if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
+        if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
+        bots.launch(path_utf8(bot_program->program), rom_in_use, id, owner, address, count,
+                    code, net::kLobbyUrl, rollback, in_progress, extra);
+        bots.update_seats(seats);
+    };
+#endif
     std::function<void()> set_up_display; // (the 3D renderer for what the window shows: below, with the GPU)
     // The game started (ours or the host's): this window runs all its boards.
     auto net_begin = [&](const net::StartInfo& start) {
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+        const int bots_closed = bots.start(start.names);
+        if (bots_closed > 0) {
+            const std::string count = std::to_string(bots_closed) + (bots_closed == 1 ? " BOT CLOSED: NO SEAT" : " BOTS CLOSED: NO SEATS");
+            std::printf("bot: %s\n", count.c_str());
+            shared.say(count, 6);
+        }
+#endif
         // (the network settings chosen by themselves, nothing to set (the owner's choice, 2026-11-04): rollback for a
         // game through the internet or with a player further than a LAN's; the input delay from the furthest player,
         // kept up to date in play (below); the board mode by this PC's speed, as before. --net-delay N and
@@ -4238,8 +4681,7 @@ int main(int argc, char** argv) {
         watchdog.arm(false); // (the boards stopped and set up again: no frames meanwhile)
         reset_game([&] {
             shared.net_state = std::move(*unpacked);
-            netgame->table.reset();
-            netgame->session().feed_inputs(*again.state_frame);
+            netgame->session().feed_inputs(*again.state_frame, [&] { netgame->table.reset(); }); // (cleared under the session's lock)
             shared.net_rec.close(), shared.net_record_wanted = true; // (put back from the host's state: recorded again from here)
             shared.rollback_from = ~0ull; // (rollback: none until caught up)
             shared.catching_up = true;
@@ -4257,7 +4699,8 @@ int main(int argc, char** argv) {
         // (its sending awaited 10 s at most, as gamerun: leaving sends nothing more since 0.1.0-preview5.1, and a state
         // not finished by then left the others without this board whole, a joiner of our seat waiting for good)
         const auto sent_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (netgame->session().sending() && std::chrono::steady_clock::now() < sent_by)
+        // (its backup with the backup sender first, then the session's sending: its state goes as its backup since 2026-12-02)
+        while (((shared.netplay && shared.netplay->backups_sending()) || netgame->session().sending()) && std::chrono::steady_clock::now() < sent_by)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         std::printf("spikeout: %s\n", shared.parted ? "this board's state sent, leaving" : "leaving without this board's state sent");
         shared.parting_wanted = false, shared.parted = false, shared.parting_frame = 0, shared.parting_ends_run = false;
@@ -4308,6 +4751,9 @@ int main(int argc, char** argv) {
     };
     auto net_leave = [&] {
         if (!netgame) return;
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+        bots.leave();
+#endif
         watchdog.arm(false); // (the boards stopped and set up again below: no frames meanwhile)
         netgame->play->on_problem(nullptr);
         if (netgame->running && settings.send_reports >= 1 && (!test_run || report_test)) tools::problems::keep_stats(report_folder, game_stats());
@@ -4353,20 +4799,17 @@ int main(int argc, char** argv) {
     bool window_moved = false; // (its size or place changed by the player: settings.ini written at the end)
     auto changed = [&] { settings_changed = true; };
     auto back_item = [&] { return ui::MenuItem{"Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); }}; };
+    // Display (the picture's shape and what's shown over it), Graphics (the 3D's quality: speed against sharpness)
+    // and Filters (the arcade picture's look), the owner's three pages. Settings that do nothing as things are set
+    // are left out (made again as they change): Widescreen HUD at the arcade's shape, 2D softness with Sharp.
+    std::function<ui::MenuPage()> display_page_made, filters_page_made;
     auto display_page = [&] {
         ui::MenuPage p{"Display", "", {}};
-        p.items.push_back({"Render scale",
-                           "How sharp the 3D is: 1x is the arcade's own 384 lines. Auto draws it as large as the window "
-                           "shows it. Higher needs a faster graphics card.",
-                           [&] {
-                               if (settings.render_scale == 0 && draw_scale == 0) return std::string("Auto");
-                               return settings.render_scale == 0 ? "Auto (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
-                                                                 : std::to_string(settings.render_scale) + "x";
-                           },
-                           [&](int d) {
-                               settings.render_scale = std::clamp(settings.render_scale + d, 0, 6);
+        p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
+                           [&](int) {
+                               settings.fullscreen = !settings.fullscreen;
+                               SDL_SetWindowFullscreen(window, settings.fullscreen);
                                changed();
-                               set_up_3d();
                            }});
         static constexpr const char* kShapeNames[] = {"Arcade", "The window's", "16:10", "16:9", "21:9"};
         p.items.push_back({"Picture shape",
@@ -4377,6 +4820,53 @@ int main(int argc, char** argv) {
                            [&] { return std::string(kShapeNames[std::clamp(settings.picture_shape, 0, 4)]); },
                            [&](int d) {
                                settings.picture_shape = (settings.picture_shape + d + 5) % 5;
+                               changed();
+                               set_up_3d();
+                               menu.replace(display_page_made()); // (Widescreen HUD shown or not)
+                           }});
+        if (shared.extend > 0)
+            p.items.push_back({"Widescreen HUD",
+                               "With a wider picture shape: the game's energy bars, scores, credits, the other players "
+                               "and the radar moved out to the corners, the time and the "
+                               "messages left in the middle. Off: where the arcade's screen has them.",
+                               [&] { return on_off(settings.hud_corners); },
+                               [&](int) {
+                                   settings.hud_corners = !settings.hud_corners;
+                                   changed();
+                                   set_up_3d();
+                               }});
+        p.items.push_back({"Show FPS",
+                           "The frames shown a second, in the top right corner (the arcade's are 57.5).",
+                           [&] { return on_off(settings.show_fps); },
+                           [&](int) {
+                               settings.show_fps = !settings.show_fps;
+                               if (!settings.show_fps) menu.set_fps("");
+                               changed();
+                           }});
+        p.items.push_back({"Network status",
+                           "In a network game, each seat under the frame rate: the players, their connection (bars "
+                           "and round trip), and who joined, left or dropped.",
+                           [&] { return on_off(settings.show_net); },
+                           [&](int) {
+                               settings.show_net = !settings.show_net;
+                               changed();
+                           }});
+        p.items.push_back(back_item());
+        return p;
+    };
+    display_page_made = display_page;
+    auto graphics_page = [&] {
+        ui::MenuPage p{"Graphics", "", {}};
+        p.items.push_back({"Render scale",
+                           "How sharp the 3D is: 1x is the arcade's own 384 lines. Auto draws it as large as the window "
+                           "shows it. Higher needs a faster graphics card.",
+                           [&] {
+                               if (settings.render_scale == 0 && draw_scale == 0) return std::string("Auto");
+                               return settings.render_scale == 0 ? "Auto (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
+                                                                 : std::to_string(settings.render_scale) + "x";
+                           },
+                           [&](int d) {
+                               settings.render_scale = std::clamp(settings.render_scale + d, 0, 6);
                                changed();
                                set_up_3d();
                            }});
@@ -4399,16 +4889,6 @@ int main(int argc, char** argv) {
                                changed();
                                set_up_3d();
                            }});
-        p.items.push_back({"Smooth motion",
-                           "A picture each refresh of your screen, the 3D placed between the game's frames, so motion "
-                           "looks smooth on a fast screen (100 Hz and more). The game still runs at the arcade's 57.5 "
-                           "frames a second. Adds up to one frame (17 ms) of delay. GPU renderer only. Off: the "
-                           "arcade's own pictures.",
-                           [&] { return on_off(settings.smooth_motion); },
-                           [&](int) {
-                               settings.smooth_motion = !settings.smooth_motion;
-                               changed();
-                           }});
         p.items.push_back({"3D renderer",
                            "Which part of your computer draws the 3D: the graphics card (GPU), or the processor "
                            "(CPU, the reference the GPU is checked against).",
@@ -4421,12 +4901,21 @@ int main(int argc, char** argv) {
                                changed();
                                set_up_3d();
                            }});
-        p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
+        p.items.push_back({"Smooth motion",
+                           "A picture each refresh of your screen, the 3D placed between the game's frames, so motion "
+                           "looks smooth on a fast screen (100 Hz and more). The game still runs at the arcade's 57.5 "
+                           "frames a second. Adds up to one frame (17 ms) of delay. GPU renderer only. Off: the "
+                           "arcade's own pictures.",
+                           [&] { return on_off(settings.smooth_motion); },
                            [&](int) {
-                               settings.fullscreen = !settings.fullscreen;
-                               SDL_SetWindowFullscreen(window, settings.fullscreen);
+                               settings.smooth_motion = !settings.smooth_motion;
                                changed();
                            }});
+        p.items.push_back(back_item());
+        return p;
+    };
+    auto filters_page = [&] {
+        ui::MenuPage p{"Filters", "", {}};
         p.items.push_back({"CRT colours",
                            "The colours as an arcade monitor showed them (Supermodel's CRT colours): Sega arcade is a "
                            "Japanese cabinet's, bluer whites and richer reds; then a Sony studio monitor and the TV "
@@ -4459,46 +4948,150 @@ int main(int argc, char** argv) {
                                settings.layers_2d = (settings.layers_2d + d + 5) % 5;
                                presenter->set_layers(settings.layers_2d, settings.layers_softness[settings.layers_2d]);
                                changed();
+                               menu.replace(filters_page_made()); // (2D softness shown or not)
                            }});
-        p.items.push_back({"2D softness",
-                           "How soft the 2D scaling is, kept for each kind. Sharp-smooth: how wide the blend between "
-                           "two pixels is (25%: one screen pixel; 0%: as Sharp; 100%: close to Smooth). Smooth, Bicubic, Biquintic: "
-                           "how much of the filter is used (100%: all of it; less: crisper). Not used with Sharp.",
-                           [&] {
-                               return settings.layers_2d == 0 ? std::string("-")
-                                                              : std::to_string(settings.layers_softness[settings.layers_2d]) + "%";
-                           },
-                           [&](int d) {
-                               if (settings.layers_2d == 0) return;
-                               int& s = settings.layers_softness[settings.layers_2d];
-                               s = std::clamp(s + 5 * d, 0, 100);
-                               presenter->set_layers(settings.layers_2d, s);
-                               changed();
-                           }});
-        p.items.push_back({"Show FPS",
-                           "The frames shown a second, in the top right corner (the arcade's are 57.5).",
-                           [&] { return on_off(settings.show_fps); },
-                           [&](int) {
-                               settings.show_fps = !settings.show_fps;
-                               if (!settings.show_fps) menu.set_fps("");
-                               changed();
-                           }});
-        p.items.push_back({"Network status",
-                           "In a network game, each seat under the frame rate: the players, their connection (bars "
-                           "and round trip), and who joined, left or dropped.",
-                           [&] { return on_off(settings.show_net); },
-                           [&](int) {
-                               settings.show_net = !settings.show_net;
-                               changed();
-                           }});
+        if (settings.layers_2d != 0)
+            p.items.push_back({"2D softness",
+                               "How soft the 2D scaling is, kept for each kind. Sharp-smooth: how wide the blend between "
+                               "two pixels is (25%: one screen pixel; 0%: as Sharp; 100%: close to Smooth). Smooth, Bicubic, Biquintic: "
+                               "how much of the filter is used (100%: all of it; less: crisper). Not used with Sharp.",
+                               [&] {
+                                   return settings.layers_2d == 0 ? std::string("-")
+                                                                  : std::to_string(settings.layers_softness[settings.layers_2d]) + "%";
+                               },
+                               [&](int d) {
+                                   if (settings.layers_2d == 0) return;
+                                   int& s = settings.layers_softness[settings.layers_2d];
+                                   s = std::clamp(s + 5 * d, 0, 100);
+                                   presenter->set_layers(settings.layers_2d, s);
+                                   changed();
+                               }});
         p.items.push_back(back_item());
         return p;
     };
+    filters_page_made = filters_page;
     // The outputs opened again for the speaker settings (here, not in the
     // page: its items run it after the page's making has returned).
     auto reopen_sound = [&] {
         if (sound) sound->open(speaker_setup());
         changed();
+    };
+    auto player_account_page = [&] {
+        ui::MenuPage page{"Player account", "DIY Game Lab player service. Register and verify email for friends and voice; ordinary network play needs no account.", {}};
+        const bool working = voice_account.busy;
+        const bool signed_in = !voice_account.access_token().empty();
+        page.items.push_back({"Status", "", [&] { const auto status=voice_account.display();return status=="Sign in for voice"?std::string("Signed out"):status; }, {}, {}, true});
+        page.items.push_back({"Sign in", "Sign in with your verified email and password.", {}, {}, [&] {
+            if (voice_account.busy || !voice_account.access_token().empty()) return;
+            ui::MenuPage name_page{"Player email", "Enter your verified email address.", {}};
+            name_page.text = std::make_shared<ui::TextInput>();
+            name_page.text->max_bytes = 254;
+            name_page.text->allowed.clear(); // email input is validated by the account service
+            name_page.text->done = [&](const std::string& name) {
+                ui::MenuPage password_page{"Player password", "Enter your password. Only a device login credential is saved; your password is not saved.", {}};
+                password_page.text = std::make_shared<ui::TextInput>();
+                password_page.text->max_bytes = 256;
+                password_page.text->password = true;
+                password_page.text->done = [&, name](const std::string& password) {
+                    voice_account.login(name, password);
+                    menu.pop();
+                    menu.pop();
+                };
+                menu.push(std::move(password_page));
+            };
+            menu.push(std::move(name_page));
+        }});
+        page.items.back().disabled = working || signed_in;
+        page.items.push_back({"Sign out", "Sign out of friends and voice on this device.", {}, {}, [&] {
+            if (voice_account.busy || voice_account.access_token().empty()) return;
+            if (auto* room = active_voice()) {
+                room->pause_voice();
+                voice_transport()->clear_voice_relay();
+                voice_transport()->set_voice_enabled(false);
+            }
+            voice_account.clear();
+            menu.refresh();
+        }});
+        page.items.back().disabled = working || !signed_in;
+        page.items.push_back({"Sign up", "Create an account in your browser and confirm your email.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/register").c_str()); }});
+        page.items.push_back({"Resend verification email", "Open the email confirmation page in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/resend-email").c_str()); }});
+        page.items.push_back({"Forgot password", "Request a password reset email in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/forgot-password").c_str()); }});
+        const auto profile=player_social.snapshot()["profile"];
+        page.items.push_back({"Account name", "Set at registration. This account name cannot be changed.", [profile]{return profile["username"].as_string();}, {}, {}, true});
+        page.items.push_back({"Name visibility", "Account name in the right-side player list. Online visibility is a separate setting.", [&,profile]{const auto v=profile["nameVisibility"].as_string();return v=="all"?std::string("Everyone"):v=="none"?std::string("Hidden"):std::string("Friends");}, [&,profile](int d){const std::string choices[]={"none","friends","all"};int i=profile["nameVisibility"].as_string()=="none"?0:profile["nameVisibility"].as_string()=="all"?2:1;auto b=net::Json::object();b.set("nameVisibility",choices[(i+d+3)%3]);player_social.command("profile",b);}});
+        page.items.back().disabled=!signed_in;
+        page.items.push_back({"Show online to friends", "Share game online status. It may take several minutes to update.", [&,profile]{return profile["showOnline"].as_bool()?std::string("On"):std::string("Off");}, [&,profile](int){auto b=net::Json::object();b.set("showOnline",!profile["showOnline"].as_bool());player_social.command("profile",b);}});
+        page.items.back().disabled=!signed_in;
+        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
+        page.items.push_back({"Service information", "DIY Game Lab independently operates accounts, friends and voice; not operated by the original game project.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/players#service-information").c_str()); }});
+        page.items.push_back(back_item());
+        return page;
+    };
+    auto voice_access_page = [&] {
+        ui::MenuPage page{"Voice access","DIY Game Lab voice service. A verified player account is required; online status is independent.",{}};
+        const bool working=voice_account.busy,signed_in=!voice_account.access_token().empty();
+        page.items.push_back({"Status","",[&]{return voice_account.display();},{},{},true});
+        page.items.push_back({"Room voice", "", [&] {
+            const auto* room = active_voice();
+            if (!room) return std::string("Join a room to use voice");
+            if (!settings.voice_chat || mute) return std::string("Voice chat off");
+            if (const auto error = room->voice_status(); !error.empty()) return error;
+            return voice_transport()->voice_relay_ready() ? std::string("Voice relay ready") : std::string("Waiting for voice relay");
+        }, {}, {}, true});
+        page.items.push_back({"Reset voice access", "Clear this account's old voice ownership. This can affect voice on other devices.", {}, {}, [&] {
+            ui::MenuPage confirm{"Reset voice access", "Old voice credentials will be revoked, but an existing connection may not stop immediately. Gameplay is unaffected.", {}};
+            confirm.items.push_back({"Confirm reset", "Reset voice access for this account.", {}, {}, [&] { voice_account.reset_voice(); menu.pop(); }});
+            confirm.items.push_back(back_item());menu.push(std::move(confirm));
+        }});
+        page.items.back().disabled = working || !signed_in;
+        page.items.push_back(back_item());return page;
+    };
+    std::function<ui::MenuPage()> recent_players_page;
+    recent_players_page = [&] {
+        ui::MenuPage page{"Recently played","Only accounts that shared their name with you. Last 30 days, up to 100 players.",{}};
+        const auto state=player_social.snapshot();
+        page.items.push_back({"Refresh","Update the recent-player list.",{},{},[&]{player_social.command("state");}});
+        if(state["recent"].items().empty())page.items.push_back({"No shared player names yet","Players must share their account name with you while playing together.",{},{},{},true});
+        for(const auto& r:state["recent"].items()){
+            const std::string name=r["username"].as_string(),id=r["id"].as_string(),kind=r["state"].as_string();
+            const std::string status=kind=="accepted"?"Friend":kind=="outgoing"?"Invited":kind=="incoming"?"Request":"Add friend";
+            page.items.push_back({name,"Send a friend request, or accept this player's invitation.",[status]{return status;},{},[&,name,id,kind]{
+                auto b=net::Json::object();
+                if(kind=="incoming"){b.set("action","accept");b.set("target",id);}
+                else{b.set("action","request");b.set("username",name);}
+                player_social.command("friends",b);
+            }});
+            page.items.back().disabled=kind=="accepted"||kind=="outgoing";
+        }
+        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
+        page.items.push_back(back_item());return page;
+    };
+    std::function<ui::MenuPage()> friends_page;
+    friends_page = [&] {
+        ui::MenuPage page{"Friends","DIY Game Lab friends service. Sign in to your player account; mutual acceptance is required. Your email is never shared.",{}};
+        const auto state=player_social.snapshot();
+        if(voice_account.access_token().empty())page.items.push_back({"Sign in under Player account","",{},{},{},true});
+        else {
+            page.items.push_back({"Add friend","Enter the other player's fixed account name, including its exact capitalization.",{},{},[&]{ui::MenuPage input{"Player account name","Enter the fixed account name, not a per-game player name.",{}};input.text=std::make_shared<ui::TextInput>();input.text->max_bytes=32;input.text->done=[&](const std::string& name){auto b=net::Json::object();b.set("action","request");b.set("username",name);player_social.command("friends",b);menu.pop();};menu.push(std::move(input));}});
+            page.items.push_back({"Recently played","Players who shared their account name with you while playing together.",{},{},[&]{player_social.command("state");menu.push(recent_players_page());}});
+            page.items.push_back({"Refresh","Update friend list.",{},{},[&]{player_social.command("state");}});
+            page.items.push_back({"Phone app / notifications","Open the installable friends app in your browser.",{},{},[]{SDL_OpenURL((net::voice_service::base_url()+"/players").c_str());}});
+            for(const auto& f:state["friends"].items()) {
+                const std::string id=f["id"].as_string(),name=f["username"].as_string(),kind=f["state"].as_string();
+                const auto status=kind=="incoming"?"Request":kind=="outgoing"?"Pending":f["online"].kind()==net::Json::Kind::Null?"Private":f["online"].as_bool()?"Online":"Offline";
+                page.items.push_back({name,"Open friend actions.",[status]{return std::string(status);},{},[&,id,name,kind,f]{
+                    ui::MenuPage actions{name,"",{}};
+                    auto add=[&](const char* label,const char* action){actions.items.push_back({label,"",{},{},[&,id,action]{auto b=net::Json::object();b.set("action",action);b.set("target",id);player_social.command("friends",b);menu.pop();}});};
+                    if(kind=="incoming")add("Accept","accept");
+                    add(kind=="incoming"?"Reject":kind=="outgoing"?"Cancel request":"Remove friend","remove");
+                    if(kind=="accepted")actions.items.push_back({"Online notifications","",[f]{return f["notifyOnline"].as_bool()?std::string("On"):std::string("Off");},[&,id,f](int){auto b=net::Json::object();b.set("action","notify");b.set("target",id);b.set("enabled",!f["notifyOnline"].as_bool());player_social.command("friends",b);menu.pop();}});
+                    add("Block","block");actions.items.push_back(back_item());menu.push(std::move(actions));
+                }});
+            }
+            for(const auto& f:state["blocks"].items())page.items.push_back({"Unblock "+f["username"].as_string(),"",{},{},[&,f]{auto b=net::Json::object();b.set("action","unblock");b.set("target",f["id"].as_string());player_social.command("friends",b);}});
+        }
+        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
+        page.items.push_back(back_item());return page;
     };
     auto sound_page = [&] {
         ui::MenuPage p{"Sound", "", {}};
@@ -4529,6 +5122,30 @@ int main(int argc, char** argv) {
                                  settings.sound_volume, 200));
         p.items.push_back(volume("Music", "The music board's tunes. 100% is the arcade's level; up to 200%.",
                                  settings.music_volume, 200));
+        p.items.push_back({"Voice chat",
+                           "Voice service provided by DIY Game Lab. On: hear your team and use your voice shortcut. Off: stop both your microphone and team voice playback.",
+                           [&] {
+                               if (mute) return std::string("Unavailable");
+                               if (const auto* room = active_voice(); settings.voice_chat && room) {
+                                   if (const auto error = room->voice_status(); !error.empty()) return "Voice: " + error;
+                                   if (!room->voice.error().empty()) return room->voice.error();
+                               }
+                               return on_off(settings.voice_chat);
+                           },
+                           [&](int) {
+                               if (!mute) {
+                                   settings.voice_chat = !settings.voice_chat;
+                                   changed();
+                               }
+                           }});
+        p.items.push_back({"Voice mode", "Voice service provided by DIY Game Lab. Hold: keep the shortcut pressed. Toggle: press and release to enable, repeat to disable. Only detected speech is sent.",
+                           [&] { return settings.voice_toggle ? std::string("Toggle") : std::string("Hold"); },
+                           [&](int) { settings.voice_toggle = !settings.voice_toggle; changed(); }});
+        p.items.back().disabled_when = [&] { return mute || !settings.voice_chat; };
+        p.items.push_back(tools::voice_volume_item(settings.voice_volume,
+            [&] { return settings.voice_chat && !mute; }, changed));
+        p.items.push_back({"Voice access", "Voice service provided by DIY Game Lab. Voice status and manual reset.",
+                           [&] { return voice_account.display(); }, {}, [&] { menu.push(voice_access_page()); }});
         // The outputs SDL has, by name ("" the default), and how many channels one has.
         auto outputs = [] {
             std::vector<std::string> names{""};
@@ -4588,11 +5205,56 @@ int main(int argc, char** argv) {
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
     SDL_JoystickID controls_device = 0; // (0: the keyboard)
+    SDL_JoystickID menu_button_held_by = 0;
     auto device_pad = [&]() -> SDL_Gamepad* {
+        if (instance_id) {
+            SDL_Gamepad* pad = pairing.active();
+            return pad && SDL_GetGamepadID(pad) == controls_device ? pad : nullptr;
+        }
         for (SDL_Gamepad* pad : gamepads)
             if (SDL_GetGamepadID(pad) == controls_device) return pad;
         controls_device = 0; // (unplugged: back to the keyboard)
         return nullptr;
+    };
+#ifdef SPIKEOUT_TEAMMATES
+    auto bot_key_conflicts = [&](int key) {
+        return key == settings.voice_key || tools::key_hotkey_used(settings, key) ||
+               key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_TAB || key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F2 ||
+               (key >= SDL_SCANCODE_F5 && key <= SDL_SCANCODE_F12) ||
+               std::any_of(settings.keys.begin(), settings.keys.end(), [key](const auto& keys) {
+                   return std::find(keys.begin(), keys.end(), key) != keys.end();
+               });
+    };
+    auto bot_button_conflicts = [&](int code) {
+        const auto button = static_cast<SDL_GamepadButton>(code - 1);
+        return code == settings.voice_button || tools::pad_hotkey_used(settings, code) ||
+               settings.pad_menu_button == code || tools::menu_navigation_button(button) ||
+               button == SDL_GAMEPAD_BUTTON_BACK || button == SDL_GAMEPAD_BUTTON_START ||
+               std::any_of(settings.pad_buttons.begin(), settings.pad_buttons.end(), [code](const auto& buttons) {
+                   return std::find(buttons.begin(), buttons.end(), code) != buttons.end();
+               });
+    };
+#endif
+    tools::VoiceMicrophone voice_test_mic;
+    std::string voice_test_status = "Hold your push-to-talk key or button";
+    auto voice_key_name = [&] {
+        if (!settings.voice_key) return std::string("None");
+        std::string name = SDL_GetScancodeName(static_cast<SDL_Scancode>(settings.voice_key));
+        if (voice_key_conflicts(settings, settings.voice_key)) name += " (in use)";
+        return name;
+    };
+    auto voice_button_name = [&](SDL_Gamepad* pad) {
+        std::string name = pad_input_name(settings.voice_button, pad);
+        if (settings.voice_button && voice_pad_conflicts(settings, settings.voice_button)) name += " (in use)";
+        return name;
+    };
+    auto voice_test_page = [&] {
+        ui::MenuPage p{"Microphone test", "Hold your shortcut and speak. This test works solo and stays on this device.", {}};
+        p.items.push_back({"Keyboard", "", voice_key_name, {}, {}, true});
+        p.items.push_back({"Controller", "", [&] { return voice_button_name(player_pads()[0]); }, {}, {}, true});
+        p.items.push_back({"Microphone", "", [&] { return voice_test_status; }, {}, {}, true});
+        p.items.push_back(back_item());
+        return p;
     };
     auto controls_page = [&](std::size_t player) {
         ui::MenuPage p{"Controls", "Enter: change. Delete: none.", {}};
@@ -4606,9 +5268,15 @@ int main(int argc, char** argv) {
                      const char* name = SDL_GetGamepadName(pad);
                      return std::string(name ? name : "Pad");
                  }
-                 return std::string(gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
+                 return std::string(instance_id == 0 && gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
              },
              [&, player](int d) {
+                 if (instance_id) {
+                     SDL_Gamepad* pad = pairing.active();
+                     controls_device = pad && !device_pad() ? SDL_GetGamepadID(pad) : 0;
+                     menu.refresh();
+                     return;
+                 }
                  device_pad();
                  // The keyboard, then each connected pad, round.
                  const auto n = static_cast<int>(gamepads.size()) + 1;
@@ -4623,6 +5291,14 @@ int main(int argc, char** argv) {
                  }
                  menu.refresh();
              }});
+        if (instance_id) p.items.push_back({"Re-pair controller", "Release the current controller and pair again in this window.",
+                                           {}, {}, [&] {
+                                               pairing.reset();
+                                               pad_waiting_for_neutral = false;
+                                               pairing_detail.clear();
+                                               controls_device = 0;
+                                               menu.close();
+                                           }});
         for (std::size_t a = 0; a < tools::kActions; ++a) {
             p.items.push_back(
                 {tools::kActionNames[a], "",
@@ -4637,6 +5313,14 @@ int main(int argc, char** argv) {
                      if (!device_pad()) {
                          menu.capture("Press a key for " + action + " (Esc: cancel)", [&, player, a](const SDL_Event& e) {
                              if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             if (tools::reserved_key(e.key.scancode)) {
+                                 shared.say("THE WINDOW KEEPS THAT KEY");
+                                 return false;
+                             }
+                             if (tools::key_hotkey_used(settings, e.key.scancode)) {
+                                 shared.say("KEY USED BY A HOTKEY");
+                                 return false;
+                             }
                              settings.keys[player][a] = e.key.scancode;
                              changed();
                              return true;
@@ -4655,6 +5339,14 @@ int main(int argc, char** argv) {
                                           code = tools::pad_axis(static_cast<SDL_GamepadAxis>(e.gaxis.axis), e.gaxis.value > 0);
                                       }
                                       if (code == 0) return false;
+                                      if (code == settings.pad_menu_button) {
+                                          shared.say("BUTTON OPENS THE MENU");
+                                          return false;
+                                      }
+                                      if (tools::pad_hotkey_used(settings, code)) {
+                                          shared.say("BUTTON USED BY A HOTKEY");
+                                          return false;
+                                      }
                                       settings.pad_buttons[player][a] = code;
                                       changed();
                                       return true;
@@ -4667,9 +5359,162 @@ int main(int argc, char** argv) {
                      changed();
                  }});
         }
-        p.items.push_back({"Reset to defaults", "This device's buttons as they were.", {}, {}, [&, player] {
-                               if (device_pad()) settings.pad_buttons[player] = tools::Settings::defaults().pad_buttons[player];
-                               else settings.keys[player] = tools::Settings::defaults().keys[player];
+        p.items.push_back({"Push-to-talk",
+                           "Set the shortcut for the selected device. Enter or A changes it. Delete or Y clears it.",
+                           [&] {
+                               if (SDL_Gamepad* pad = device_pad()) return voice_button_name(pad);
+                               return voice_key_name();
+                           },
+                           {}, [&] {
+                               if (!device_pad()) {
+                                   menu.capture("Press a push-to-talk key (Esc: cancel)", [&](const SDL_Event& e) {
+                                       if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                                       if (voice_key_conflicts(settings, e.key.scancode)) {
+                                           menu.set_capture_prompt("That key is used by the game or menu. Try another key (Esc: cancel).");
+                                           return false;
+                                       }
+                                       settings.voice_key = e.key.scancode;
+                                       changed();
+                                       return true;
+                                   });
+                                   return;
+                               }
+                               const SDL_JoystickID id = controls_device;
+                               menu.capture("Press a push-to-talk button (Guide or Esc: cancel)", [&, id](const SDL_Event& e) {
+                                   int code = 0;
+                                   if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == id) {
+                                       const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
+                                       if (button == SDL_GAMEPAD_BUTTON_GUIDE) return true;
+                                       code = tools::pad_button(button);
+                                   } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.which == id &&
+                                              (e.gaxis.value > 24000 || e.gaxis.value < -24000)) {
+                                       code = tools::pad_axis(static_cast<SDL_GamepadAxis>(e.gaxis.axis), e.gaxis.value > 0);
+                                   }
+                                   if (!code) return false;
+                                   if (voice_pad_conflicts(settings, code)) {
+                                       menu.set_capture_prompt("That control is used by the game or menu. Try another button (Esc: cancel).");
+                                       return false;
+                                   }
+                                   settings.voice_button = code;
+                                   changed();
+                                   return true;
+                               });
+                           }, false, [&] {
+                               if (device_pad()) settings.voice_button = 0;
+                               else settings.voice_key = 0;
+                               changed();
+                           }});
+        p.items.push_back({"Microphone test", "Check that your shortcut works and the microphone picks up your voice.",
+                           {}, {}, [&] { menu.push(voice_test_page()); }});
+        // The window's hotkeys, the same for every player (issue 44): the keyboard's keys, or with a pad chosen, the
+        // buttons that do the same on any player's pad. The menu's key is always Esc (it can't be lost); a pad's menu
+        // button (PR 48's) opens and closes it too, as Guide (or Back + Start) does.
+        p.items.push_back(
+                {"Menu",
+                 "Opens and closes the menu. The keyboard's is always Esc. A pad: Guide, or Back + Start, always do; "
+                 "set one more button here (any player's pad; not one that moves in the menu, nor an action's or a "
+                 "hotkey's). Delete (pad: Y): none.",
+                 [&] {
+                     if (!device_pad()) return std::string("Esc");
+                     return settings.pad_menu_button ? pad_input_name(settings.pad_menu_button, device_pad()) : std::string("None");
+                 },
+                 {},
+                 [&] {
+                     if (!device_pad()) {
+                         shared.say("ESC ALWAYS OPENS THE MENU");
+                         return;
+                     }
+                     const SDL_JoystickID id = controls_device;
+                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id](const SDL_Event& e) {
+                         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
+                         const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
+                         if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
+                         const int code = tools::pad_button(button);
+                         if (!tools::menu_button_allowed(settings, code)) { // (any player's action, a hotkey's too)
+                             shared.say("BUTTON ALREADY USED");
+                             return false;
+                         }
+                         settings.pad_menu_button = code;
+                         menu_button_held_by = id; // wait for release before this press can toggle the menu
+                         changed();
+                         return true;
+                     });
+                 },
+                 false,
+                 [&] {
+                     if (!device_pad()) return;
+                     settings.pad_menu_button = 0;
+                     menu_button_held_by = 0;
+                     changed();
+                 }});
+        static constexpr std::array<const char*, tools::kHotkeys> kHotkeyHelp = {
+            "Saves the game as it is (one cabinet, not in network play). Within 5 seconds of a load it goes back to the "
+            "game before the load instead.",
+            "Opens your saves, newest first: Enter loads one.",
+            "A picture of the game as the window draws it, into the screenshots folder."};
+        for (std::size_t h = 0; h < tools::kHotkeys; ++h) {
+            const std::string name = tools::kHotkeyNames[h];
+            p.items.push_back(
+                {name,
+                 std::string(kHotkeyHelp[h]) +
+                     " A key, or with a pad chosen above, a button (any player's pad); not an action's. Delete (pad: Y): none.",
+                 [&, h] {
+                     if (SDL_Gamepad* pad = device_pad()) return pad_input_name(settings.hotkey_pads[h], pad);
+                     const int key = settings.hotkey_keys[h];
+                     return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : std::string("None");
+                 },
+                 {},
+                 [&, h, name] {
+                     if (!device_pad()) {
+                         menu.capture("Press a key for " + name + " (Esc: cancel)", [&, h](const SDL_Event& e) {
+                             if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             if (!tools::hotkey_key_allowed(settings, h, e.key.scancode)) {
+                                 shared.say(tools::reserved_key(e.key.scancode) ? "THE WINDOW KEEPS THAT KEY" : "KEY ALREADY USED");
+                                 return false;
+                             }
+                             settings.hotkey_keys[h] = e.key.scancode;
+                             changed();
+                             return true;
+                         });
+                         return;
+                     }
+                     const SDL_JoystickID id = controls_device;
+                     menu.capture("Press a button for " + name + " (Guide or Esc: cancel)", [&, h, id](const SDL_Event& e) {
+                         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
+                         if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
+                         const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
+                         if (!tools::hotkey_pad_allowed(settings, h, code)) {
+                             shared.say("BUTTON ALREADY USED");
+                             return false;
+                         }
+                         settings.hotkey_pads[h] = code;
+                         changed();
+                         return true;
+                     });
+                 },
+                 false,
+                 [&, h] {
+                     if (device_pad()) settings.hotkey_pads[h] = 0;
+                     else settings.hotkey_keys[h] = 0;
+                     changed();
+                 }});
+        }
+        p.items.push_back({"Reset to defaults", "This device's buttons and hotkeys as they were.", {}, {}, [&, player] {
+                               if (device_pad()) {
+                                   settings.pad_buttons[player] = tools::Settings::defaults().pad_buttons[player];
+                                   settings.voice_button = tools::Settings::defaults().voice_button;
+                                   settings.pad_menu_button = 0;
+                                   settings.hotkey_pads = {};
+                                   menu_button_held_by = 0;
+                               } else {
+                                   settings.keys[player] = tools::Settings::defaults().keys[player];
+                                   settings.voice_key = tools::Settings::defaults().voice_key;
+                                   // (the hotkeys' own keys, unless the other player's keys have one)
+                                   settings.hotkey_keys = {};
+                                   for (std::size_t h = 0; h < tools::kHotkeys; ++h)
+                                       if (tools::hotkey_key_allowed(settings, h, tools::kDefaultHotkeys[h]))
+                                           settings.hotkey_keys[h] = tools::kDefaultHotkeys[h];
+                               }
                                changed();
                                menu.refresh();
                            }});
@@ -5179,13 +6024,16 @@ int main(int argc, char** argv) {
         return p;
     };
     std::function<ui::MenuPage()> saves_page = [&] {
-        ui::MenuPage p{"Saves", "F9 saves the game as it is. Enter: load (F9 within 5 seconds goes back). Delete: remove.", {}};
+        ui::MenuPage p{"Saves",
+                       hotkey_text(tools::Hotkey::Save) + " saves the game as it is. Enter: load (" + hotkey_text(tools::Hotkey::Save) +
+                           " within 5 seconds goes back). Delete: remove.",
+                       {}};
         if (netgame) {
             p.items.push_back({"Saves are for single-player games", "Not in network play.", {}, {}, {}, true});
             return p;
         }
         const auto saves = list_saves();
-        if (saves.empty()) p.items.push_back({"No saves yet: F9 saves the game as it is", "", {}, {}, {}, true});
+        if (saves.empty()) p.items.push_back({"No saves yet: " + hotkey_text(tools::Hotkey::Save) + " saves the game as it is", "", {}, {}, {}, true});
         for (const auto& [path, info] : saves) {
             // ("—": a save from before release 6, where unknown; outside play: the title, the demo, a player choosing)
             std::string label = info.stage ? playing_text(info.stage, info.area) : info.placed ? "Not in play (title or demo)" : "\xE2\x80\x94";
@@ -5209,11 +6057,12 @@ int main(int argc, char** argv) {
             const std::string what = info.damaged ? "DAMAGED" : info.other ? "OTHER VERSION" : "";
             const std::string which = "THE STATE FROM FRAME " + std::to_string(info.frame);
             ui::MenuItem it{label,
-                            info.damaged ? "This save is damaged: it can't be loaded. Delete (pad: Y) removes it."
-                            : info.other ? "Made by another version of the game: it may not load as it was. Enter asks first; "
-                                           "Delete (pad: Y) removes it."
-                                         : "Enter loads it (the game as it is now is kept a few seconds: F9 goes back). Delete "
-                                           "(pad: Y) removes it, after asking.",
+                            info.damaged ? std::string("This save is damaged: it can't be loaded. Delete (pad: Y) removes it.")
+                            : info.other ? std::string("Made by another version of the game: it may not load as it was. Enter "
+                                                       "asks first; Delete (pad: Y) removes it.")
+                                         : "Enter loads it (the game as it is now is kept a few seconds: " +
+                                               hotkey_text(tools::Hotkey::Save) +
+                                               " goes back). Delete (pad: Y) removes it, after asking.",
                             what.empty() ? std::function<std::string()>() : [what] { return what; }, {},
                             [&, path, info, which] {
                                 if (info.damaged) return;
@@ -5271,7 +6120,7 @@ int main(int argc, char** argv) {
             return std::string(text);
         };
         const std::string kept = "Your settings, saves, rankings and the translated game are kept. A game in progress isn't: "
-                                 "F9 saves your place first. The version before is kept too: Game > Go back.";
+                                 "Save state (" + hotkey_text(tools::Hotkey::Save) + ") keeps your place first. The version before is kept too: Game > Go back.";
         std::string cant;
         if (!net::install::Download::available() || update_install_off) cant = "This build can't install updates itself.";
         else if (r.download.empty()) cant = "The release has no download for this computer.";
@@ -5403,7 +6252,7 @@ int main(int argc, char** argv) {
                                if (!SDL_OpenURL(url.c_str())) std::printf("spikeout: can't open %s: %s\n", url.c_str(), SDL_GetError());
                            }});
         if (boards == 1) // (one cabinet's saves: F10 opens the same page)
-            p.items.push_back({"Saves", "Your save states (F9 saves one, F10 opens this list): load or delete one.", {}, {},
+            p.items.push_back({"Saves", "Your save states (" + hotkey_text(tools::Hotkey::Save) + " saves one, " + hotkey_text(tools::Hotkey::Load) + " opens this list): load or delete one.", {}, {},
                                [&] { menu.push(saves_page()); }});
         if (net::report::available()) // (the same as Network play's: the question covers every problem since 2026-11-12)
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
@@ -5555,6 +6404,8 @@ int main(int argc, char** argv) {
                                                 [&, g] { net_join_nearby(g), to_room(); },
                                                 [&, g] { net_watch_nearby(g), to_room(); });
                                 }};
+                if(!g.diy_version.empty())it.detail="DIY Game Lab "+g.diy_version+(g.voice_only?" · Voice-capable versions":" · All compatible versions");
+                for(const auto& player:g.roster)it.detail+=(it.detail.empty()?"":"  ·  ")+player.name+(player.diy_version.empty()?"":" (DIY "+player.diy_version+")");
                 it.watchers = g.watchers; // (an eye and the count)
                 p.items.push_back(std::move(it));
             }
@@ -5599,6 +6450,13 @@ int main(int argc, char** argv) {
                                                 [&, code] { net_join_code(code), to_room(); },
                                                 [&, code] { net_watch_code(code), to_room(); });
                                 }};
+                // Only use metadata actually returned by the author's lobby; absence remains unknown.
+                const std::string diy_version=g["diyVersion"].as_string();
+                if(!diy_version.empty())it.detail="DIY Game Lab "+diy_version+(g["voiceOnly"].as_bool()?" · Voice-capable versions":"");
+                for(const auto& player:g["roster"].items()){
+                    const std::string player_name=player["name"].as_string(),version=player["diyVersion"].as_string();
+                    if(!player_name.empty())it.detail+=(it.detail.empty()?"":"  ·  ")+player_name+(version.empty()?"":" (DIY "+version+")");
+                }
                 it.country = country;
                 it.watchers = watchers;
                 it.estimate_ms = static_cast<int>(g["ms"].as_number(-1)); // (-1: the lobby doesn't know where one of you is)
@@ -5648,6 +6506,11 @@ int main(int argc, char** argv) {
     };
     // Offering a game: how many cabinets, and where (this network, or the
     // internet lobby: in its list, or only by its code).
+    auto who_can_join = [](bool& voice_only, const char* help) -> ui::MenuItem {
+        return {"Who can join", help,
+                [&voice_only] { return std::string(voice_only ? "Voice-capable versions" : "All compatible versions"); },
+                [&voice_only](int) { voice_only = !voice_only; }};
+    };
     auto host_page = [&] {
         ui::MenuPage p{"Host a game", "", {}};
         p.items.push_back({"Players", "How many cabinets your game has (one for each player).",
@@ -5662,6 +6525,8 @@ int main(int argc, char** argv) {
                                                                                                        : "Internet (private)");
                                },
                                [&](int d) { net_where = (net_where + d + 3) % 3; }});
+        p.items.push_back(who_can_join(net_voice_only,
+            "Voice-capable rooms require the DIY Game Lab version. No voice login or microphone needed."));
         p.items.push_back({"Start hosting", "Offer the game; it starts when you choose (players can also join it later).", {}, {},
                            [&] {
                                net_listed = net_where != 2;
@@ -5693,6 +6558,7 @@ int main(int argc, char** argv) {
         };
         return p;
     };
+
     // ---- Direct connect's pages (docs/direct-connect.md) ----
     // Out of the room: the game (if it had started) back to this computer's own, the room let go.
     auto direct_end = [&](const std::string& why) {
@@ -5700,6 +6566,10 @@ int main(int argc, char** argv) {
         if (direct_worker.joinable()) direct_worker.join(); // (going to the lobby: its answer first, some seconds at most)
         direct_busy = false;
         direct_lobby.reset(); // (the room's listing goes with the lobby's connection)
+        direct_voice.reset();
+#ifdef SPIKEOUT_TEAMMATES
+        bots.leave();
+#endif
         direct_room->leave();
         if (direct_running)
             reset_game([&] {
@@ -5713,7 +6583,8 @@ int main(int argc, char** argv) {
         direct_room.reset();
         if (!why.empty()) {
             std::string upper = why;
-            for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (why != net::kDiyVersionRequired)
+                for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             shared.say(upper, 8);
         }
         std::printf("spikeout: direct: out of the room%s%s\n", why.empty() ? "" : ": ", why.c_str());
@@ -5722,7 +6593,7 @@ int main(int argc, char** argv) {
     // An internet room: hosted (`code` empty: listed or private, direct_where) or joined by its code, through the lobby
     // on a thread of its own (some seconds); its room page meanwhile.
     auto direct_internet = [&](const std::string& code) {
-        direct_room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& s) { std::printf("spikeout: %s\n", s.c_str()); });
+        direct_room = make_direct_room();
         direct_lobby = std::make_unique<tools::DirectLobby>();
         {
             std::lock_guard guard(direct_failed_lock);
@@ -5732,10 +6603,10 @@ int main(int argc, char** argv) {
         const std::string name = player_name(settings);
         const auto seats = static_cast<uint8_t>(direct_seats);
         const bool listed = direct_where == 1;
-        direct_worker = std::thread([&, name, seats, listed, code] {
+        direct_worker = std::thread([&, name, seats, listed, code, voice_only = direct_voice_only] {
             std::string why;
             const bool ok = code.empty()
-                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, direct_build, name, seats, listed, why)
+                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, direct_build, name, seats, listed, why, net::kLobbyUrl, voice_only)
                                 : tools::direct_lobby_join(*direct_lobby, *direct_room, direct_build, name, code, why);
             if (!ok) {
                 std::lock_guard guard(direct_failed_lock);
@@ -5743,8 +6614,10 @@ int main(int argc, char** argv) {
             }
             direct_busy = false;
         });
-        menu.open(make_root());
-        menu.push(direct_room_page());
+        if (menu_ready) {
+            menu.open(make_root());
+            menu.push(direct_room_page());
+        }
     };
     // Leaving a game that has started ends it for everyone: asked first (the owner, 2026-11-17).
     auto direct_leave_page = [&] {
@@ -5928,12 +6801,12 @@ int main(int argc, char** argv) {
                                                                                                              : "Internet (private)");
                                },
                                [&](int d) { direct_where = (direct_where + d + 3) % 3; }});
+        p.items.push_back(who_can_join(direct_voice_only,
+            "Voice-capable rooms require a version with Arcade Link voice support. Enable voice in Sound."));
         p.items.push_back({"Start hosting", "Open the room; the others find it in Arcade link.", {}, {}, [&] {
                                if (direct_where != 0 && net::LobbyClient::available()) return direct_internet("");
-                               direct_room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& s) {
-                                   std::printf("spikeout: %s\n", s.c_str());
-                               });
-                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats))) {
+                               direct_room = make_direct_room();
+                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_voice_only)) {
                                    shared.say("CAN'T HOST: " + direct_room->error(), 5);
                                    direct_room.reset();
                                    return;
@@ -6002,9 +6875,7 @@ int main(int argc, char** argv) {
                                       (r.started ? "  PLAYING" : "");
             p.items.push_back({label, r.started ? "This room's game has started." : "Join this room.", {}, {}, [&, r] {
                                    if (r.started || r.taken >= r.seats) return;
-                                   direct_room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& s) {
-                                       std::printf("spikeout: %s\n", s.c_str());
-                                   });
+                                   direct_room = make_direct_room();
                                    if (!direct_room->join(r.host, player_name(settings))) {
                                        shared.say("CAN'T JOIN: " + direct_room->error(), 5);
                                        direct_room.reset();
@@ -6041,6 +6912,7 @@ int main(int argc, char** argv) {
                                         {}, {}, [&] { menu.push(direct_page()); }});
         p.items.push_back({"Player name", "The name the other players see. Enter: change it.", [&] { return player_name(settings); },
                            {}, [&] { menu.push(name_page()); }});
+
         if (net::report::available())
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
                                [&](int) {
@@ -6068,6 +6940,91 @@ int main(int argc, char** argv) {
         p.items.push_back({"No", "Nothing is sent. Problems are still saved here, for Report a problem.", {}, {}, [answer] { answer(0); }});
         return p;
     };
+#ifdef SPIKEOUT_TEAMMATES
+    auto bot_page = [&] {
+        ui::MenuPage p{"Bot settings", "Bots use room seats. Open them before starting Arcade Link. Delete or Y clears a shortcut.", {}};
+        p.items.push_back({"Open Bot", "Choose a fighter for one teammate.", {}, {}, [&] {
+            ui::MenuPage fighters{"Choose a Bot fighter", "", {}};
+            for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
+                fighters.items.push_back({tools::spikebot::kFighterNames[i], "", {}, {}, [&, i] {
+                    if (direct_room && direct_room->started()) {
+                        shared.say("ADD ARCADE LINK BOTS BEFORE STARTING THE ROOM");
+                        return;
+                    }
+                    const bool in_progress = netgame && netgame->running;
+                    if (netgame && (netgame->spectator || in_progress != netgame->session().running())) {
+                        shared.say("BOTS NEED A PLAYER IN THE ROOM");
+                        return;
+                    }
+                    if (in_progress) {
+                        auto& session = netgame->session();
+                        const auto seats = session.seats();
+                        bool available = false;
+                        for (uint8_t seat = 0; seat < net::kMaxSeats; ++seat)
+                            if (seats[seat].state == net::Session::SeatView::State::open && session.fresh_cabinet(seat))
+                                available = true;
+                        if (!available) {
+                            shared.say("NO UNUSED CABINET FOR A BOT");
+                            return;
+                        }
+                    }
+                    if (!bot_program || !bots.open(static_cast<tools::spikebot::Fighter>(i), in_progress)) {
+                        shared.say(bot_program ? "UP TO THREE LOCAL BOTS" : "COULD NOT FIND THE GAME PROGRAM");
+                        return;
+                    }
+                    menu.pop();
+                    tick_bots();
+                }});
+            }
+            menu.push(std::move(fighters));
+        }});
+        for (std::size_t i = 0; i < tools::BotProcesses::kCount; ++i)
+            p.items.push_back({"Bot " + std::to_string(i + 1), "", [&, i] {
+                const auto& bot = bots.bots()[i];
+                const std::string state = tools::BotProcesses::status(bot);
+                if (bot.state == tools::BotProcesses::State::closed) return state;
+                return tools::spikebot::kFighterNames[static_cast<std::size_t>(bot.fighter)] + std::string(" · ") + state;
+            }, {}, {}, true});
+        static constexpr std::array<const char*, 9> labels{
+            "Follow me", "Hold here", "Fight freely", "Go ahead", "Cycle Bots", "Select P2", "Select P3", "Select P4", "Select all my Bots"};
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            p.items.push_back({labels[i], "Bind a keyboard key or a button on your controller.",
+                [&, i] {
+                    const int key = settings.bot_keys[i], button = settings.bot_buttons[i];
+                    std::string value = key ? SDL_GetScancodeName(static_cast<SDL_Scancode>(key)) : "";
+                    if (button) {
+                        if (!value.empty()) value += " / ";
+                        value += pad_input_name(button, player_pads()[0]);
+                    }
+                    return value.empty() ? "None" : value;
+                }, {}, [&, i] {
+                    menu.capture("Press a key or controller button (Esc: cancel)", [&, i](const SDL_Event& event) {
+                        const auto assign = [&](auto& bindings, int code, bool reserved) {
+                            const auto used = std::find(bindings.begin(), bindings.end(), code);
+                            if (reserved || (used != bindings.end() && used != bindings.begin() + static_cast<std::ptrdiff_t>(i))) {
+                                menu.set_capture_prompt("That shortcut is already in use. Press another or Esc.");
+                                return false;
+                            }
+                            bindings[i] = code;
+                            changed();
+                            return true;
+                        };
+                        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
+                            return assign(settings.bot_keys, event.key.scancode, bot_key_conflicts(event.key.scancode));
+                        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                            SDL_Gamepad* pad = player_pads()[0];
+                            if (!pad || SDL_GetGamepadID(pad) != event.gbutton.which) return false;
+                            const int code = tools::pad_button(static_cast<SDL_GamepadButton>(event.gbutton.button));
+                            return assign(settings.bot_buttons, code, bot_button_conflicts(code));
+                        }
+                        return false;
+                    });
+                }, false, [&, i] { settings.bot_keys[i] = settings.bot_buttons[i] = 0; changed(); }});
+        }
+        p.items.push_back(back_item());
+        return p;
+    };
+#endif
     auto root_page = [&] {
         ui::MenuPage p{"", "", {}};
         // In a room (the menu closed with Esc doesn't leave it): first, and
@@ -6112,12 +7069,21 @@ int main(int argc, char** argv) {
                            {}, [&] {
                                menu.push(netgame ? lobby_page() : network_page());
                            }});
-        p.items.push_back({"Display", "Render scale, antialiasing, quads, the 3D renderer, CRT colours, screen filter, fullscreen.", {}, {},
-                           [&] { menu.push(display_page()); }});
+        p.items.push_back({"Display", "Fullscreen, the picture's shape, the widescreen HUD, the frame rate and the network status.",
+                           {}, {}, [&] { menu.push(display_page()); }});
+        p.items.push_back({"Graphics", "How sharp the 3D is: render scale, antialiasing, quads, the 3D renderer, smooth motion.",
+                           {}, {}, [&] { menu.push(graphics_page()); }});
+        p.items.push_back({"Filters", "The arcade picture's look: CRT colours, the screen filter, the 2D's scaling and softness.",
+                           {}, {}, [&] { menu.push(filters_page()); }});
+        p.items.push_back({"Player account", "Player account service provided by DIY Game Lab. Sign in, sign up and choose name visibility. Your account name is fixed.", {}, {}, [&] { player_social.command("state");menu.push(player_account_page()); }});
+        p.items.push_back({"Friends", "Friends service provided by DIY Game Lab. Add friends by fixed account name, view recently played players and manage online notifications.", {}, {}, [&] { player_social.command("state");menu.push(friends_page()); }});
         p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
             p.items.push_back({"Game", "Reset, the arcade's test menu, a service credit.", {}, {}, [&] { menu.push(game_page()); }});
+#ifdef SPIKEOUT_TEAMMATES
+        p.items.push_back({"Bot settings", "Open teammates and assign shortcuts.", {}, {}, [&] { menu.push(bot_page()); }});
+#endif
         p.items.push_back({"Quit", "Saves the settings and closes the game.", {}, {}, [&] {
                                menu.close();
                                running = false;
@@ -6251,7 +7217,7 @@ int main(int argc, char** argv) {
                     SDL_DelayPrecise(static_cast<Uint64>(wait));
                     SDL_PumpEvents();
                     const auto at = std::chrono::steady_clock::now();
-                    read_inputs(shared, focus, settings, player_pads(), at < test_until, at < service_until);
+                    read_inputs(shared, focus, settings, gameplay_pads(), at < test_until, at < service_until, pairing_pending());
                 }
             }
             std::unique_lock<std::mutex> guard(shared.lock);
@@ -6287,13 +7253,27 @@ int main(int argc, char** argv) {
             if (step == 0 && !netgame && shown_number[0] >= 300) {
                 step = 1;
                 net_seats = std::clamp(std::atoi(test_host), 2, 4), net_listed = false;
+                net_voice_only = std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 net_host(!std::getenv("SPIKEOUT_TEST_HOST_LAN"));
-                to_room();
+                if (menu_ready) to_room();
             } else if (step == 1 && netgame && netgame->ready && (!netgame->code.empty() || !netgame->internet)) {
-                step = 2;
-                std::printf("spikeout: test room %s\n", netgame->code.empty() ? "(LAN)" : netgame->code.c_str());
-                std::fflush(stdout);
-                net_start();
+                bool start_room = true;
+#ifdef SPIKEOUT_TEAMMATES
+                if (test_teammates && !test_late_bot) {
+                    static bool opened = false;
+                    if (!opened) {
+                        opened = true;
+                        for (int n = 1; n < net_seats; ++n) bots.open(tools::spikebot::Fighter::spike, false);
+                    }
+                    start_room = netgame->session().all_seats_taken();
+                }
+#endif
+                if (start_room) {
+                    step = 2;
+                    std::printf("spikeout: test room %s\n", netgame->code.empty() ? "(LAN)" : netgame->code.c_str());
+                    std::fflush(stdout);
+                    net_start();
+                }
             } else if (static const char* leave_at = std::getenv("SPIKEOUT_TEST_LEAVE_AT"); // (and SPIKEOUT_TEST_LEAVE_AT=FRAME:
                        step == 2 && leave_at && netgame && netgame->running &&          // the room left at that frame)
                        shown_number[shared.local] >= std::strtoull(leave_at, nullptr, 0)) {
@@ -6343,12 +7323,43 @@ int main(int argc, char** argv) {
             if (e.type == SDL_EVENT_JOYSTICK_ADDED) tools::pads::make_generic_layouts(); // (no layout: SDL then offers it as a gamepad)
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) add_pad(e.gdevice.which);
             if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+#ifdef SPIKEOUT_GPU
+                if (e.gdevice.which == menu_button_held_by) menu_button_held_by = 0;
+#endif
                 for (auto it = gamepads.begin(); it != gamepads.end(); ++it)
                     if (SDL_GetGamepadID(*it) == e.gdevice.which) {
+                        if (*it == pairing.paired()) {
+                            pairing.reset();
+                            pad_waiting_for_neutral = false;
+                            pairing_detail = "Controller disconnected. Select this window to pair again.";
+#ifdef SPIKEOUT_GPU
+                            controls_device = 0;
+                            if (menu_ready && menu.is_open()) menu.close();
+#endif
+                        }
                         SDL_CloseGamepad(*it);
                         gamepads.erase(it);
                         break;
                     }
+            }
+            if (instance_id) {
+                const SDL_JoystickID id = tools::controller_input_id(e);
+                if (id && pairing_pending()) {
+                    if (!pairing.paired() && SDL_GetKeyboardFocus() == window &&
+                        (e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+                        SDL_Gamepad* pad = SDL_GetGamepadFromID(id);
+                        if (pad && SDL_GamepadConnected(pad)) {
+                            using Claim = tools::ControllerPairing::Claim;
+                            const Claim result = pairing.claim(pad, tools::controller_key(pad), controller_lock_file);
+                            pairing_detail = result == Claim::acquired ? "Release the controller buttons to continue."
+                                           : result == Claim::busy ? "This controller is in use. Press a button on another one."
+                                           : result == Claim::unsupported ? "This controller could not be identified. Try another one."
+                                           : "The controller could not be reserved. Try again.";
+                        }
+                    }
+                    continue;
+                }
+                if (id && (!pairing.active() || SDL_GetGamepadID(pairing.active()) != id)) continue;
             }
 #ifdef SPIKEOUT_GPU
             // (the Controls page open: what each controller sends, as it changes, in the log: the controller's own
@@ -6383,7 +7394,46 @@ int main(int argc, char** argv) {
                 default: break;
                 }
             }
+            if (menu_ready && settings.pad_menu_button &&
+                (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) == settings.pad_menu_button) {
+                const SDL_JoystickID id = e.gbutton.which;
+                if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP && id == menu_button_held_by) {
+                    menu_button_held_by = 0;
+                    continue;
+                }
+                // (any player's pad; a pad no player has is left to the menu's usual handling)
+                bool players = false;
+                for (SDL_Gamepad* pad : player_pads())
+                    if (pad && SDL_GetGamepadID(pad) == id) players = true;
+                if (players) {
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || menu_button_held_by == id) continue;
+                    if (!menu.capturing()) {
+                        menu_button_held_by = id;
+                        if (menu.is_open()) menu.close();
+                        else open_menu();
+                        continue;
+                    }
+                }
+            }
             if (menu_ready && menu.handle_event(e)) continue;
+#ifdef SPIKEOUT_TEAMMATES
+            if (((netgame && netgame->running && !netgame->spectator) || direct_running) &&
+                !menu.is_open() && !pairing_pending()) {
+                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !bot_key_conflicts(e.key.scancode)) {
+                    const auto key = std::find(settings.bot_keys.begin(), settings.bot_keys.end(), e.key.scancode);
+                    if (key != settings.bot_keys.end() && bots.shortcut(static_cast<std::size_t>(key - settings.bot_keys.begin()))) continue;
+                }
+                if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    SDL_Gamepad* pad = player_pads()[0];
+                    const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
+                    if (pad && e.gbutton.which == SDL_GetGamepadID(pad) && !bot_button_conflicts(code)) {
+                        const auto key = std::find(settings.bot_buttons.begin(), settings.bot_buttons.end(), code);
+                        if (key != settings.bot_buttons.end() && bots.shortcut(static_cast<std::size_t>(key - settings.bot_buttons.begin()))) continue;
+                    }
+                }
+            }
+#endif
             if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
                 const bool both = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
@@ -6400,7 +7450,7 @@ int main(int argc, char** argv) {
                 running = false;
 #endif
             }
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat) {
+            if (hotkey(e, tools::Hotkey::Screenshot)) {
                 const std::string path = shared.shots_dir + "spikeout-" + std::to_string(shown_number[shared.netplay ? shared.local : 0]) + ".png";
 #ifdef SPIKEOUT_GPU
                 // (the picture as the window draws it (the owner, 2026-11-12): at the render scale, in the picture's
@@ -6422,7 +7472,7 @@ int main(int argc, char** argv) {
             // load), the file checked first (its build, then loaded into a spare board), the game as it is saved first.
             // Not in network play; the menu takes the keys while open.
             const auto now_key = std::chrono::steady_clock::now();
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F9 && !e.key.repeat) {
+            if (hotkey(e, tools::Hotkey::Save)) {
                 if (shared.netplay || shared.direct) {
                     if (shared.net_save_key) {
                         shared.net_save_request = true;
@@ -6458,13 +7508,13 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
             // (F10 with the menu: the Saves page, newest first, release 6; without it (no GPU menu): the last save,
             // pressed twice, below)
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F10 && !e.key.repeat && boards == 1 && !shared.netplay && !shared.direct &&
+            if (hotkey(e, tools::Hotkey::Load) && boards == 1 && !shared.netplay && !shared.direct &&
                 menu_ready) {
                 if (!menu.is_open()) menu.open(saves_page());
                 continue;
             }
 #endif
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F10 && !e.key.repeat && boards == 1 && !shared.netplay && !shared.direct) {
+            if (hotkey(e, tools::Hotkey::Load) && boards == 1 && !shared.netplay && !shared.direct) {
                 std::string last;
                 {
                     std::lock_guard<std::mutex> guard(shared.lock);
@@ -6475,14 +7525,14 @@ int main(int argc, char** argv) {
                 const std::string why = last.empty() ? std::string() : check_state(last, frame, other);
                 const std::string which = frame ? "THE STATE FROM FRAME " + std::to_string(*frame) : "THE LAST SAVE STATE";
                 if (last.empty()) {
-                    shared.say("NO SAVE STATE YET: F9 SAVES ONE");
+                    shared.say(hotkey_name(tools::Hotkey::Save).empty() ? std::string("NO SAVE STATE YET") : "NO SAVE STATE YET: " + hotkey_caps(tools::Hotkey::Save) + " SAVES ONE");
                 } else if (!why.empty()) {
                     load_armed_until = {};
                     shared.say("CAN'T LOAD: " + why, 5);
                     std::printf("spikeout: can't load %s: %s\n", last.c_str(), why.c_str());
                 } else if (now_key >= load_armed_until) { // (the first press: what it would do)
                     load_armed_until = now_key + std::chrono::seconds(3);
-                    shared.say(other ? "THIS SAVE IS FROM ANOTHER VERSION: PRESS F10 AGAIN TO TRY IT" : "PRESS F10 AGAIN TO LOAD " + which);
+                    shared.say(other ? "THIS SAVE IS FROM ANOTHER VERSION: PRESS " + hotkey_caps(tools::Hotkey::Load) + " AGAIN TO TRY IT" : "PRESS " + hotkey_caps(tools::Hotkey::Load) + " AGAIN TO LOAD " + which);
                 } else { // (the second: the game as it is kept first, then the load)
                     load_armed_until = {};
                     load_save(last, which);
@@ -6583,15 +7633,44 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+        if (pairing.finish_press()) {
+            pairing_detail.clear();
+#ifdef SPIKEOUT_GPU
+            controls_device = SDL_GetGamepadID(pairing.active());
+            if (menu_ready && menu.is_open()) menu.refresh();
+#endif
+        }
+        const bool waiting_for_pad = pairing_pending();
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+        if (test_teammates) {
+            static bool opened_late = false, ordered = false;
+            if (test_late_bot && !opened_late && netgame && netgame->running && shown_number[shared.local] >= 220)
+                opened_late = bots.open(tools::spikebot::Fighter::spike, true);
+            if (!ordered && (direct_running || (netgame && netgame->running)))
+                ordered = bots.shortcut(1);
+        }
+        tick_bots();
+#endif
         const bool menu_open = menu_ready && menu.is_open();
+        // Network completion belongs to the worker; UI rebuilding stays on the window thread.
+        const bool voice_account_changed=voice_account.changed.exchange(false);
+        const bool player_social_changed=player_social.changed.exchange(false);
+        if (menu_open && (voice_account_changed || player_social_changed)) {
+            if (menu.top_name() == "Player account") menu.replace(player_account_page());
+            else if (menu.top_name() == "Voice access") menu.replace(voice_access_page());
+            else if (menu.top_name() == "Friends") menu.replace(friends_page());
+            else if (menu.top_name() == "Recently played") menu.replace(recent_players_page());
+            else menu.refresh();
+        }
+        shared.paused = menu_open || (waiting_for_pad && !shared.netplay);
         if (menu_open != menu_was_open) {
+            if (!menu_open && instance_id) pad_waiting_for_neutral = true;
             {
                 const std::size_t board = shared.netplay ? shared.local : 0;
                 std::printf("spikeout: menu %s (board %zu at frame %llu)\n", menu_open ? "opened" : "closed", board + 1,
                             static_cast<unsigned long long>(shared.screens[board].frame_number));
                 std::fflush(stdout);
             }
-            shared.paused = menu_open;
             // (closing it always plays the sound again: a network game started from the menu was paused before it began)
             if (sound && (!menu_open || !shared.netplay)) sound->pause(menu_open);
             // (the log: what the player changed in the menu, a line each; the arcade's own settings as they go in. A
@@ -6636,7 +7715,154 @@ int main(int argc, char** argv) {
 #endif
         const auto now = std::chrono::steady_clock::now();
         lap("menu");
-        read_inputs(shared, focus, settings, player_pads(), now < test_until, now < service_until);
+        net::VoiceRoomLink direct_link;
+        if (direct_room && !direct_busy) direct_link = direct_room->voice_link();
+        if (direct_voice && direct_voice->id != direct_link.id) direct_voice.reset();
+        if (direct_link.id) {
+            if (!direct_voice) direct_voice = std::make_unique<DirectVoice>(direct_link.id);
+            direct_voice->transport.update_voice_link(direct_link, [&](uint8_t seat, std::span<const uint8_t> data) {
+                direct_room->send_voice_control(seat, data);
+            });
+        }
+        auto* room_voice = active_voice();
+        auto* voice_session = voice_transport();
+        if (room_voice && room_voice->voice_started && (!settings.voice_chat || mute)) room_voice->pause_voice();
+        if (room_voice && settings.voice_chat && !mute && !room_voice->voice_started &&
+            !net::voice_service::base_url().empty() && !voice_account.access_token().empty() && voice_session->session_id()) {
+            uint8_t seat = direct_link.local_seat;
+            bool host = seat == 0;
+            std::string code;
+            if (direct_voice) {
+                if (direct_lobby) code = direct_lobby->code;
+            } else {
+                host = netgame->host;
+                const auto seats = voice_session->seats();
+                for (uint8_t s = 0; s < net::kMaxSeats; ++s)
+                    if (seats[s].state == net::Session::SeatView::State::me) { seat = s; break; }
+                std::lock_guard guard(netgame->lock);
+                code = netgame->code;
+            }
+            const auto secret = voice_session->voice_room_secret();
+            if (seat < net::kMaxSeats && (host || !secret.empty())) {
+                if (code.empty()) code = direct_voice ? "ARCLAN" : "LOCAL0";
+                room_voice->start_voice(*voice_session, host, voice_account,
+                    tools::hex64(voice_session->session_id()), secret, code, seat);
+            }
+        }
+        bool testing_voice = false;
+#ifdef SPIKEOUT_GPU
+        testing_voice = menu_ready && menu.is_open() && menu.top_name() == "Microphone test";
+        const bool editing_controls = menu_ready && (menu.capturing() || (menu.is_open() && menu.top_name() == "Controls") || menu.entering_text());
+#else
+        constexpr bool editing_controls = false;
+#endif
+        bool shortcut_down = false;
+        const bool shortcut_context = !mute && !editing_controls && SDL_GetKeyboardFocus() == window;
+        if (shortcut_context) {
+            const bool key_talk = !voice_key_conflicts(settings, settings.voice_key) &&
+                                  SDL_GetKeyboardState(nullptr)[settings.voice_key];
+            const bool pad_talk = !voice_pad_conflicts(settings, settings.voice_button) &&
+                                  pad_input_held(player_pads()[0], settings.voice_button);
+            shortcut_down = key_talk || pad_talk;
+        }
+        static tools::VoiceShortcut voice_shortcut;
+        const bool voice_allowed = shortcut_context && !testing_voice && room_voice && settings.voice_chat &&
+            !voice_account.access_token().empty();
+        const bool talk = testing_voice ? shortcut_context && shortcut_down :
+            voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
+                                  voice_session ? voice_session->session_id() : 0);
+        if (testing_voice) voice_shortcut.update(false, shortcut_down, settings.voice_toggle, 0);
+#ifdef SPIKEOUT_GPU
+        if (testing_voice && talk) voice_test_mic.read(now, [](const auto&) {});
+        else voice_test_mic.stop();
+        if (testing_voice) {
+            const std::string_view status = mute ? "Audio disabled" : talk ? voice_test_mic.status(now) : "Hold your push-to-talk key or button";
+            if (voice_test_status != status) {
+                voice_test_status = status;
+                menu.refresh();
+            }
+        }
+#endif
+        if (room_voice) {
+            const bool enabled = settings.voice_chat && !mute;
+            const std::string name = settings.speakers == 0 ? std::string{} : settings.front_output;
+            if (voice_output_name != name) {
+                voice_output_name = name;
+                voice_output = audio_device(name);
+            }
+            room_voice->voice.update(*voice_session, enabled, talk && !testing_voice, voice_output, settings.voice_volume);
+        }
+#ifdef SPIKEOUT_GPU
+        static auto hud_refresh_at = now;
+        if (now >= hud_refresh_at) {
+            hud_refresh_at = now + std::chrono::milliseconds(50);
+            std::array<ui::HudPlayer, net::kMaxSeats> players{};
+            using Activity = tools::VoiceChat::Activity;
+            const bool voice_enabled = room_voice && settings.voice_chat && !mute;
+            const auto show_voice = [&](ui::HudPlayer& player, std::size_t s) {
+                player.voice_visible = voice_enabled && player.local;
+                if (!room_voice) return;
+                if (player.local && settings.voice_chat && !mute) {
+                    const auto error = room_voice->voice_status();
+                    if (voice_account.access_token().empty()) {
+                        const auto status = voice_account.display();
+                        if (voice_account.busy) player.voice_status = "Signing in...";
+                        else if (status == "Sign in for voice") player.voice_status = "Sign in for voice";
+                        else if (status.find("Verify your email") != std::string::npos)
+                            player.voice_status = "Confirm email\nSee Player\naccount";
+                        else if (status.find("connection failed") != std::string::npos || status.find("Network unavailable") != std::string::npos)
+                            player.voice_status = "Service offline\nCheck network";
+                        else player.voice_status = "Sign-in failed\nSee Player\naccount";
+                    } else if (error.find("another game") != std::string::npos) {
+                        player.voice_status = "Voice in use\nSound /\nVoice access";
+                    } else if (error.find("being revoked") != std::string::npos ||
+                               error.find("expiry safety wait") != std::string::npos) {
+                        player.voice_status = "Releasing voice\nPlease wait\nAuto retry...";
+                    } else if (error.find("connection failed") != std::string::npos ||
+                               error.find("Network unavailable") != std::string::npos) {
+                        player.voice_status = "Service offline\nCheck network";
+                    } else if (!error.empty()) {
+                        player.voice_status = "Voice blocked\nSound /\nVoice access";
+                    } else if (!room_voice->voice.error().empty() && room_voice->voice.error() != "Waiting for approved voice relay") {
+                        player.voice_status = "Microphone\nunavailable\nSee Sound";
+                    } else if (!voice_session->voice_relay_ready()) {
+                        player.voice_status = "Connecting\nvoice...";
+                    } else {
+                        player.voice_status = talk ? "Voice armed\nSpeech only" : "Mic off";
+                    }
+                }
+                if (voice_enabled) {
+                    const auto activity = player.local ? room_voice->voice.local_activity(true, now)
+                        : room_voice->voice.peer_activity(s, true, now);
+                    player.speaking = activity == Activity::speaking;
+                    player.voice_armed = player.local &&
+                        (activity == Activity::listening || activity == Activity::speaking);
+                }
+            };
+            const bool network_playing = netgame && netgame->running;
+            if (netgame && netgame->running) {
+                using State = net::Session::SeatView::State;
+                const auto seats = netgame->session().seats();
+                for (std::size_t s = 0; s < seats.size(); ++s) {
+                    const auto& seat = seats[s];
+                    if (seat.state != State::me && seat.state != State::playing && seat.state != State::joining) continue;
+                    if (!shared.hud_playing[s]) continue;
+                    players[s].local = seat.state == State::me;
+                    players[s].name = seat.state == State::me ? player_name(settings) : tools::clean_name(seat.name);
+                    show_voice(players[s], s);
+                }
+            }
+            const std::size_t shown_seat = network_playing ? (shared.spectating ? shared.watched.load() : shared.local) : 0;
+            if (direct_running && direct_voice && direct_link.local_seat < net::kMaxSeats) {
+                auto& player = players[0];
+                player.local = true;
+                player.name = player_name(settings);
+                show_voice(player, direct_link.local_seat);
+            }
+            menu.set_play_hud(network_playing || direct_running, shared.gpu_3d ? shared.extend.load() : 0, players[shown_seat]);
+        }
+#endif
+        read_inputs(shared, focus, settings, gameplay_pads(), now < test_until, now < service_until, waiting_for_pad);
         lap("inputs read");
         // Network play: the game, as it gathers its players, starts; the
         // lobby told of players joining; the menu's lobby page kept up to
@@ -6735,15 +7961,17 @@ int main(int argc, char** argv) {
         static bool test_direct_done = false;
         static auto test_direct_all_in = now;
         static bool test_direct_counting = false;
-        if (!test_direct.empty() && !test_direct_done && menu_ready) {
+        if (!test_direct.empty() && !test_direct_done && (menu_ready || std::getenv("SPIKEOUT_TEST_TEAMMATES"))) {
             if (!direct_room && test_direct.rfind("host:", 0) == 0) {
                 direct_seats = std::clamp(std::atoi(test_direct.c_str() + 5), 2, static_cast<int>(net::kDirectSeats));
+                direct_voice_only = std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 if (test_direct.find(":internet") != std::string::npos) { // (host:N:internet: by its code, the lobby's)
                     direct_where = 2;
                     direct_internet("");
                 } else {
-                    direct_room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& s) { std::printf("spikeout: %s\n", s.c_str()); });
-                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats))) direct_room.reset();
+                    direct_room = make_direct_room();
+                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_voice_only))
+                        direct_room.reset();
                 }
             } else if (!direct_room && test_direct.rfind("code:", 0) == 0) { // (code:CODE: joined through the lobby)
                 direct_internet(test_direct.substr(5));
@@ -6754,13 +7982,13 @@ int main(int argc, char** argv) {
                 }
                 for (const net::DirectRoomInfo& r : direct_discovery->poll())
                     if (!direct_room && !r.started && r.taken < r.seats) {
-                        direct_room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& s) { std::printf("spikeout: %s\n", s.c_str()); });
+                        direct_room = make_direct_room();
                         if (!direct_room->join(r.host, player_name(settings))) direct_room.reset();
                     }
             }
             if (direct_room && !direct_busy) {
                 static bool page_shown = false; // (SPIKEOUT_TEST_DIRECT_SHOW=1: the room's page open, for pictures of it)
-                if (!page_shown && std::getenv("SPIKEOUT_TEST_DIRECT_SHOW") && direct_room->view().my_seat != 0xFF) {
+                if (menu_ready && !page_shown && std::getenv("SPIKEOUT_TEST_DIRECT_SHOW") && direct_room->view().my_seat != 0xFF) {
                     page_shown = true;
                     menu.open(make_root());
                     menu.push(direct_room_page());
@@ -6769,6 +7997,15 @@ int main(int argc, char** argv) {
                 if (direct_lobby && !direct_lobby->code.empty() && !code_said)
                     code_said = true, std::printf("spikeout: direct: the room's code: %s\n", direct_lobby->code.c_str()), std::fflush(stdout);
                 direct_room->set_ready(true);
+#ifdef SPIKEOUT_TEAMMATES
+                if (std::getenv("SPIKEOUT_TEST_TEAMMATES") && direct_room->view().my_seat == 0) {
+                    static bool opened = false;
+                    if (!opened) {
+                        opened = true;
+                        for (int n = 1; n < direct_seats; ++n) bots.open(tools::spikebot::Fighter::spike, false);
+                    }
+                }
+#endif
                 if (direct_room->view().my_seat != 0) test_direct_done = direct_room->view().my_seat != 0xFF;
                 else if (direct_room->can_start()) {
                     if (!test_direct_counting) test_direct_counting = true, test_direct_all_in = now;
@@ -6805,6 +8042,9 @@ int main(int argc, char** argv) {
                 direct_end(v.ended);
                 if (menu_ready && menu.is_open()) menu.open(make_root());
             } else if (v.started && !direct_running) {
+#ifdef SPIKEOUT_TEAMMATES
+                bots.start(arcade_seat_names(v));
+#endif
                 direct_running = true;
                 std::printf("spikeout: direct: the game starts, seat %u of %u\n", v.my_seat + 1, v.seats);
                 reset_game([&] {
@@ -6902,6 +8142,11 @@ int main(int argc, char** argv) {
                 watchdog.set_alone(true);
                 watchdog.arm(solo_armed = want);
             }
+        }
+        if (netgame && !netgame->failed) {
+            const auto refusal = netgame->session().join_refusal();
+            if (!refusal.empty())
+                netgame->fail(refusal == net::kDiyVersionRequired ? refusal : "Cannot join: " + refusal);
         }
         // Joining or watching, no answer from the host's machine (issue 18: a second room's watch waited for ever, its
         // log silent): how long, every 15 s; given up after kNoAnswer, said why.
@@ -7014,6 +8259,7 @@ int main(int argc, char** argv) {
                     net::Json m = net::Json::object();
                     m.set("t", "update"), m.set("taken", static_cast<int>(taken)), m.set("started", netgame->running);
                     m.set("stage", stage), m.set("area", area), m.set("difficulty", difficulty);
+                    tools::diy_room_metadata(m,netgame->session());
                     netgame->lobby.send(m);
                 }
             }
@@ -7089,8 +8335,8 @@ int main(int argc, char** argv) {
                 slowed_before = slowed, sooner_before = sooner;
             }
         }
-        // Network status (Settings::show_net), 4 times a second: each seat
-        // under the frame rate. A seat's news (joined, left) shows in its
+        // Network status (Settings::show_net): update four times a second and
+        // as soon as the local microphone state changes. Each seat is under the frame rate. A seat's news (joined, left) shows in its
         // row for a few seconds in place of its connection. In a room whose
         // game hasn't started, a line above them says so (and its code): the
         // menu can be closed without leaving the room, so it's always shown.
@@ -7098,8 +8344,16 @@ int main(int argc, char** argv) {
         static std::array<net::Session::SeatView::State, net::kMaxSeats> seat_was{};
         static std::array<std::chrono::steady_clock::time_point, net::kMaxSeats> seat_news{};
         lap("links logged");
-        if (menu_ready && now - net_status_at > std::chrono::milliseconds(250)) {
+        using VoiceActivity = tools::VoiceChat::Activity;
+        static auto local_voice_was = VoiceActivity::off;
+        const auto local_voice = netgame && !netgame->spectator
+                                     ? netgame->voice.local_activity(settings.voice_chat && !mute, now)
+                                     : VoiceActivity::off;
+        if (menu_ready && (local_voice != local_voice_was || now - net_status_at > std::chrono::milliseconds(250))) {
+            local_voice_was = local_voice;
             net_status_at = now;
+            if(!netgame)player_social.context(0,-1,{});
+            menu.set_net_brand(netgame ? net::kVersion : "");
             std::vector<ui::NetRow> net_rows;
             std::string net_header = !netgame && now < net_notice_until ? net_notice : std::string();
             ui::NetPills net_pills;
@@ -7200,6 +8454,9 @@ int main(int argc, char** argv) {
                     if (shared.watching) me_watched = true;
                     else if (!shared.catching_up) me_watched = false;
                 }
+                int player_seat=-1;for(std::size_t s=0;s<seats.size();++s)if(seats[s].state==State::me)player_seat=static_cast<int>(s);
+                player_social.context(netgame->session().session_id(),player_seat,netgame->session().player_tickets(),netgame->running&&!shared.spectating);
+                netgame->session().set_player_ticket(player_social.ticket());
                 for (std::size_t s = 0; s < seats.size(); ++s) {
                     const auto& v = seats[s];
                     if (v.state == State::none) continue;
@@ -7211,14 +8468,27 @@ int main(int argc, char** argv) {
                     const bool news = now < seat_news[s];
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
+                    r.account_name = player_social.name(static_cast<int>(s)); // verified account names retain case and all 32 characters
                     r.name = tools::clean_name(v.name); // (as ours: what the menu's font has)
+                    if (!netgame->spectator && (v.state == State::me || v.state == State::playing || v.state == State::joining)) {
+                        const auto activity = v.state == State::me ? local_voice
+                            : netgame->voice.peer_activity(s, settings.voice_chat && !mute, now);
+                        switch (activity) {
+                        case VoiceActivity::off: r.voice = ui::NetRow::Voice::off; break;
+                        case VoiceActivity::idle: r.voice = ui::NetRow::Voice::idle; break;
+                        case VoiceActivity::listening: r.voice = ui::NetRow::Voice::listening; break;
+                        case VoiceActivity::speaking: r.voice = ui::NetRow::Voice::speaking; break;
+                        }
+                    }
                     r.country = v.country;
                     // (tests: SPIKEOUT_TEST_FLAGS=gb,jp,... each seat's flag as if the lobby had said its country: a LAN
                     // game's list seen as an internet one's)
                     if (static const char* flags = std::getenv("SPIKEOUT_TEST_FLAGS"); flags && std::strlen(flags) >= 3 * s + 2)
                         r.country = std::string(flags + 3 * s, 2);
-                    if (v.state == State::me || v.state == State::playing || v.state == State::joining)
+                    if (v.state == State::me || v.state == State::playing || v.state == State::joining) {
                         r.platform = platform_icon(v.status), r.mode = mode_tag(v.status);
+                        if(!v.diy_version.empty())r.edition="DIY Game Lab "+v.diy_version;
+                    }
                     // (how this machine reaches each other player, first in its tag: the owner's ask, 2026-11-05)
                     using Link = net::Session::SeatView::Link;
                     // (ours to tell: shown too when that machine has said nothing of itself yet (an older build, a test's
@@ -7338,6 +8608,10 @@ int main(int argc, char** argv) {
             { // (a save state's notice, at the bottom a few seconds: over a spectator's banner)
                 std::lock_guard<std::mutex> guard(shared.lock);
                 if (now < shared.notice_until) menu.set_watch_banner({}, shared.notice);
+#ifdef SPIKEOUT_TEAMMATES
+                else if ((netgame && netgame->running && !netgame->spectator) || direct_running)
+                    menu.set_watch_banner({}, bots.banner());
+#endif
                 else if (!netgame) menu.set_watch_banner("");
             }
             // (a game joined in progress: a loading screen through each step, the game's picture not real until the
@@ -7349,7 +8623,23 @@ int main(int argc, char** argv) {
             using Stage = net::Session::JoinProgress::Stage;
             const bool catching = netgame && netgame->running && shared.catching_up && !shared.watching; // (watching: the game shown)
             const bool to_seat = netgame && netgame->running && !watcher && shared.to_seat; // ("Taking your cabinet" on to its frame)
-            if (join.stage == Stage::receiving || join.stage == Stage::seating || catching || to_seat) {
+            // (seating while watching: the game shown, the watching cover over it. A player stepped aside, or a joiner not
+            // gaining, is a joiner of its seat with no cabinet yet (Stage::seating) all the while it watches: the
+            // joining screen hid the game it was meant to show, the owner's step 7 test, 2026-12-05)
+            const bool seating = join.stage == Stage::seating && !shared.watching;
+            // (the joining screen's comings and goings in the log, with why: tests see what a player sees)
+            {
+                static const char* joining_said = nullptr;
+                const char* now_why = join.stage == Stage::receiving ? "receiving" : seating ? "seating" : catching ? "catching up" : to_seat ? "to our cabinet" : nullptr;
+                if (now_why != joining_said) {
+                    if (now_why) std::printf("spikeout: the joining screen shown (%s)%s\n", now_why, shared.watching ? ", watching" : "");
+                    else if (joining_said) std::printf("spikeout: the joining screen off (the game shown)\n");
+                    joining_said = now_why;
+                }
+            }
+            if (waiting_for_pad && !menu_open) {
+                menu.set_loading(pairing_title, -1, pairing_detail.empty() ? "Select this window first." : pairing_detail);
+            } else if (join.stage == Stage::receiving || seating || catching || to_seat) {
                 if (join.stage == Stage::receiving && !join_shown) { // (once: the room page closed for the screen)
                     join_shown = true;
                     if (menu_ready && menu.is_open()) menu.close();
@@ -7426,6 +8716,17 @@ int main(int argc, char** argv) {
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
                     r.name = s == v.my_seat ? "YOU" : upper(v.seat[s].name);
+                    if (direct_voice && settings.voice_chat && !mute) {
+                        const auto& voice = direct_voice->room.voice;
+                        using Activity = tools::VoiceChat::Activity;
+                        const auto activity = s == v.my_seat ? voice.local_activity(true, now) : voice.peer_activity(s, true, now);
+                        switch (activity) {
+                        case Activity::off: if (s == v.my_seat) r.voice = ui::NetRow::Voice::off; break;
+                        case Activity::idle: r.voice = ui::NetRow::Voice::idle; break;
+                        case Activity::listening: r.voice = ui::NetRow::Voice::listening; break;
+                        case Activity::speaking: r.voice = ui::NetRow::Voice::speaking; break;
+                        }
+                    }
                     if (s == v.my_seat) {
                         r.look = ui::NetRow::Look::you;
                     } else if (waiting_seat == s && waiting_ms > 1000) {
@@ -7495,7 +8796,11 @@ int main(int argc, char** argv) {
         }
         if (menu_open && now - net_refreshed > std::chrono::milliseconds(250)) {
             net_refreshed = now;
-            if (netgame) menu.refresh();
+#ifdef SPIKEOUT_TEAMMATES
+            if (netgame || direct_room || menu.top_name() == "Bot settings") menu.refresh();
+#else
+            if (netgame || direct_room) menu.refresh();
+#endif
         }
 #endif
         {
@@ -7567,25 +8872,26 @@ int main(int argc, char** argv) {
             if (max_frames && all_reported) { // a test run: keep the last frames and close
                 for (std::size_t b = 0; b < boards; ++b)
                     if (!shared.netplay || b == shared.local) place(shared.netplay ? 0 : b, shared.screens[b].frame);
+                int shot_width = width;
 #ifdef SPIKEOUT_GPU
-                if (shared.gpu_3d) shown = capture();
+                if (shared.gpu_3d) shown = capture(shot_width);
 #endif
                 const std::string path = shared.shots_dir + "spikeout-" + std::to_string(shown_number[shared.netplay ? shared.local : 0]) + ".png";
-                if (tools::write_png(path, shown, width, height)) std::printf("screenshot: %s\n", path.c_str());
+                if (tools::write_png(path, shown, shot_width, height)) std::printf("screenshot: %s\n", path.c_str());
                 running = false;
             }
         }
         if (!reported && now - fps_start >= std::chrono::seconds(1)) {
             const double secs = std::chrono::duration<double>(now - fps_start).count();
             char title[96];
-            std::snprintf(title, sizeof title, "Spikeout: Final Edition  (%.1f fps)", static_cast<double>(fps_frames) / secs);
+            std::snprintf(title, sizeof title, "%s  (%.1f fps)", window_title.c_str(), static_cast<double>(fps_frames) / secs);
             static const bool shown_debug = std::getenv("SPIKEOUT_NET_DEBUG") != nullptr; // (tests: frames run and shown a second)
             if (shown_debug) {
                 std::printf("spikeout: %.1f frames run, %.1f shown a second\n", static_cast<double>(fps_frames) / secs,
                             static_cast<double>(frames_shown) / secs);
                 std::fflush(stdout);
             }
-            SDL_SetWindowTitle(window, title);
+            SDL_SetWindowTitle(window, !menu_ready && waiting_for_pad ? pairing_title.c_str() : title);
             const int missed = smooth.missed; // (smooth motion's refreshes missed in this second)
             smooth.missed = 0;
 #ifdef SPIKEOUT_GPU
@@ -7807,6 +9113,9 @@ int main(int argc, char** argv) {
     (void)menu_ready, (void)window_moved;
 #endif
     shared.paused = false;
+#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+    bots.shutdown();
+#endif
     watchdog.arm(false); // (closing: the boards stop and frames end; not a hang)
     // (an upload going on stopped at once: closing never waits for one; what it was sending stays to go next time.
     // Tests sending at the end, SPIKEOUT_TEST_REPORTS: let finish)
@@ -7829,9 +9138,16 @@ int main(int argc, char** argv) {
     if (!shared.spectating) keep_seat(); // (a network game: only this player's board is ours to keep; a spectator's: none)
     if (!test_run && !shared.netplay) save_nvram(data_folder, shared, boards); // (a network game's boards aren't ours to keep)
     netgame.reset();
+    direct_voice.reset();
+    if (direct_worker.joinable()) direct_worker.join();
+    if (direct_room) direct_room->leave();
+    direct_lobby.reset();
     browser.reset();
     direct_browser.reset(); // (the arcade link rooms' list: as network play's, open until the window closes)
     sound.reset();
+#ifdef SPIKEOUT_GPU
+    voice_test_mic.stop();
+#endif
     for (SDL_Gamepad* pad : gamepads) SDL_CloseGamepad(pad);
 #ifdef SPIKEOUT_GPU
     if (presenter) presenter->overlay = nullptr; // (none without a GPU: SDL's renderer)

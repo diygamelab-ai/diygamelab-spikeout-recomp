@@ -80,6 +80,8 @@ foreach ($t in $tests) {
     $from = Select-String -Path $mine -Pattern "^board 0 frame (\d+): RAM" | Select-Object -First 1 | ForEach-Object { $_.Matches[0].Groups[1].Value }
     $to = Select-String -Path $mine -Pattern "^board 0 frame (\d+): RAM" | Select-Object -Last 1 | ForEach-Object { $_.Matches[0].Groups[1].Value }
     if ($differ -gt 0 -or $same -lt 1000) { "$name : FAILED, $same the same, $differ differ (first: $first), frames $from-$to"; $failed++; continue }
+    $faults = @(& "$PSScriptRoot/faults-check.ps1" -Files (Get-ChildItem "$out/$name-*.txt" | ForEach-Object FullName) -Name $name) # (tools/faults.hpp)
+    if ($faults.Count) { $faults; $failed++; continue }
     "$name : all $same the same (the spectator's frames $from-$to)"
     if ($spectopts -contains '--net-one-board') { # (on one board: the other cabinet on side runs at some point, its backups used)
         $back = @(Select-String -Path $mine -Pattern 'handed back to side runs').Count

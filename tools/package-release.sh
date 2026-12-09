@@ -8,16 +8,32 @@
 #     PLATFORM: windows-x64, linux-x64 or macos-arm64; EXE: the built spikeout-jit; BUILD_DIR: its build folder (the
 #     libraries' sources are in BUILD_DIR/_deps); OUT: where the files go.
 #   OPENSSL_LICENSE=FILE: OpenSSL's licence, when OpenSSL is built in (Linux, macOS).
+#   DIY Windows: SPIKEOUT_LOCAL_MULTIPLAYER=1, WINDOWS_READOBJ=llvm-readobj,
+#   WINDOWS_STRIP=strip (or llvm-strip). WINDOWS_CLANG=1 for LLVM-MinGW.
+#   PYTHON=python if the build host calls Python 3 python (e.g. Windows Git Bash).
 #
 # (tools/make-release.ps1 is the same for a build on this PC; this one is what the downloads are made with.)
 set -euo pipefail
 version=$1 platform=$2 exe=$3 build=$4 out=$5
 repo=$(cd "$(dirname "$0")/.." && pwd)
+python_cmd=${PYTHON:-python3}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 exe=$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe") # (whole paths: the steps below change folder)
 build=$(cd "$build" && pwd)
 name="spikeout-$version-$platform"
+local_multiplayer=${SPIKEOUT_LOCAL_MULTIPLAYER:-0}
+app_name=Spikeout
+bundle_id=io.github.tastyrepublic.spikeout-recomp
+if [ "$local_multiplayer" = 1 ]; then
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'DIY releases require MAJOR.MINOR.PATCH.' >&2; exit 1; }
+    case "$platform" in
+        macos-*) name="diygamelab-spikeout-recomp-$version" ;;
+        *) name="diygamelab-spikeout-recomp-$version-$platform" ;;
+    esac
+    app_name='Spikeout Local Multiplayer'
+    bundle_id=com.diygamelab.spikeout.protocol15
+fi
 stage="$out/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 
@@ -50,6 +66,7 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
     part "curl" "$(dep curl)/COPYING"
     [ -n "${OPENSSL_LICENSE:-}" ] && part "OpenSSL (Apache 2.0)" "$OPENSSL_LICENSE"
     part "Zstandard (BSD)" "$(dep zstd)/LICENSE"
+    part "Opus (BSD)" "$(dep opus)/COPYING"
     part "minimp3 (CC0)" "$repo/third_party/minimp3/LICENSE"
     part "QR Code generator, Project Nayuki (MIT)" "$repo/third_party/qrcodegen/LICENSE"
     part "Monocypher (CC0 or BSD-2-Clause)" "$repo/third_party/monocypher/LICENCE.md"
@@ -59,6 +76,10 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
     part "SDL_GameControllerDB, controller layouts (zlib licence)" "$repo/assets/controllers/LICENSE.txt"
     case $platform in
     windows-*)
+        if [ "${WINDOWS_CLANG:-0}" = 1 ]; then
+            echo
+            echo "LLVM libc++, libc++abi, libunwind and compiler-rt (Apache 2.0 with LLVM exceptions)."
+        else
         echo; printf '=%.0s' {1..78}; echo; echo "winpthreads (mingw-w64), Windows only (MIT)"; printf '=%.0s' {1..78}; echo
         echo "Copyright (c) 2011 mingw-w64 project"
         echo "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated"
@@ -69,7 +90,8 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
         echo "Software."
         echo "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED."
         echo
-        echo "The GNU C++ library (libstdc++) and libgcc: GPL version 3 with the GCC Runtime Library Exception." ;;
+        echo "The GNU C++ library (libstdc++) and libgcc: GPL version 3 with the GCC Runtime Library Exception."
+        fi ;;
     linux-*)
         echo
         echo "The GNU C++ library (libstdc++) and libgcc, built in: GPL version 3 with the GCC Runtime Library Exception." ;;
@@ -84,6 +106,14 @@ linux-*) data='~/.local/share/spikeout-recomp/Spikeout' ;;
 macos-*) data='~/Library/Application Support/spikeout-recomp/Spikeout' ;;
 esac
 {
+    if [ "$local_multiplayer" = 1 ]; then
+        echo 'DIY Game Lab edition: optional player accounts, friends and voice independently operated by DIY Game Lab.'
+        echo 'These services require registration and email verification. Ordinary compatible network play needs no service account.'
+        echo 'Not operated by the original Spikeout Recomp project. Original game/client attribution and licenses are retained.'
+        echo 'Service support: support@diygamelab.com'
+        echo 'Game networking: protocol 15, using the original public lobby. Voice-only rooms require compatible voice support, not sign-in or an open mic.'
+        echo
+    fi
     cat <<EOF
 Spikeout: Final Edition recomp $version
 
@@ -117,6 +147,13 @@ kept in the spikeout-update folder beside the game (Esc > Game > Go back). Playe
 need the same version to play together.
 EOF
     case $platform in
+    windows-*)
+        if [ "$local_multiplayer" = 1 ]; then
+            echo
+            echo 'Windows 10 or 11, x64. Extract the ZIP to a local folder and open spikeout.exe.'
+            echo 'The release includes its program dependencies. No compiler, installer, or extra DLLs are needed.'
+            echo 'The EXE is unsigned. You can move the extracted files to another PC and choose your own ROM on first start.'
+        fi ;;
     linux-*)
         echo
         echo "Linux: built in Valve's Steam Runtime (sniper) SDK: runs on Linux from about 2020 on"
@@ -128,29 +165,85 @@ EOF
     macos-*)
         echo
         [ "$platform" = macos-arm64 ] && kind="Apple silicon: M1 and later" || kind="Intel processors"
-        echo "macOS 13.3 or later, for Macs with $kind. Not signed: the first time, right-click Spikeout and choose Open,"
-        echo "or open it, then System Settings > Privacy & Security > Open Anyway. This is the first Mac"
-        echo "build: please report how it goes." ;;
+        minimum=$(/usr/bin/vtool -show-build "$exe" | awk '$1 == "minos" {print $2; exit}')
+        echo "macOS $minimum or later, for Macs with $kind. Not Apple-notarized: on first launch use the macOS approval flow,"
+        echo "such as System Settings > Privacy & Security > Open Anyway. This Mac"
+        echo "build includes its program dependencies; no Homebrew or developer tools are needed." ;;
     esac
     echo
-    echo "This is a preview build. Not affiliated with or endorsed by SEGA."
-} > "$stage/README.txt"
+    if [ "$local_multiplayer" = 1 ] && [ "$platform" = windows-x64 ]; then
+        echo "DIY Game Lab release. Not affiliated with or endorsed by SEGA."
+    else
+        echo "This is a preview build. Not affiliated with or endorsed by SEGA."
+    fi
+    if [ "$local_multiplayer" = 1 ]; then
+        case "$platform" in
+            macos-*) launcher='Launch Multiplayer.command' ;;
+            windows-x64) launcher='Launch Multiplayer.cmd' ;;
+            *) launcher='' ;;
+        esac
+        if [ -n "$launcher" ]; then
+            cat <<EOF
 
+Local multiplayer: double-click $launcher once for each local
+player (up to four). Select each window and press and release a button on
+that player's controller. One player hosts on This network; the others join
+that nearby game. Each player has their own settings, saves, logs and
+translation cache. Use Controls > Re-pair controller to change controllers.
+EOF
+            cat <<'EOF'
+
+Bot teammates: create a Network play or Arcade Link room with an available
+seat, open Bot settings and select a fighter. Wait for the Bot to take its
+seat before starting. Add Arcade Link Bots before the room starts. In
+standard Network play a Bot can also join a started game in a cabinet nobody
+has used. The Bot settings page lists the controls for orders and selection.
+Human players and Bots share the room's four seats.
+EOF
+        fi
+    fi
+} > "$stage/README.txt"
 case $platform in
 windows-*)
     cp "$exe" "$stage/spikeout.exe"
-    (cd "$out" && 7z a -tzip -bso0 "$name-debug-symbols.zip" "$(cygpath -w "$exe")" >/dev/null)
-    strip "$stage/spikeout.exe"
-    for f in LICENSE.txt THIRD-PARTY-NOTICES.txt README.txt; do sed -i 's/$/\r/' "$stage/$f"; done
-    (cd "$stage" && 7z a -tzip -bso0 "$out/$name.zip" ./* >/dev/null) ;;
+    "${WINDOWS_STRIP:-strip}" "$stage/spikeout.exe"
+    "$python_cmd" "$repo/tools/verify-release-icons.py" windows "$stage/spikeout.exe"
+    if [ "$local_multiplayer" = 1 ]; then
+        cp "$repo/tools/launch-multiplayer.cmd" "$stage/Launch Multiplayer.cmd"
+        "$python_cmd" "$repo/tools/verify-windows-dependencies.py" "${WINDOWS_READOBJ:-llvm-readobj}" "$stage/spikeout.exe"
+        grep -aq "SPIKEOUT_VERSION=$version" "$stage/spikeout.exe"
+        "$python_cmd" - "$stage" "$out/$name.zip" "$exe" "$out/$name-debug-symbols.zip" <<'PYZIP'
+from pathlib import Path
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+
+stage, release, executable, symbols = map(Path, sys.argv[1:])
+for destination, files in [(release, sorted(stage.iterdir())), (symbols, [executable])]:
+    pending = destination.with_suffix(".tmp")
+    try:
+        with ZipFile(pending, "w", ZIP_DEFLATED) as archive:
+            for path in files:
+                archive.write(path, path.name)
+        with ZipFile(pending) as archive:
+            if damaged := archive.testzip():
+                raise SystemExit(f"Damaged ZIP entry: {damaged}")
+        pending.replace(destination)
+    finally:
+        pending.unlink(missing_ok=True)
+PYZIP
+    else
+        (cd "$out" && 7z a -tzip -bso0 "$name-debug-symbols.zip" "$(cygpath -w "$exe")" >/dev/null)
+        for f in LICENSE.txt THIRD-PARTY-NOTICES.txt README.txt; do sed -i 's/$/\r/' "$stage/$f"; done
+        (cd "$stage" && 7z a -tzip -bso0 "$out/$name.zip" ./* >/dev/null)
+    fi ;;
 linux-*)
     cp "$exe" "$stage/spikeout"
     (cd "$(dirname "$exe")" && tar -czf "$out/$name-debug-symbols.tar.gz" "$(basename "$exe")")
     strip "$stage/spikeout"
     chmod +x "$stage/spikeout"
-    # (the icon beside it: a Linux program carries none inside itself; Steam's artwork (a non-Steam game on the Deck)
-    # and the menu entry below take it from here)
-    cp "$repo/assets/icon/icon.png" "$stage/spikeout.png"
+    # Steam's artwork and the desktop entry use the same logo as the game.
+    cp "$repo/assets/icon/diygamelab.png" "$stage/spikeout.png"
+    "$python_cmd" "$repo/tools/verify-release-icons.py" linux "$stage/spikeout"
     # (and the menu entry, made on the player's machine: a desktop entry needs this folder's full path)
     cat > "$stage/add-to-menu.sh" <<'MENU'
 #!/bin/sh
@@ -176,24 +269,30 @@ MENU
     chmod +x "$stage/add-to-menu.sh"
     (cd "$out" && tar -czf "$name.tar.gz" --owner=0 --group=0 "$name") ;;
 macos-*)
-    app="$stage/Spikeout.app/Contents"
+    app="$stage/$app_name.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
     cp "$exe" "$app/MacOS/spikeout"
-    cp "$repo/assets/icon/spikeout.icns" "$app/Resources/spikeout.icns"
+    mac_icon="$repo/assets/icon/diygamelab.icns"
+    mac_icon_name="diygamelab-$(shasum -a 256 "$mac_icon" | cut -c1-12)"
+    cp "$mac_icon" "$app/Resources/$mac_icon_name.icns"
+    if [ "$local_multiplayer" = 1 ]; then
+        install -m 755 "$repo/tools/launch-multiplayer.command" "$stage/Launch Multiplayer.command"
+    fi
     cat > "$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Spikeout</string>
-    <key>CFBundleDisplayName</key><string>Spikeout</string>
-    <key>CFBundleIdentifier</key><string>io.github.tastyrepublic.spikeout-recomp</string>
+    <key>CFBundleName</key><string>$app_name</string>
+    <key>CFBundleDisplayName</key><string>$app_name</string>
+    <key>CFBundleIdentifier</key><string>$bundle_id</string>
     <key>CFBundleExecutable</key><string>spikeout</string>
-    <key>CFBundleIconFile</key><string>spikeout</string>
+    <key>CFBundleIconFile</key><string>$mac_icon_name</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    <key>LSMinimumSystemVersion</key><string>13.3</string>
+    <key>LSMinimumSystemVersion</key><string>$(/usr/bin/vtool -show-build "$exe" | awk '$1 == "minos" {print $2; exit}')</string>
+    <key>NSMicrophoneUsageDescription</key><string>Spikeout uses your microphone for optional team voice and the microphone test.</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -201,8 +300,11 @@ EOF
     dsymutil "$exe" -o "$out/spikeout.dSYM"
     (cd "$out" && ditto -c -k --keepParent spikeout.dSYM "$name-debug-symbols.zip" && rm -rf spikeout.dSYM)
     strip -x "$app/MacOS/spikeout"
-    codesign --force --sign - "$stage/Spikeout.app" # (Apple silicon runs only signed code: signed for this machine alone)
+    "$python_cmd" "$repo/tools/verify-release-icons.py" macos "$stage/$app_name.app"
+    "$python_cmd" "$repo/tools/verify-macos-dependencies.py" "$stage/$app_name.app"
+    codesign --force --sign - "$stage/$app_name.app"
+    codesign --verify --deep --strict "$stage/$app_name.app"
     (cd "$out" && ditto -c -k --keepParent "$name" "$name.zip") ;;
 esac
-rm -rf "$stage"
+# Keep the complete staged folder beside the ZIP for inspection and copying.
 ls -l "$out"

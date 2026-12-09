@@ -8,6 +8,7 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include "ui/test_hud.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <memory>
 #include <string>
+#include <span>
 #include <vector>
 
 namespace ui {
@@ -42,8 +44,12 @@ struct MenuItem {
     // file still draws the box.
     bool tall = false;
     std::string image;
-    std::string detail;
+    std::string detail; // optional second line under the label
     bool dim = false;
+    bool disabled = false;              // a greyed-out button with the usual row layout
+    std::function<bool()> disabled_when;
+    bool is_disabled() const { return disabled || (disabled_when && disabled_when()); }
+    bool selectable() const { return !info && !is_disabled(); }
     // A bar on the right, before the value: how far something has come, 0-100 (-1: none). The in-game update's
     // download; the page is made again as it moves.
     int progress = -1;
@@ -65,10 +71,14 @@ struct MenuItem {
 
 // A seat of a network game, in the list under the frame rate.
 struct NetRow {
+    enum class Voice : uint8_t { hidden, off, idle, listening, speaking };
+    Voice voice = Voice::hidden;
     enum class Look : uint8_t { you, player, fresh, dim }; // yellow, white, green (just joined), grey
     std::string seat;   // "2P"
     std::string country; // two letters: its flag between the seat and the name ("" or none for it: no flag)
     std::string name;
+    std::string edition;
+    std::string account_name; // server-filtered identity, independent of the game name
     std::string status; // in place of the bars and round trip (JOINED, LEFT, IDLE, ...); empty: them
     int bars = -1;      // 0-4 (-1: none)
     int ms = -1;        // the round trip (-1: none)
@@ -112,6 +122,7 @@ struct TextInput {
     std::string text;              // so far (UTF-8)
     std::size_t max_bytes = 2000;
     bool multiline = false;
+    bool password = false;
     std::string allowed;           // if not empty, only these characters (a GitHub name's)
     std::function<void(const std::string&)> done;
 };
@@ -152,6 +163,7 @@ public:
     // A network game's seats, under the frame rate (empty: none), a line above
     // them (`header`: the game's name and room, or a room waiting to start;
     // empty: none), and pills under that (the input delay, the rollbacks).
+    void set_net_brand(std::string_view version);
     void set_net(const std::vector<NetRow>& rows, const std::string& header = {}, const NetPills& pills = {});
     // A screen over the whole window, the game's picture hidden (a network game joined in progress, catching up with
     // the others): a title, a bar filled to `percent` (0-100; -1: no bar) and a line under it (an empty title: none).
@@ -171,6 +183,7 @@ public:
     void set_switch_cover(const std::string& text);
 
     bool is_open() const { return open_; }
+    bool capturing() const { return static_cast<bool>(capture_); }
     void open(MenuPage root);
     void close();
     void push(MenuPage page); // a sub-page
@@ -179,19 +192,27 @@ public:
     const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name; }
     std::size_t depth() const { return stack_.size(); } // pages open (0: closed)
     void refresh();           // the values again (changed from outside)
+    void reset_controller_navigation() { stick_x_ = stick_y_ = 0; }
     // Waits for a key or pad button: on_event sees each input event until it
     // returns true. Esc cancels. The prompt shows under the items meanwhile.
     void capture(std::string prompt, std::function<bool(const SDL_Event&)> on_event);
+    bool entering_text() const { return !stack_.empty() && static_cast<bool>(stack_.back().text); }
+    void set_capture_prompt(std::string prompt);
 
     // Takes the event when the menu is open; true when it used it.
     bool handle_event(const SDL_Event& e);
     // Draws the menu (when open) and the frame rate over the swapchain, in the command buffer
     // the window's picture was drawn in (gpu::Presenter's overlay).
     void render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t width, uint32_t height);
+    void set_play_hud(bool visible, int extend, const HudPlayer& player);
+    bool capture_play_hud(uint32_t width, uint32_t height, std::span<const HudViewport> views,
+                          std::string_view version, std::vector<HudPixel>& result);
 
     struct Impl;
 
 private:
+    void render_play_hud(SDL_GPUCommandBuffer*, SDL_GPUTexture*, uint32_t, uint32_t,
+                         std::span<const HudViewport>, std::string_view version = {});
     friend struct MenuListener;
     void build();
     void show_help();

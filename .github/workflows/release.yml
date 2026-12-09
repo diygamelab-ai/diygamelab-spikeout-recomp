@@ -79,7 +79,7 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 4 --target spikeout-jit
       - name: Pack
-        run: tools/package-release.sh "$VERSION" windows-x64 build/spikeout-jit.exe build out
+        run: PYTHON=python tools/package-release.sh "$VERSION" windows-x64 build/spikeout-jit.exe build out
       - uses: actions/upload-artifact@v4
         with:
           name: windows

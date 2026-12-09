@@ -404,4 +404,19 @@ void WideLayer::fade(std::span<const uint32_t> layer, std::span<const uint8_t> r
     }
 }
 
+void WideLayer::put_hud(std::vector<uint32_t>& wide, std::span<const uint32_t> hud) {
+    if (hud.size() != wide.size()) return;
+    for (std::size_t i = 0; i < wide.size(); ++i)
+        if (hud[i] >> 24) wide[i] = hud[i];
+}
+
+std::span<const uint32_t> WideLayer::without_hud(std::span<const uint32_t> top, std::span<const uint8_t> home,
+                                                 std::span<const uint32_t> under, std::vector<uint32_t>& scratch) {
+    if (home.size() != top.size() || under.size() != top.size()) return top;
+    scratch.assign(top.begin(), top.end());
+    for (std::size_t i = 0; i < scratch.size(); ++i)
+        if (home[i]) scratch[i] = under[i];
+    return scratch;
+}
+
 } // namespace m3

@@ -37,6 +37,12 @@ public:
     // The newest kept frame at or before `frame` (none: ~0).
     uint64_t kept_at_or_before(uint64_t frame) const;
     std::size_t kept() const { return frames_.size(); }
+    // The kept frames, oldest first (diagnostics).
+    std::vector<uint64_t> kept_frames() const {
+        std::vector<uint64_t> v;
+        for (const Frame& f : frames_) v.push_back(f.frame);
+        return v;
+    }
     // What the kept frames hold (their pages and small states), the copy of the big buffers aside.
     std::size_t kept_bytes() const {
         std::size_t n = 0;

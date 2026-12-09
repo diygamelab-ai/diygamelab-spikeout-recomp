@@ -9,13 +9,13 @@
 #   - took its seat, if it joined as a player; got the game, if it watched;
 #   - saved no false "node" problem (the made-packet check) and no "no state of it came" wait.
 #
-#   tools/net-cases.ps1 [-Only g13o,g17,...] [-Exe buildgamerun.exe] [-Modes e,o] [-Frames 9000] [-MinFps 55] [-MaxPauseMs 500] [-BusyCpu 90]
+#   tools/net-cases.ps1 [-Only g13o,g17,...] [-Exe buildgamerun.exe] [-Modes e,o] [-Frames 9000] [-MinFps 55] [-MaxPauseMs 500] [-BusyCpu 90] [-StutterLog]
 #
 # Each case runs in every board (e) and one board (o) unless its name ends in e or o already. Out-of-play moments are
 # made by setting every player's TIME (game_timer1-4, 0x1062B0: frames, big-endian words) to 30 frames on every
 # machine at the same frame (so every machine's game stays the same): every player on the continue screen ~30
 # frames later. Outputs: build/net-cases/CASE-MACHINE.txt.
-param([string[]]$Only, [string]$Exe = 'build\gamerun.exe', [string[]]$Modes = @('e', 'o'), [int]$Frames = 9000, [double]$MinFps = 55.0, [int]$BusyCpu = 90, [int]$MaxPauseMs = 500)
+param([string[]]$Only, [string]$Exe = 'build\gamerun.exe', [string[]]$Modes = @('e', 'o'), [int]$Frames = 9000, [double]$MinFps = 55.0, [int]$BusyCpu = 90, [int]$MaxPauseMs = 500, [int]$Players = 0, [switch]$List, [switch]$StutterLog)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -27,10 +27,11 @@ $fps = 57.52
 function F($frame) { [int]($frame / $fps) } # (the seconds after the host's start a frame comes, at the arcade's pace)
 
 # A machine: its name, when it starts (s after the host), its options; -Env its own environment; -Kill s: stopped then
-# without a word (a closed lobby, a crash before the start); -Watch: a spectator; -Aside: may step aside (the case's
-# slowed one); -Leaves: leaves on purpose (its own end not checked).
-function M($name, $at, $opts = @(), [hashtable]$Env = @{}, $Kill = 0, [switch]$Watch, [switch]$Aside, [switch]$Leaves) {
+# without a word (a closed lobby, a crash before the start); -Watch: a spectator; -Aside: slowed, must step aside and come back (the case's
+# slowed player); -Slowed: slowed, its speed not judged, may step aside, need not; -Leaves: leaves on purpose (its own end not checked).
+function M($name, $at, $opts = @(), [hashtable]$Env = @{}, $Kill = 0, [switch]$Watch, [switch]$Aside, [switch]$Slowed, [switch]$Leaves) {
     @{ name = $name; at = $at; opts = $opts; env = $Env; kill = $Kill; watch = [bool]$Watch; aside = [bool]$Aside;
+       slowed = [bool]$Aside -or [bool]$Slowed;
        leaves = [bool]$Leaves -or ($opts -contains '--net-leave-at') -or ($opts -contains '--net-vanish-at') }
 }
 # Every player's time set to 30 frames at FRAME on every board (the out-of-play cases: everyone on continue soon after)
@@ -52,8 +53,43 @@ function TimeOutSeat($seat, $frame) {
     foreach ($b in 0..3) { $p += @('--poke', ('{0}:{1:X}=00@{2}:600' -f $b, $a, $frame), '--poke', ('{0}:{1:X}=00@{2}:600' -f $b, ($a + 1), $frame)) }
     $p
 }
+# -Players N (the owner, 2026-12-01: every case at 2, 3 and 4 machines): a case made again with N players. Plain players
+# (the opening ones, joining by 20 s, with no options, environment, kill, slowness or wanted line: none the case is about;
+# a later joiner is an event of the case) are dropped, the latest first; or
+# plain joiners added after the others. The host and every player the case is about stay; a case that can't be made
+# so (too many of those, a lobby case, a seat-numbered time out past N) is skipped. Spectators kept as they are.
+function Resize($def, [int]$n) {
+    if ($def.wait) { return $null } # (the lobby cases: their seats are what they test)
+    $playing = @($def.m | Where-Object { -not $_.watch })
+    $named = if ($def.want) { @($def.want.Keys) } else { @() }
+    $plain = { param($x) $x.name -ne 'host' -and $x.at -le 20 -and $x.opts.Count -eq 0 -and $x.env.Count -eq 0 -and -not $x.kill -and -not $x.slowed -and -not $x.leaves -and $named -notcontains $x.name }
+    $m = @($def.m)
+    if ($playing.Count -gt $n) {
+        $drop = @($playing | Where-Object { & $plain $_ } | Sort-Object { $_.at } -Descending | Select-Object -First ($playing.Count - $n))
+        if ($playing.Count - $drop.Count -ne $n) { return $null }
+        $m = @($m | Where-Object { $drop -notcontains $_ })
+        # (a case with a leaver keeps an opening player who stays: else a later joiner finds the room gone, g3, g21)
+        $left = @($m | Where-Object { -not $_.watch })
+        if (@($left | Where-Object { $_.leaves -or $_.kill }).Count -and
+            -not @($left | Where-Object { $_.at -le 20 -and -not $_.leaves -and -not $_.kill }).Count) { return $null }
+    } elseif ($playing.Count -lt $n) {
+        $last = ($playing | ForEach-Object { $_.at } | Measure-Object -Maximum).Maximum
+        for ($k = 1; $k -le $n - $playing.Count; $k++) { $m += M "x$k" ($last + 10 * $k) }
+    }
+    if ($def.all) { # (TimeOutSeat: its seat must be there)
+        foreach ($s in [regex]::Matches(($def.all -join ' '), '0:(1062B[0-9A-F])=00@\d+:600')) {
+            if ((([Convert]::ToInt32($s.Groups[1].Value, 16) - 0x1062B0) / 2) -ge $n) { return $null }
+        }
+    }
+    $copy = @{}
+    foreach ($k in $def.Keys) { $copy[$k] = $def[$k] }
+    $copy.m = $m
+    if ($copy.seats -and $copy.seats -lt $n) { $copy.seats = $n }
+    $copy
+}
 $leave = { param($f) @('--net-leave-at', "$f") }
 $vanish = { param($f) @('--net-vanish-at', "$f") }
+$oneHere = @('--net-one-board', '100', '--one-board-auto', '--one-board-held') # (this machine alone on one board, in an every-board case)
 $far = @{ SPIKEOUT_TEST_LATENCY = '75'; SPIKEOUT_TEST_LATENCY_IN = '75' } # (150 ms round trip, half each way as a real link: 2026-11-28)
 $slow = { param($from, $to) @{ SPIKEOUT_TEST_PLAY_MS = "${from}:25:${to}" } }
 $out6 = 6000 # (the out-of-play moment: every time out at 6,000, the continue screens from ~6,030)
@@ -89,10 +125,40 @@ $cases = [ordered]@{
     # --- a slow PC and a far player at each moment
     'g22' = @{ m = @((M 'host' 0), (M 'p2' 4 -Env (& $slow 3000 4500) -Aside), (M 'p3' 20)) }             # slowed in a fight: steps aside, comes back
     'g22j'= @{ m = @((M 'host' 0), (M 'p2' 4 -Env (& $slow 3400 4500) -Aside), (M 'p3' (F 3500))) }       # slowed while another joins
+    # (a slowed player on a slow uplink, no rollback (the internet case oneboard's room, 2026-12-05): its board's state
+    # (5.4 MB packed) comes slowly at the step aside, the room stands for it on one board, and the slowed PC, at the
+    # room's frame then, was "caught up" and asked for its seat at once, still slow (the ask even dropped for good).
+    # norb: no rollback. A far player (75 ms each way) instead didn't stand the room long enough to show it)
+    'g37' = @{ norb = $true; m = @((M 'host' 0), (M 'p2' 4 -Env @{ SPIKEOUT_TEST_PLAY_MS = '3000:25:6000'; SPIKEOUT_TEST_LINK = '1000' } -Aside), (M 'p3' 20)) }
+    # (a slowed player watching so long it falls over 10 s behind (CatchUp::kFreshBehind): every board's state asked for
+    # again, run on from it, then its seat taken back. With rollback, every board and one board: g37 had it on every board
+    # only (no rollback; its one board never fell that far); one board went out of step after such a state, every check
+    # from there (g22jo, its catch-up held 6 s by packets waited for, 2026-12-05))
+    'g38' = @{ m = @((M 'host' 0), (M 'p2' 4 -Env (& $slow 3000 6000) -Aside), (M 'p3' 20)) }
     'g23' = @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 -Env $far), (M 'p4' 60)) }                     # a far player, a joiner comes
     'g23l'= @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 (& $leave 5000) -Env $far)) }                  # a far player leaves
     'g23h'= @{ m = @((M 'host' 0 (& $leave 5000)), (M 'p2' 4), (M 'p3' 20 -Env $far)) }                  # the host leaves with a far player in
     'g24' = @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 -Env $far)) }                                  # a far player, one board: no false node alarms
+    # (mixed board modes, as the internet case mixed-host1, out of step 4/4 on 2026-12-01: the host on one board, the
+    # joiners on every board; with a far joiner and without)
+    'g33e' = @{ seats = 3; m = @((M 'host' 0 $oneHere), (M 'p2' 4 -Env $far), (M 'p3' 20)) }
+    'g33ne' = @{ seats = 3; m = @((M 'host' 0 $oneHere), (M 'p2' 4), (M 'p3' 20)) }
+    # (a joiner slower on its way to its cabinet than when it asked, still gaining: its cabinet's frame moved later, the
+    # room never waiting (kPostpone, tools::net_frame::SeatPromise, 2026-12-02))
+    # (moved when it still gains at the moment it's judged, cancelled (watching) when not: both keep the room going; g34e
+    # moved it 3 times in its first run, g34o cancelled only. The slowed joiner's own speed not judged. Speed caps since
+    # 2026-12-02 (catching up at 1.1x: not caught up after 5 s, so it asks; then 1.06x on its way: still gaining, slower
+    # than promised: moved; at 1.5x it caught up in 2 s, never asking). Added ms a frame
+    # gave a speed that depended on the PC: a busy one's joiner never gained, or ran at 0.85x on its way: cancels only)
+    'g34' = @{ want = @{ host = 'cabinet moved from frame' }; # (a cancel: g22jo's)
+               m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 40 -Env @{ SPIKEOUT_TEST_CATCHUP_SPEED = '1.1'; SPIKEOUT_TEST_TOSEAT_SPEED = '1.06' } -Slowed)) }
+    # (a bad line, not only a far one (2026-12-02): the room's timing plan with a player whose datagrams come unevenly.
+    # g35: jittery Wi-Fi near by (each datagram 0-30 ms late, a 200 ms burst every 5 s, 2% lost); g36: a mobile hotspot far
+    # off (60 ms each way, 0-40 ms more, 1% lost). Every player judged as usual: in step, the near ones' pace and pauses)
+    'g35' = @{ m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 -Env @{ SPIKEOUT_TEST_JITTER = '30,200@5'; SPIKEOUT_TEST_LINK = '0,2' })) }
+    # (g36o: a far player's shadow state comes after its frame, every board run again: 0.2-0.6 s; asking it further
+    # ahead by distance is for after 0.2.0 (docs/netplay.md, "The far hotspot's late shadow state"))
+    'g36' = @{ maxpause = 800; m = @((M 'host' 0), (M 'p2' 4), (M 'p3' 20 -Env @{ SPIKEOUT_TEST_LATENCY = '60'; SPIKEOUT_TEST_LATENCY_IN = '60'; SPIKEOUT_TEST_JITTER = '40'; SPIKEOUT_TEST_LINK = '0,1' })) }
     # (g24 and g26-g31 were one board only until 2026-11-29; every board too since (the owner): want_one, a line wanted in
     # the one-board run alone, the spoken cabinet being one board's)
     # --- one player out of play while the others fight (step 5, option 3: its cabinet spoken for by its machine on the
@@ -120,13 +186,26 @@ $cases = [ordered]@{
     'g4'  = @{ wait = $true; seats = 3; m = @((M 'host' 0), (M 'p2' 3), (M 'p3' 5 -Kill 8 -Leaves), (M 'p4' 12)) }  # a joiner gone from the lobby
     'g8'  = @{ wait = $true; seats = 3; ends = $true; m = @((M 'host' 0 -Kill 8 -Leaves), (M 'p2' 3), (M 'p3' 5)) } # the host gone before the start: the room closes, nobody hangs
 }
-$failed = @()
+if ($List) { # (-List: each case's machines, at -Players N if given, nothing run)
+    foreach ($case in $cases.Keys) {
+        $d = if ($Players) { Resize $cases[$case] $Players } else { $cases[$case] }
+        if (-not $d) { "{0,-6} skipped at {1} players" -f $case, $Players; continue }
+        "{0,-6} {1}" -f $case, (($d.m | Sort-Object { $_.at } | ForEach-Object { $_.name + '@' + $_.at + $(if ($_.watch) { '(watch)' } else { '' }) }) -join ' ')
+    }
+    exit 0
+}
+$failed = @(); $nodeOnly = @()
 foreach ($case in $cases.Keys) {
     $def = $cases[$case]
-    $modes = if ($case -match '(e|o)$' -and $case -notmatch '^g\d+$') { @($Matches[1]) } else { $Modes }
-    foreach ($mode in $modes) {
+    if ($Players) { $def = Resize $def $Players; if (-not $def) { continue } } # (-Players N: the case at N players)
+    # (not $modes: PowerShell's names ignore case, so that was -Modes itself, and a case named for one mode (g33e) left
+    # every case after it in that mode only, 2026-12-02)
+    $caseModes = if ($case -match '(e|o)$' -and $case -notmatch '^g\d+$') { @($Matches[1]) } else { $Modes }
+    foreach ($mode in $caseModes) {
         $tag = if ($case -match '(e|o)$' -and $case -notmatch '^g\d+$') { $case } else { "$case$mode" }
-        if ($Only -and $Only -notcontains $tag -and $Only -notcontains $case) { continue }
+        $name = $tag # (-Only's: the case's own name)
+        if ($Players) { $tag = "$tag-p$Players" }
+        if ($Only -and $Only -notcontains $tag -and $Only -notcontains $name -and $Only -notcontains $case) { continue }
         Remove-Item "$out/$tag-*" -ErrorAction SilentlyContinue
         $game = "nc-$tag-$PID"
         $common = @($roms, '--no-sound', '--no-2d', '--pace', '--input-delay', 'auto', '--frames', "$Frames",
@@ -134,6 +213,8 @@ foreach ($case in $cases.Keys) {
         if ($mode -eq 'o') { $common += @('--net-one-board', '1') }
         if ($def.all) { $common += $def.all }
         $env:GAMERUN_FLUSH = '1'
+        # (each stutter's frame, where a slowed player will step aside: its held stretch is judged apart, below)
+        if ($StutterLog -or @($def.m | Where-Object { $_.aside }).Count) { $env:SPIKEOUT_STUTTER_LOG = '1' } else { Remove-Item Env:SPIKEOUT_STUTTER_LOG -ErrorAction SilentlyContinue }
         $procs = @{}
         # (this PC's CPU through the case, every 2 s: 3-4 games on one PC can run out of it, and a game held back by its
         # own PC says nothing about network play; the owner's point, 2026-11-27. Over $BusyCpu on average: its speed and
@@ -162,7 +243,7 @@ foreach ($case in $cases.Keys) {
             $saved = @{}
             foreach ($k in $m.env.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); Set-Item "Env:$k" $m.env[$k] }
             $botopt = if ($m.watch) { @() } else { @('--bot', "$seed") }
-            $rbopt = if ($m.watch) { @() } else { @('--net-rollback', '12') } # (a spectator runs on inputs all in: no rollback)
+            $rbopt = if ($m.watch -or $def.norb) { @() } else { @('--net-rollback', '12') } # (a spectator runs on inputs all in: no rollback)
             # (a crash: its report and dump in build/net-cases/crash-CASE-MACHINE, said by the checks)
             $env:GAMERUN_CRASH_DIR = Join-Path (Resolve-Path $out).Path "crash-$tag-$($m.name)"
             Remove-Item -Recurse -Force $env:GAMERUN_CRASH_DIR -ErrorAction SilentlyContinue
@@ -192,17 +273,33 @@ foreach ($case in $cases.Keys) {
         # (four games on this one PC: each its game, network and side-run threads (up to 3 workers a game), more than the
         # PC's 12 threads, which the sampled CPU averages away: the same build ran g29o at 52 and at 57. Speed not judged
         # there (the internet tests, a PC each, judge it); everything else is. The owner's point, 2026-11-27)
-        $players = @($def.m | Where-Object { -not $_.watch }).Count
+        $playerCount = @($def.m | Where-Object { -not $_.watch }).Count # (not $players: that is -Players, names ignore case)
         $busyWhy = "this PC busy ($cpuAvg% CPU)"
-        if ($players -ge 4) { $busy = $true; $busyWhy = "$players games on this one PC" }
+        if ($playerCount -ge 4) { $busy = $true; $busyWhy = "$playerCount games on this one PC" }
         # The checks
         $why = @()
         $notes = @()
+        # (a slowed player stepping aside (-Aside): the room is held by it from its slowing (SPIKEOUT_TEST_PLAY_MS's first
+        # frame) until it steps aside (~13 s: two 5 s measures, then told 35 frames ahead), in slow motion with rollback's
+        # deep re-runs: the design as it stands, kept as it is for now to hear from players (the owner, 2026-12-05). The
+        # others' pauses inside that stretch are noted, not judged; after it, judged as everywhere (each gap from
+        # SPIKEOUT_STUTTER_LOG's lines). Was: g18o failed on 0.52-0.56 s re-runs at the continue screen's shadows, 30 frames
+        # into the slowing)
+        $held = $null
+        foreach ($m in ($def.m | Where-Object { $_.aside })) {
+            $spec = $m.env['SPIKEOUT_TEST_PLAY_MS']
+            $stepped = Get-Content "$out/$tag-$($m.name).txt" -ErrorAction SilentlyContinue | Select-String 'stepping aside after frame (\d+)' | Select-Object -First 1
+            if ($spec -and $stepped) { $held = @([uint64]($spec -split ':')[0], [uint64]$stepped.Matches[0].Groups[1].Value) }
+        }
         foreach ($m in $def.m) {
             $file = "$out/$tag-$($m.name).txt"
             $text = Get-Content $file -ErrorAction SilentlyContinue
             $crash = Get-ChildItem (Join-Path $out "crash-$tag-$($m.name)") -Filter 'crash-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($crash) { $why += "$($m.name): CRASHED: $((Get-Content $crash.FullName -TotalCount 1)) ($($crash.FullName))" }
+            # (what must never happen (tools/faults.hpp): a board failed, rollback refusing to go back. Said on stderr only
+            # until 2026-12-04, never read: a machine stopped at frame 4103 of 9000 passed. Every machine, a leaver too)
+            $fault = $text | Select-String '^Faults: [1-9]' | Select-Object -Last 1
+            if ($fault) { $why += "$($m.name): $($fault.Line.Trim())" }
             if ($m.leaves) { continue } # (a machine that left on purpose: the others' view of it is what's checked)
             if ($def.ends) { # (the host gone before the start: the room closed (each left saying why), or, the host vanished,
                              # taken over by another (Session's host change): its lobby waits for seats, as the window's does)
@@ -214,16 +311,27 @@ foreach ($case in $cases.Keys) {
             if ($stuck -contains $m.name) { $why += "$($m.name): still running at its time (stood still or held)" }
             $d = $text | Select-String 'Network: (\d+) hash checks differed' | Select-Object -Last 1
             if (-not $d) { $why += "$($m.name): never finished (no hash count)"; continue }
+            if (-not ($text | Select-String '^Faults: ' -Quiet)) { $why += "$($m.name): never finished (no fault count)" }
             if ([int]$d.Matches[0].Groups[1].Value -ne 0) { $why += "$($m.name): $($d.Line.Trim())" }
             $w = $text | Select-String 'the longest a frame waited for inputs: (\d+) ms' | Select-Object -Last 1
-            if ($w -and [int]$w.Matches[0].Groups[1].Value -gt 1000) { $why += "$($m.name): waited $($w.Matches[0].Groups[1].Value) ms for inputs" }
-            if (-not $m.aside -and ($text | Select-String 'stepping aside after frame' -Quiet)) {
+            if ($w -and [int]$w.Matches[0].Groups[1].Value -gt 1000) {
+                # (a spectator's wait holds nobody: on a busy PC (four games and it) noted, as a pause is; -Players 4 g16o's
+                # 1.19 s at its watched player's leave, 0.55 s with three, 2026-12-02)
+                if ($m.watch -and $busy) { $notes += "$($m.name): waited $($w.Matches[0].Groups[1].Value) ms for inputs, $($busyWhy): not judged" }
+                else { $why += "$($m.name): waited $($w.Matches[0].Groups[1].Value) ms for inputs" }
+            }
+            if (-not $m.slowed -and ($text | Select-String 'stepping aside after frame' -Quiet)) {
                 if ($busy) { $notes += "$($m.name): stepped aside, $($busyWhy): not judged" } else { $why += "$($m.name): stepped aside (not wanted here)" }
             }
             if ($m.watch) {
                 if (-not ($text | Select-String 'watching \d cabinets|the game in progress\): the host let us in|watching .* the host let us in' -Quiet)) { $why += "$($m.name): never watched" }
             } elseif ($m.name -ne 'host' -and -not ($text | Select-String 'seat \d taken from frame|playing seat' -Quiet)) { $why += "$($m.name): never took a seat" }
-            if ($text | Select-String 'no state of it came|stood still' -Quiet) { $why += "$($m.name): $((($text | Select-String 'no state of it came|stood still' | Select-Object -First 1).Line).Trim())" }
+            # (a spectator's after the room it watched ended (the players' runs over, nobody to answer): not judged; it then
+            # stops as the window's does. A slow spectator ~20 s behind asked at a coin as the players finished, -Players 4
+            # g16o, 2026-12-02)
+            $ended = $text | Select-String "the host isn't answering: watching ended" | Select-Object -First 1
+            $waits = @($text | Select-String 'no state of it came|stood still' | Where-Object { -not ($m.watch -and $ended -and $_.LineNumber -gt $ended.LineNumber) })
+            if ($waits.Count) { $why += "$($m.name): $(($waits[0].Line).Trim())" }
             if ($text | Select-String 'bytes differ \(real/made\)' -Quiet) { $why += "$($m.name): made packets differed from real ones (node check)" }
             if ($def.want -and $def.want[$m.name] -and -not ($def.want_one -and $mode -ne 'o') -and -not ($text | Select-String $def.want[$m.name] -Quiet)) { $why += "$($m.name): no '$($def.want[$m.name])'" }
             # Limits (the owner's: "not slowing the game down" measured, 2026-11-27). Its pace: a player not slowed on
@@ -236,13 +344,28 @@ foreach ($case in $cases.Keys) {
             $steady = $text | Select-String 'Pace steady: each 300 frames. speed: median ([\d.]+) a second' | Select-Object -Last 1
             $gapLine = $text | Select-String 'Pace: .* the longest gap (\d+) ms' | Select-Object -Last 1
             $minFps = if ($def.minfps) { $def.minfps } else { $MinFps }
-            if ($steady -and -not $m.aside -and -not $isFar -and [double]$steady.Matches[0].Groups[1].Value -lt $minFps) {
+            # (a case's own pause limit, maxpause: a known pause kept for after 0.2.0, the rest judged as ever)
+            $maxPause = if ($def.maxpause) { $def.maxpause } else { $MaxPauseMs }
+            if ($steady -and -not $m.slowed -and -not $isFar -and [double]$steady.Matches[0].Groups[1].Value -lt $minFps) {
                 if ($busy) { $notes += "$($m.name): steady $($steady.Matches[0].Groups[1].Value) frames a second, $($busyWhy): not judged" }
                 else { $why += "$($m.name): steady speed $($steady.Matches[0].Groups[1].Value) frames a second (under $minFps)" }
             }
-            if ($gapLine -and -not $m.aside -and -not $isFar -and [int]$gapLine.Matches[0].Groups[1].Value -gt $MaxPauseMs) {
-                if ($busy) { $notes += "$($m.name): a pause of $($gapLine.Matches[0].Groups[1].Value) ms, $($busyWhy): not judged" }
-                else { $why += "$($m.name): a pause of $($gapLine.Matches[0].Groups[1].Value) ms (over $MaxPauseMs)" }
+            $longest = if ($gapLine) { [double]$gapLine.Matches[0].Groups[1].Value } else { $null }
+            if ($held -and $null -ne $longest -and $longest -gt $maxPause) { # (the held stretch's pauses apart: above)
+                $out_ = 0.0; $in_ = 0.0
+                $stutters = @($text | Select-String '^stutter: frame (\d+), ([\d.]+) ms')
+                foreach ($s in $stutters) {
+                    $f = [uint64]$s.Matches[0].Groups[1].Value; $g = [double]$s.Matches[0].Groups[2].Value
+                    if ($f -ge $held[0] -and $f -le $held[1]) { $in_ = [Math]::Max($in_, $g) } else { $out_ = [Math]::Max($out_, $g) }
+                }
+                if ($stutters.Count) { # (none: the run's longest as before)
+                    if ($in_ -gt $maxPause) { $notes += "$($m.name): a pause of $([int]$in_) ms while the slowed player held the room (frames $($held[0])-$($held[1])): not judged" }
+                    $longest = $out_
+                }
+            }
+            if ($null -ne $longest -and -not $m.slowed -and -not $isFar -and $longest -gt $maxPause) {
+                if ($busy) { $notes += "$($m.name): a pause of $([int]$longest) ms, $($busyWhy): not judged" }
+                else { $why += "$($m.name): a pause of $([int]$longest) ms (over $maxPause)" }
             }
             # The slowed one (-Aside): it stepped aside, and took its seat back by itself afterwards.
             if ($m.aside) {
@@ -250,8 +373,19 @@ foreach ($case in $cases.Keys) {
                 if (-not $aside) { $why += "$($m.name): slowed, but never stepped aside" }
                 else {
                     $at = [uint64]$aside.Matches[0].Groups[1].Value
-                    $back = $text | Select-String 'seat \d+ taken from frame (\d+)' | Where-Object { [uint64]$_.Matches[0].Groups[1].Value -gt $at } | Select-Object -First 1
+                    # (its own seat's, the first taken: another's taken meanwhile isn't it, g22jo's joiner, 2026-12-05)
+                    $own = $text | Select-String 'seat (\d+) taken from frame' | Select-Object -First 1
+                    $seat = if ($own) { $own.Matches[0].Groups[1].Value } else { '\d+' }
+                    $back = $text | Select-String "seat $seat taken from frame (\d+)" | Where-Object { [uint64]$_.Matches[0].Groups[1].Value -gt $at } | Select-Object -First 1
                     if (-not $back) { $why += "$($m.name): stepped aside at $at, never took its seat back" }
+                    else {
+                        # (and only once fast again: not before its slowing's end (SPIKEOUT_TEST_PLAY_MS's UNTIL). A stepped-aside PC
+                        # is near the room's frame while the room stands for its board's state, and "caught up" there took the seat
+                        # back still slow (the internet case oneboard, 2026-12-05): CatchUp proves its pace first now)
+                        $until = ($m.env['SPIKEOUT_TEST_PLAY_MS'] -split ':')[2]
+                        $backAt = [uint64]$back.Matches[0].Groups[1].Value
+                        if ($until -and $backAt -lt [uint64]$until) { $why += "$($m.name): took its seat back from frame $backAt, still slowed (to $until)" }
+                    }
                 }
             }
         }
@@ -266,7 +400,10 @@ foreach ($case in $cases.Keys) {
             $leftAt = ($hostText | Select-String ' left$' | Select-Object -First 1).LineNumber
             if ($leftAt) { $plan = $hostText | Select-String "room's timing plan \d" | Where-Object { $_.LineNumber -lt $leftAt } | Select-Object -Last 1 }
         }
-        if ($farIdx -ge 0 -and $plan -and -not ($def.m | Where-Object { $_.name -eq 'host' -and $_.leaves })) {
+        # (judged with two near players or more: two players alone are each other's far one, the plan rightly splitting the
+        # trip between them, both delay 1, -Players 2's g33e, 2026-12-02)
+        if ($farIdx -ge 0 -and $plan -and -not ($def.m | Where-Object { $_.name -eq 'host' -and $_.leaves }) -and
+            @($def.m | Where-Object { -not $_.watch }).Count -ge 3) {
             $delays = @{}; $aheads = @{}
             foreach ($x in [regex]::Matches($plan.Line, 'seat (\d+) delay (\d+) ahead (\d+)')) {
                 $delays[[int]$x.Groups[1].Value] = [int]$x.Groups[2].Value; $aheads[[int]$x.Groups[1].Value] = [int]$x.Groups[3].Value
@@ -279,11 +416,18 @@ foreach ($case in $cases.Keys) {
                 if ($delays.ContainsKey($farSeat) -and $delays[$farSeat] + $aheads[$farSeat] -le $delays[$s]) { $why += "far seat ${farSeat}: delay $($delays[$farSeat]) + ahead $($aheads[$farSeat]), not above near seat $s's delay $($delays[$s])" }
             }
         }
-        if ($why) { "$tag : FAILED (CPU $cpuAvg%)"; $why | ForEach-Object { "    $_" }; $failed += $tag }
+        # (the made-packet check alone, set aside until after 0.2.0 (the owner, 2026-11-30): listed apart. In the one FAILED
+        # list, a case failing for it hid any other reason it had: one board's "too far back to go" and a board stopped at
+        # frame 4103 went unseen for rounds, 2026-12-04)
+        $real = @($why | Where-Object { $_ -notmatch 'made packets differed from real ones \(node check\)' })
+        if ($real.Count) { "$tag : FAILED (CPU $cpuAvg%)"; $why | ForEach-Object { "    $_" }; $failed += $tag }
+        elseif ($why) { "$tag : node check only (CPU $cpuAvg%)"; $why | ForEach-Object { "    $_" }; $nodeOnly += $tag }
         else { "$tag : passed (CPU $cpuAvg%)" }
         $notes | ForEach-Object { "    note: $_" }
     }
 }
 Remove-Item Env:GAMERUN_FLUSH -ErrorAction SilentlyContinue
+if ($nodeOnly) { "NODE CHECK ONLY (set aside until after 0.2.0): $($nodeOnly -join ', ')" }
 if ($failed) { "FAILED: $($failed -join ', ')"; exit 1 }
 'all passed'
+exit 0 # (not the last process's exit code: a caller reading $LASTEXITCODE saw 1 after a pass, 2026-12-07)

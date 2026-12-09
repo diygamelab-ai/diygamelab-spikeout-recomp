@@ -103,6 +103,8 @@ foreach ($t in $tests) {
         if (-not $ok) { $failed++ }
         '{0,-5} board {1}: {2} of {3} frames the same ({4} after the hand-over){5}  {6}' -f $name, $seat, $same, $n, $after,
             $(if ($first) { ", first difference at $first" } else { '' }), $notes
+        $faults = @(& "$PSScriptRoot/faults-check.ps1" -Files $file -Name $name) # (tools/faults.hpp)
+        if ($faults.Count) { $faults; $failed++ }
     }
 }
 # leave: the poweron game; player 2 leaves after 5,030 (--net-leave-at 5000: its board's state sent to the host, which
@@ -168,7 +170,10 @@ foreach ($t in $leaves) {
     }
     $notes = @(Select-String -Path "$out/$name-0.txt" -Pattern 'player gone|run on from its backup|leaving after frame|its shadow from its machine''s state|every board whole here|every board''s state at frame|taken from frame|hash checks differed' | ForEach-Object { $_.Line })
     if (-not (Select-String -Quiet -Path "$out/$name-$joiner.txt" -Pattern 'running on from the host')) { $failed++; "$name : the joiner didn't run on from the host's state" }
+    $faults = @(& "$PSScriptRoot/faults-check.ps1" -Files (Get-ChildItem "$out/$name-*.txt" | ForEach-Object FullName) -Name $name) # (tools/faults.hpp)
+    if ($faults.Count) { $faults; $failed++ }
     $notes | ForEach-Object { "  $_" }
 }
 if ($failed) { "$failed failed"; exit 1 }
 'all the same'
+exit 0 # (not the last process's exit code: a caller reading $LASTEXITCODE saw 1 after a pass, 2026-12-07)

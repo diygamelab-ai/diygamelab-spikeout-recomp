@@ -423,6 +423,10 @@ public:
         if (seat >= copies_.size()) return false;
         Copy before = keep_ > 1 && copies_[seat].valid() ? copies_[seat] : Copy{};
         if (!copies_[seat].apply(packed)) {
+            // (tests, BACKUP_LOG: a backup this copy can't take, and the copy's frame)
+            if (std::getenv("BACKUP_LOG"))
+                std::printf("backup: seat %zu's backup refused here (its copy at frame %lld%s)\n", seat + 1,
+                            copies_[seat].valid() ? static_cast<long long>(copies_[seat].frame) : -1LL, expecting_.count(seat) ? ", a base expected: held" : "");
             // (changes that need its copy, still to come: kept for it. Only those: one that applies (a whole backup, or
             // changes on the copy here) is taken at once. Held too, a whole one sent as a board's answer for a shadow
             // waited for that copy, the room standing for good (2026-11-23: a seat taken from a frame 1,100 ahead of the
@@ -480,7 +484,8 @@ public:
     const PacketLog& log(std::size_t seat) const { return *logs_[seat]; }
     // Its inputs set at the end of `frame`, waited for a few seconds at most.
     std::optional<InputTable::Inputs> inputs(std::size_t seat, uint64_t frame) const {
-        for (int k = 0; k < 5000; ++k) {
+        // (by the clock: 5,000 sleeps of 1 ms were ~78 s on Windows, ~15.6 ms each)
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5); std::chrono::steady_clock::now() < until;) {
             if (auto in = history_.get(seat, frame)) return in;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }

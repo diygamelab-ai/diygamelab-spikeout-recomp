@@ -14,6 +14,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <timeapi.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -275,4 +276,14 @@ bool UdpSocket::wait(int ms) {
 #endif
 }
 
+} // namespace net
+
+namespace net {
+#ifdef _WIN32
+FineTimer::FineTimer() { timeBeginPeriod(1); }
+FineTimer::~FineTimer() { timeEndPeriod(1); }
+#else
+FineTimer::FineTimer() {}
+FineTimer::~FineTimer() {}
+#endif
 } // namespace net

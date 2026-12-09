@@ -7,8 +7,10 @@
 #                 spectator on one board (--net-one-board): the other cabinets held whole until the game is calm, then
 #                 on side runs; player 2's coin at 6,100 wants a shadow of its cabinet: its player's backup run on there.
 #                 Right after that switches to player 2 on one board: every cabinet made whole from the players'
-#                 backups, then one board again around player 2's; the host's coin at 6,800 wants player 1's cabinet
-#                 (on side runs now) as a shadow: its backup run on there.
+#                 backups, then one board again around player 2's; the host's coin at 7,100 wants player 1's cabinet
+#                 (on side runs now) as a shadow: its backup run on there. (7,100, was 6,800: the switch, pressed by
+#                 time, came at 6,472 once, and the spectator, ~115 frames behind, sees a coin that far ahead: player
+#                 1's cabinet's 300 calm frames were cut and it was never on side runs at the coin, 2026-12-04)
 # Checks each window's output. Screenshots (F12) in build/spectate/window. The windows open and run at the arcade's speed;
 # don't touch them. Run from PowerShell with the toolchain's PATH.
 #
@@ -22,7 +24,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out/*" -Recurse -Force -ErrorAction SilentlyContinue # (the windows' own folders too)
 $roms = (Resolve-Path 'build/roms/spikeofe').Path
 $exe = (Resolve-Path 'build/spikeout.exe').Path
-if ($Frames -eq 0) { $Frames = if ($Mode -eq 'oneboard') { 8000 } else { 3000 } }
+if ($Frames -eq 0) { $Frames = if ($Mode -eq 'oneboard') { 8600 } else { 3000 } }
 function Start-Window($name, $keys, $presses, $frames, $board) {
     $env:SPIKEOUT_MENU_KEYS = $keys
     $env:SPIKEOUT_TEST_PRESS = $presses
@@ -39,7 +41,7 @@ function Start-Window($name, $keys, $presses, $frames, $board) {
 }
 $wait = ',F13' * 40
 # (the host: Network play, Host a game, Start hosting (2 players, this network), then Start game six seconds on)
-$hostWindow = Start-Window 'host' ('esc,down,enter,down,enter,down,down,enter' + (',F13' * 24) + ',enter') $(if ($Mode -eq 'oneboard') { 'coin@1200,start@1300,beat@1700,coin@6800' } else { 'coin@1200,start@1300,beat@1700' }) $Frames '--net-every-board'
+$hostWindow = Start-Window 'host' ('esc,down,enter,down,enter,down,down,enter' + (',F13' * 24) + ',enter') $(if ($Mode -eq 'oneboard') { 'coin@1200,start@1300,beat@1700,coin@7100' } else { 'coin@1200,start@1300,beat@1700' }) $Frames '--net-every-board'
 Start-Sleep -Seconds 1
 $windows = @($hostWindow)
 if ($Mode -eq 'oneboard') {
@@ -73,6 +75,8 @@ if ($Mode -eq 'oneboard') {
     if (@(Select-String -Path "$out/spectator.txt" -Pattern 'run on from its backup').Count -lt 2) { "not a shadow from a backup at each coin"; $failed = $true }
     if (Select-String -Path "$out/host.txt", "$out/joiner.txt" -Pattern 'differs from seat' -Quiet) { "the players' boards differed"; $failed = $true }
 }
+$faults = @(& "$PSScriptRoot/faults-check.ps1" -Files (@('host', 'joiner', 'spectator') | ForEach-Object { "$out/$_.txt" })) # (tools/faults.hpp)
+if ($faults.Count) { $faults; $failed = $true }
 # How smoothly each window ran (tools/speed-check.ps1): SLOW, exit code 2
 & "$PSScriptRoot\speed-check.ps1" (@('host', 'joiner', 'spectator') | Where-Object { Test-Path "$out/$_.txt" } | ForEach-Object { "$out/$_.txt" }); $slowRun = $LASTEXITCODE -eq 1
 if ($failed) { 'FAILED'; exit 1 }

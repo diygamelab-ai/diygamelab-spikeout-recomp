@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,13 @@ class NodeCheck {
 public:
     static constexpr std::size_t kNodeBytes = 0x900;
     static constexpr uint64_t kWholeEvery = 8, kKept = 600;
+    // (a spoken seat's real packets kept until used, up to this many behind its newest: a machine catching
+    // up runs frames far behind the room, and with kKept alone their packets were gone by then: each waited for 2 s and
+    // guessed after all, 10 s of a step aside's catch-up stood still, net-cases g22jo, 2026-12-05)
+    // (sized for the longest catch-up run: a watcher further behind than tools::net_frame::CatchUp::kFreshBehind (10 s)
+    // past where it started asks for a fresh state instead; 15 s at up to 8 packets a frame, about 16 MB a seat at most, held
+    // only while that far behind. One older still: gone, guessed at once, patch)
+    static constexpr uint64_t kSpokenKept = 15 * 60 * 8;
     using Node = std::array<uint8_t, kNodeBytes>;
 
     // The game's boards, this machine's own (its seat), and whether it makes other boards' packets (one board here:
@@ -96,6 +105,14 @@ public:
         std::lock_guard guard(lock_);
         run_again_ = std::move(run_again), frame_now_ = std::move(frame_now);
     }
+    // Whether a frame's inputs may be guessed (one_board::Game::may_guess: not in a switch's window). A spoken seat's
+    // packet leaving in a frame whose going back would fall in one isn't guessed: its real one waited for (patch). A
+    // guess there found wrong asked for a going back across the switch, which no board can do ("a board hasn't kept
+    // it", the run stopped): a cabinet handed back as spoken, its first packet guessed, net-cases g21o/g34o, 2026-12-04.
+    void set_may_guess(std::function<bool(uint64_t frame)> may_guess) {
+        std::lock_guard guard(lock_);
+        may_guess_ = std::move(may_guess);
+    }
 
     // The safety net for cabinets in play (NODE_CORRECT=1): their made packets put right too. Off: only spoken seats'.
     void set_correct_all(bool on) {
@@ -107,9 +124,10 @@ public:
     // moved on); a real one come later that differs in what the others' code reads: back to the frame that packet left in.
     void set_spoken(std::size_t seat, bool on) {
         std::lock_guard guard(lock_);
+        silent_.erase(seat); // (spoken for anew, or not: its packets waited for again, patch)
         if (on) spoken_.insert(seat);
         else if (spoken_.erase(seat)) {
-            used_.erase(seat);
+            used_.erase(seat), spoken_used_.erase(seat);
             confirm_all(seat);
         }
     }
@@ -121,7 +139,10 @@ public:
         std::lock_guard guard(lock_);
         for (const std::size_t seat : spoken_) confirm_all(seat);
         run_again_ = nullptr, frame_now_ = nullptr, on_guess_ = nullptr, on_confirm_ = nullptr, buttons_ = nullptr;
+        may_guess_ = nullptr;
+        came_.notify_all(); // (a patch waiting: let go)
         spoken_.clear(), used_.clear(), final_.clear(), guess_frame_.clear(), last_made_frame_.clear();
+        silent_.clear();
         offset_.clear();
         back_to_ = ~0ull;
     }
@@ -161,11 +182,23 @@ public:
     // team and sync (its game over on): its packets then sent at once, with rollback (the others speak for it with them).
     // (marked provisional: a frame run again may change one; the final one still sent once its frame settles)
     void own_frame(std::size_t index, std::span<const uint8_t> ram, bool rollback, uint64_t frame) {
-        (void)frame;
         static const bool no_speak = std::getenv("ONEBOARD_NO_SPEAK") != nullptr;
         std::lock_guard guard(lock_);
         if (index != local_ || !boards_) return;
-        send_now_ = rollback && !no_speak && self_spoken::out_of_team(ram, static_cast<uint32_t>(local_));
+        // (out as the others have it: a joining back only we have taken is out to them, self_spoken::out_to_others)
+        const bool now = rollback && !no_speak && self_spoken::out_to_others(ram, static_cast<uint32_t>(local_));
+        if (std::getenv("SPEAK_DEBUG") && ram.size() > self_spoken::kSyncFlag + 4) { // (tests: our board's team and sync as they change)
+            static uint64_t last = ~0ull;
+            const uint64_t masks = uint64_t{self_spoken::be32(ram, self_spoken::kTeamMask)} << 32 | self_spoken::be32(ram, self_spoken::kSyncFlag);
+            if (masks != last) std::printf("node check: our board's team %08x sync %08x at frame %llu\n", unsigned(masks >> 32), unsigned(masks), (unsigned long long)frame);
+            last = masks;
+        }
+        if (now != send_now_ && std::getenv("SPEAK_DEBUG")) { // (tests: when our packets go at once, or once settled)
+            std::printf("node check: our packets sent %s from frame %llu (team %08x, sync %08x)\n", now ? "at once (out of the team)" : "once settled (in the team)",
+                        (unsigned long long)frame, self_spoken::be32(ram, self_spoken::kTeamMask), self_spoken::be32(ram, self_spoken::kSyncFlag));
+            std::fflush(stdout);
+        }
+        send_now_ = now;
     }
     // The newest packet number seen leaving from seat `seat` (its made network board's link).
     uint64_t last_seq(std::size_t seat) const {
@@ -177,19 +210,60 @@ public:
     // The ring's on_patch: a packet board `from` sends (number `seq` on its link), before it leaves.
     void patch(std::size_t from, uint64_t seq, std::vector<uint8_t>& data) {
         if (data.size() < kNodeBytes || m3::link_extra(data)) return;
-        std::lock_guard guard(lock_);
+        std::unique_lock guard(lock_);
         if (!run_again_ || from == local_) return;
         last_seq_[from] = std::max(last_seq_[from], seq);
         const bool spoken = spoken_.count(from) != 0;
         if (!spoken && !correct_all_) return;
-        const Node* real = nullptr;
-        const auto off = offset_.find(from); // (the real one of this number: compare's numbering)
-        const uint64_t real_seq = off == offset_.end() ? seq : seq + static_cast<uint64_t>(off->second);
-        if (const auto s = real_.find(from); s != real_.end())
-            if (const auto r = s->second.find(real_seq); r != s->second.end()) real = &r->second;
-        if (!real && spoken) // (a provisional one come before the seat was spoken for)
-            if (const auto s = provisional_.find(from); s != provisional_.end())
-                if (const auto r = s->second.find(seq); r != s->second.end()) real = &r->second;
+        const auto find_real = [&]() -> const Node* {
+            const auto off = offset_.find(from); // (the real one of this number: compare's numbering)
+            const uint64_t real_seq = off == offset_.end() ? seq : seq + static_cast<uint64_t>(off->second);
+            if (const auto s = real_.find(from); s != real_.end())
+                if (const auto r = s->second.find(real_seq); r != s->second.end()) return &r->second;
+            if (spoken) // (a provisional one come before the seat was spoken for)
+                if (const auto s = provisional_.find(from); s != provisional_.end())
+                    if (const auto r = s->second.find(seq); r != s->second.end()) return &r->second;
+            return nullptr;
+        };
+        const Node* real = find_real();
+        // (its real one's number; whether it is gone: older than the oldest kept, so trimmed (trim drops only those kKept
+        // behind the newest, more than any reordering on the way): never coming, not waited for)
+        bool gone = false;
+        if (spoken) { // (this one's turn come: the real ones before it no longer needed, trim_real)
+            const auto off = offset_.find(from);
+            const uint64_t real_seq = off == offset_.end() ? seq : seq + static_cast<uint64_t>(off->second);
+            uint64_t& used = spoken_used_[from];
+            used = std::max(used, real_seq);
+            if (const auto k = real_.find(from); !real && k != real_.end() && !k->second.empty()) gone = real_seq < k->second.begin()->first;
+        }
+        // (in a switch's window: its real one waited for, set_may_guess. Not a seat whose wait ran out (silent_) until one
+        // of its own comes: its machine not sending (the rules then want the cabinet whole: "its packets not coming"),
+        // each packet waited for the whole time again, ~2 s a frame: the room stood 78 s, net-cases g11o-p4, 2026-12-05)
+        if (!real && spoken && !gone && may_guess_ && frame_now_ && !silent_.count(from)) {
+            const auto may_guess = may_guess_;
+            const uint64_t now = frame_now_();
+            guard.unlock(); // (Game::may_guess takes the game's lock: never under this one)
+            const bool guess_ok = now == 0 || may_guess(now - 1); // (a wrong one goes back to the frame before: NodeCheck::departed)
+            guard.lock();
+            if (!guess_ok) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto until = t0 + std::chrono::milliseconds(kSpokenWaitMs);
+                while (!(real = find_real()) && run_again_ && spoken_.count(from) && std::chrono::steady_clock::now() < until)
+                    came_.wait_until(guard, until);
+                ++spoken_waits_;
+                const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                spoken_wait_s_ += waited;
+                if (waited > 0.1) { // (every stall said, with where: the owner's rule, 2026-11-11)
+                    const auto s = real_.find(from);
+                    std::printf("node check: seat %zu's packet %llu waited for %.0f ms at frame %llu (%s; its newest here %llu)\n",
+                                from + 1, (unsigned long long)seq, waited * 1000, (unsigned long long)now,
+                                real ? "came" : "never came, guessed", s == real_.end() || s->second.empty() ? 0ull : (unsigned long long)s->second.rbegin()->first);
+                    std::fflush(stdout);
+                }
+                if (!real) ++spoken_waits_out_, silent_.insert(from); // (its machine silent: guessed after all, and on)
+                if (!run_again_) return; // (the one board's set-up gone meanwhile)
+            }
+        }
         if (real) {
             if (!std::equal(real->begin(), real->end(), data.begin())) ++patched_;
             std::copy(real->begin(), real->end(), data.begin());
@@ -366,6 +440,8 @@ public:
         if (provisional && !spoken) { // (kept for a seat that comes to be spoken for: patch)
             provisional_[seat][seq] = node;
             trim(provisional_[seat], seq);
+            silent_.erase(seat); // (heard again: waited for again)
+            came_.notify_all(); // (patch: a spoken seat's waited for)
             return;
         }
         // (the safety net: a real node sent again, different: its machine went back and ran that frame again (its own
@@ -380,6 +456,13 @@ public:
             // a provisional one anew; the final never changes).
             real_[seat][seq] = node;
             if (!provisional) final_[seat].insert(seq), trim_set(final_[seat], seq);
+            silent_.erase(seat); // (heard again: waited for again)
+            came_.notify_all(); // (patch: one waited for)
+            // (one that left in a frame past the staying board's now: a run gone back over, left behind; its run again puts
+            // it in anew (or none, the cabinet whole again). Compared, it asked a going back for nothing, maybe across a
+            // switch since: net-cases g2o, 2026-12-04)
+            if (const auto f = made_frame_[seat].find(seq); f != made_frame_[seat].end() && frame_now_ && f->second > frame_now_())
+                if (const auto u = used_[seat].find(seq); u != used_[seat].end()) used_[seat].erase(u), confirm(seat, seq);
             if (const auto u = used_[seat].find(seq); u != used_[seat].end()) {
                 if (read_differs(u->second, node) && run_again_) {
                     ++guesses_wrong_;
@@ -535,6 +618,9 @@ public:
         out += buf;
         std::snprintf(buf, sizeof buf, "; out of the team (spoken): %llu packets guessed, %llu guessed wrong; %llu made in runs gone back over, not compared",
                       (unsigned long long)guesses_, (unsigned long long)guesses_wrong_, (unsigned long long)forgotten_);
+        out += buf;
+        std::snprintf(buf, sizeof buf, "; %llu waited for at a switch (%.3f s, %llu never came)", (unsigned long long)spoken_waits_,
+                      spoken_wait_s_, (unsigned long long)spoken_waits_out_);
         out += buf;
         std::vector<std::pair<uint64_t, std::size_t>> by;
         for (std::size_t i = 0; i < kNodeBytes; ++i)
@@ -940,7 +1026,14 @@ private:
         }
     }
     void trim_real(std::size_t seat, uint64_t seq) {
-        trim(real_[seat], seq);
+        if (spoken_.count(seat)) { // (kept until used: kSpokenKept)
+            auto& kept = real_[seat];
+            const auto u = spoken_used_.find(seat);
+            const uint64_t used = u == spoken_used_.end() ? 0 : u->second;
+            while (!kept.empty() && kept.begin()->first + kKept < seq && (kept.begin()->first <= used || kept.begin()->first + kSpokenKept < seq))
+                kept.erase(kept.begin());
+        } else
+            trim(real_[seat], seq);
         auto& done = done_real_[seat];
         while (!done.empty() && *done.begin() + 2 * kKept < seq) done.erase(done.begin()); // (twice as long: trim_made asks)
     }
@@ -1004,6 +1097,13 @@ private:
     uint64_t forgotten_ = 0;                          // (made packets of runs left behind, not compared)
     std::function<void(const std::string&, uint64_t)> problem_;
     std::function<uint64_t()> frame_now_;
+    std::function<bool(uint64_t)> may_guess_; // (set_may_guess)
+    std::condition_variable came_;           // (a spoken seat's real node come: patch's wait)
+    static constexpr int kSpokenWaitMs = 2000; // (its machine silent this long: guessed after all)
+    uint64_t spoken_waits_ = 0, spoken_waits_out_ = 0;
+    std::map<std::size_t, uint64_t> spoken_used_; // (each spoken seat's newest real packet number taken in: trim_real)
+    std::set<std::size_t> silent_; // (spoken seats whose wait ran out: not waited for again until one of theirs comes)
+    double spoken_wait_s_ = 0;
     std::function<std::optional<uint32_t>(std::size_t, uint64_t)> buttons_; // (set_buttons)
     uint64_t back_to_ = ~0ull, backs_ = 0, patched_ = 0, replaced_ = 0;
     uint64_t repaired_ = 0; // (compared by count: numbered apart)

@@ -143,5 +143,7 @@ foreach ($r in $running) {
     $notes = (Select-String -Path $file -Pattern 'shadow from|handed back|first failure|heavy frames|no shadow state|too late' |
               Select-Object -First 4 | ForEach-Object { $_.Line -replace '^board \d+: ', '' }) -join ' / '
     '{0,-16} {1,4}s  board {2}: {3} of {4} frames the same, {5}.  {6}' -f $name, $secs, $stay, $same, $both, $verdict, $notes
+    $faults = @(& "$PSScriptRoot/faults-check.ps1" -Files $file -Name $name) # (tools/faults.hpp)
+    if ($faults.Count) { $faults; $failed++ }
 }
 if ($failed) { "$failed run(s) not the same"; exit 1 }

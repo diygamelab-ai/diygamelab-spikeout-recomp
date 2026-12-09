@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -29,6 +31,20 @@ constexpr std::array<const char*, kActions> kActionNames = {"Coin", "Start", "Up
 constexpr std::array<const char*, kActions> kActionKeys = {"coin", "start", "up", "down", "left",
                                                            "right", "beat", "charge", "jump", "shift"};
 
+// The window's own keys (not the arcade's), the same for every player: a key each and a pad button each (issue 44).
+// The menu's are Esc (always: never lost) and Settings::pad_menu_button.
+enum class Hotkey { Save, Load, Screenshot, Count };
+constexpr std::size_t kHotkeys = static_cast<std::size_t>(Hotkey::Count);
+constexpr std::array<const char*, kHotkeys> kHotkeyNames = {"Save state", "Load state", "Screenshot"};
+constexpr std::array<const char*, kHotkeys> kHotkeyKeys = {"save", "load", "screenshot"};
+constexpr std::array<int, kHotkeys> kDefaultHotkeys = {SDL_SCANCODE_F9, SDL_SCANCODE_F10, SDL_SCANCODE_F12};
+// Keys the window keeps for itself: Esc (the menu), F1 / F2 (the arcade's service and test buttons), F5-F8 (the
+// board shown, several cabinets in one window)
+constexpr bool reserved_key(int scancode) {
+    return scancode == SDL_SCANCODE_ESCAPE || scancode == SDL_SCANCODE_F1 || scancode == SDL_SCANCODE_F2 ||
+           (scancode >= SDL_SCANCODE_F5 && scancode <= SDL_SCANCODE_F8);
+}
+
 // A pad input an action is set to, as one number: 0 none, 1 + an SDL gamepad
 // button, or kPadAxis + an axis * 2 (+ 1: its positive half; a trigger's only half).
 constexpr int kPadAxis = 1000;
@@ -44,6 +60,23 @@ constexpr bool valid_pad_input(int code) {
     return (code >= 0 && code <= SDL_GAMEPAD_BUTTON_COUNT) || (code >= kPadAxis && code < kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2);
 }
 
+constexpr bool menu_navigation_button(SDL_GamepadButton button) {
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+    case SDL_GAMEPAD_BUTTON_EAST:
+    case SDL_GAMEPAD_BUTTON_NORTH:
+    case SDL_GAMEPAD_BUTTON_BACK:
+    case SDL_GAMEPAD_BUTTON_START:
+    case SDL_GAMEPAD_BUTTON_GUIDE:
+    case SDL_GAMEPAD_BUTTON_TOUCHPAD:
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return true;
+    default: return false;
+    }
+}
+
 struct Settings {
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
@@ -52,6 +85,9 @@ struct Settings {
     int picture_shape = 0;
     int antialiasing = 1;  // drawn this many times larger each way and averaged down (1: off)
     bool quads = true;     // quads drawn whole (on by default: the owner's choice, 2026-11-05)
+    // Widescreen: the game's HUD (energy, score, credits, the other players, the radar) moved out to the corners of a
+    // 16:9 picture (the owner's choice for issue 44: at most 16:9's, 21:9 too; off: as on the arcade's screen)
+    bool hud_corners = false;
     bool gpu_3d = true;    // the 3D on the GPU (else in software)
     bool fullscreen = false;
     // The window as it was last left (not fullscreen): its size and place (0 x 0: the first start's, centred; the place
@@ -86,6 +122,13 @@ struct Settings {
     std::array<int, 5> layers_softness{0, 25, 100, 100, 100};
     // Sound, in percent: overall (0-100), and the effects and music (0-200) under it
     int volume = 100, sound_volume = 100, music_volume = 100;
+    bool voice_chat = false;
+    int voice_volume = 250; // actual gain 0-500%; displayed 0-200% (100% = 2.5x)
+    bool voice_toggle = false; // mode only; the active microphone state is never saved
+    std::array<int, 9> bot_keys{SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0, SDL_SCANCODE_5};
+    std::array<int, 9> bot_buttons{};
+    int voice_key = SDL_SCANCODE_B;
+    int voice_button = pad_button(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
     std::string player_name;
     // The ROM set: its zip (spikeofe.zip) or the folder of its files, in UTF-8 (empty: not chosen yet; chosen at the
@@ -102,10 +145,62 @@ struct Settings {
     }};
     // Their pads' buttons (pad_input codes, 0: none; the left stick also moves unless an action has one of its axes)
     std::array<std::array<int, kActions>, 2> pad_buttons{{kDefaultPad, kDefaultPad}};
+    // One more pad button that opens and closes the menu, on any player's pad (a pad_button code; 0: none, only the
+    // usual ways). Never a menu navigation button nor one of any player's actions.
+    int pad_menu_button = 0;
+    // The hotkeys (Hotkey): their keys (SDL scancodes) and pad buttons (pad_button codes, any player's pad); 0: none
+    std::array<int, kHotkeys> hotkey_keys = kDefaultHotkeys;
+    std::array<int, kHotkeys> hotkey_pads{};
     // Which pad each player has (SDL's GUID as text; empty or not connected: the first connected not taken)
     std::array<std::string, 2> pads;
     static Settings defaults() { return {}; }
 };
+
+// Whether a pad input is one of any player's actions (every player, so more players on one computer later are covered
+// by pad_buttons alone)
+inline bool pad_input_used(const Settings& s, int code) {
+    for (const auto& actions : s.pad_buttons)
+        if (std::find(actions.begin(), actions.end(), code) != actions.end()) return true;
+    return false;
+}
+
+// Whether a pad button is a hotkey's (`except`: that one's left out, the one being set)
+inline bool pad_hotkey_used(const Settings& s, int code, std::size_t except = kHotkeys) {
+    for (std::size_t h = 0; h < kHotkeys; ++h)
+        if (h != except && s.hotkey_pads[h] == code) return true;
+    return false;
+}
+
+// Whether a pad button can open the menu: a button (not a stick), not used to move in the menu, nobody's action, no
+// hotkey's
+inline bool menu_button_allowed(const Settings& s, int code) {
+    return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT &&
+           !menu_navigation_button(static_cast<SDL_GamepadButton>(code - 1)) && !pad_input_used(s, code) &&
+           !pad_hotkey_used(s, code);
+}
+
+// Whether a pad button can be hotkey `h`'s: a button, not one that opens the menu (Guide, the touchpad, the menu
+// button), nobody's action, no other hotkey's
+inline bool hotkey_pad_allowed(const Settings& s, std::size_t h, int code) {
+    return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT && code != pad_button(SDL_GAMEPAD_BUTTON_GUIDE) &&
+           code != pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD) && code != s.pad_menu_button && !pad_input_used(s, code) &&
+           !pad_hotkey_used(s, code, h);
+}
+
+// Whether a key is a hotkey's (`except` left out)
+inline bool key_hotkey_used(const Settings& s, int scancode, std::size_t except = kHotkeys) {
+    for (std::size_t h = 0; h < kHotkeys; ++h)
+        if (h != except && s.hotkey_keys[h] == scancode) return true;
+    return false;
+}
+
+// Whether a key can be hotkey `h`'s: not one the window keeps, nobody's action, no other hotkey's
+inline bool hotkey_key_allowed(const Settings& s, std::size_t h, int scancode) {
+    if (scancode <= 0 || scancode >= SDL_SCANCODE_COUNT || reserved_key(scancode) || key_hotkey_used(s, scancode, h)) return false;
+    for (const auto& actions : s.keys)
+        if (std::find(actions.begin(), actions.end(), scancode) != actions.end()) return false;
+    return true;
+}
 
 // A player's name as the others see it (the owner's choice): up to
 // kNameLength of kNameLetters, lower case made upper, anything else left
@@ -124,12 +219,7 @@ inline std::string clean_name(const std::string& name) {
     return out.substr(first, out.find_last_not_of(' ') - first + 1);
 }
 
-// The data folder, ending in a separator.
-inline std::string data_folder() {
-    if (const char* base = SDL_GetBasePath()) {
-        const std::string here = base;
-        if (std::ifstream(here + "portable.txt")) return here;
-    }
+inline std::string user_data_folder() {
     std::string path;
     if (char* pref = SDL_GetPrefPath("spikeout-recomp", "Spikeout")) {
         path = pref;
@@ -138,7 +228,16 @@ inline std::string data_folder() {
     return path;
 }
 
-inline Settings load_settings(const std::string& path) {
+// The data folder, ending in a separator.
+inline std::string data_folder() {
+    if (const char* base = SDL_GetBasePath()) {
+        const std::string here = base;
+        if (std::ifstream(std::filesystem::u8path(here + "portable.txt"))) return here;
+    }
+    return user_data_folder();
+}
+
+inline Settings load_settings(const std::filesystem::path& path) {
     Settings s;
     std::ifstream in(path);
     std::map<std::string, std::string> v;
@@ -163,6 +262,7 @@ inline Settings load_settings(const std::string& path) {
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
     get_bool("quads", s.quads);
+    get_bool("hud_corners", s.hud_corners);
     get_bool("smooth_motion", s.smooth_motion);
     get_bool("gpu_3d", s.gpu_3d);
     get_bool("fullscreen", s.fullscreen);
@@ -190,6 +290,23 @@ inline Settings load_settings(const std::string& path) {
     get("volume", s.volume, 0, 100);
     get("sound_volume", s.sound_volume, 0, 200);
     get("music_volume", s.music_volume, 0, 200);
+    get_bool("voice_chat", s.voice_chat);
+    get_bool("voice_toggle", s.voice_toggle);
+    get("voice_volume", s.voice_volume, 0, 500);
+    for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
+        get(("bot_key_" + std::to_string(i)).c_str(), s.bot_keys[i], 0, SDL_SCANCODE_COUNT - 1);
+        get(("bot_button_" + std::to_string(i)).c_str(), s.bot_buttons[i], 0, SDL_GAMEPAD_BUTTON_COUNT);
+    }
+    get("voice_key", s.voice_key, 0, SDL_SCANCODE_COUNT - 1);
+    // Older releases saved their F4 default without a binding revision.
+    // Migrate it once; an explicit F4 chosen after this upgrade remains valid.
+    if (!v.count("voice_key_revision") && s.voice_key == SDL_SCANCODE_F4) s.voice_key = SDL_SCANCODE_B;
+    if (auto it = v.find("voice_button"); it != v.end()) {
+        const auto& text = it->second;
+        int code = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
+        if (error == std::errc{} && end == text.data() + text.size() && valid_pad_input(code)) s.voice_button = code;
+    }
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a)
             get(("p" + std::to_string(p + 1) + "_" + kActionKeys[a]).c_str(), s.keys[p][a], 0, SDL_SCANCODE_COUNT - 1);
@@ -202,17 +319,38 @@ inline Settings load_settings(const std::string& path) {
                 if (valid_pad_input(code)) s.pad_buttons[p][a] = code;
             }
     }
+    if (auto it = v.find("pad_menu_button"); it != v.end()) {
+        const auto& text = it->second;
+        char* end = nullptr;
+        const long code = std::strtol(text.c_str(), &end, 10);
+        if (end != text.c_str() && *end == '\0' && code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT &&
+            menu_button_allowed(s, static_cast<int>(code)))
+            s.pad_menu_button = static_cast<int>(code);
+    }
+    // (each hotkey checked against the actions and the hotkeys before it: one taken, as by an old file's action on
+    // F9, has none)
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        get(("hotkey_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_keys[h], 0, SDL_SCANCODE_COUNT - 1);
+        get(("hotkey_pad_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_pads[h], 0, SDL_GAMEPAD_BUTTON_COUNT);
+    }
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        const int key = std::exchange(s.hotkey_keys[h], 0), pad = std::exchange(s.hotkey_pads[h], 0);
+        if (hotkey_key_allowed(s, h, key)) s.hotkey_keys[h] = key;
+        if (hotkey_pad_allowed(s, h, pad)) s.hotkey_pads[h] = pad;
+    }
     return s;
 }
 
 // The settings as settings.ini has them
 inline std::string settings_text(const Settings& s) {
+    const auto defaults = Settings::defaults();
     std::ostringstream o;
     o << "# Spikeout recomp settings (the in-game menu writes this file)\n";
     o << "render_scale = " << s.render_scale << "\n";
     o << "picture_shape = " << s.picture_shape << "\n";
     o << "antialiasing = " << s.antialiasing << "\n";
     o << "quads = " << (s.quads ? 1 : 0) << "\n";
+    o << "hud_corners = " << (s.hud_corners ? 1 : 0) << "\n";
     o << "smooth_motion = " << (s.smooth_motion ? 1 : 0) << "\n";
     o << "gpu_3d = " << (s.gpu_3d ? 1 : 0) << "\n";
     o << "fullscreen = " << (s.fullscreen ? 1 : 0) << "\n";
@@ -240,6 +378,16 @@ inline std::string settings_text(const Settings& s) {
     o << "volume = " << s.volume << "\n";
     o << "sound_volume = " << s.sound_volume << "\n";
     o << "music_volume = " << s.music_volume << "\n";
+    o << "voice_chat = " << (s.voice_chat ? 1 : 0) << "\n";
+    o << "voice_volume = " << s.voice_volume << "\n";
+    o << "voice_toggle = " << (s.voice_toggle ? 1 : 0) << "\n";
+    for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
+        if (s.bot_keys[i] != defaults.bot_keys[i]) o << "bot_key_" << i << " = " << s.bot_keys[i] << "\n";
+        if (s.bot_buttons[i]) o << "bot_button_" << i << " = " << s.bot_buttons[i] << "\n";
+    }
+    o << "voice_key = " << s.voice_key << "\n";
+    o << "voice_key_revision = 1\n";
+    o << "voice_button = " << s.voice_button << "\n";
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a) o << "p" << p + 1 << "_" << kActionKeys[a] << " = " << s.keys[p][a] << "\n";
     for (std::size_t p = 0; p < 2; ++p) {
@@ -247,10 +395,15 @@ inline std::string settings_text(const Settings& s) {
         for (std::size_t a = 0; a < kActions; ++a)
             o << "p" << p + 1 << "_pad_" << kActionKeys[a] << " = " << s.pad_buttons[p][a] << "\n";
     }
+    if (s.pad_menu_button) o << "pad_menu_button = " << s.pad_menu_button << "\n";
+    for (std::size_t h = 0; h < kHotkeys; ++h) {
+        o << "hotkey_" << kHotkeyKeys[h] << " = " << s.hotkey_keys[h] << "\n";
+        o << "hotkey_pad_" << kHotkeyKeys[h] << " = " << s.hotkey_pads[h] << "\n";
+    }
     return o.str();
 }
 
-inline bool save_settings(const std::string& path, const Settings& s) {
+inline bool save_settings(const std::filesystem::path& path, const Settings& s) {
     std::ofstream out(path, std::ios::trunc);
     out << settings_text(s);
     return static_cast<bool>(out);

@@ -37,6 +37,7 @@
 #pragma once
 
 #include "net/stun.hpp"
+#include "net/voice_room_link.hpp"
 #include "net/udp.hpp"
 
 #include <array>
@@ -55,7 +56,7 @@
 namespace net {
 
 constexpr uint16_t kDiscoveryPort = 47326;
-constexpr uint8_t kProtocol = 12; // (12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
+constexpr uint8_t kProtocol = 15; // (15: the Widescreen HUD's marks in the states (a joiner's state another build's shape; 13 on main, 15 once merged with 13-14); 14: every input and reliable datagram carries the sender's clock and the newest of the other's with its arrival (one-way delays: the pace kept in step with the line, net/pace.hpp); 13: a seat taken from a frame its catching-up player won't reach moved later or cancelled (kPostpone, kRetaken), the room never waiting for it; 12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
 constexpr std::size_t kMaxSeats = 4;
 constexpr std::chrono::milliseconds kDropAfter{3000};
 // A player in a game going on, heard nothing from for this long, is let go (its cabinet idle from the furthest of
@@ -75,6 +76,8 @@ constexpr uint64_t kWatchLag = 120;     // frames a spectator runs behind the fu
 
 using InputBytes = std::array<uint8_t, 4>; // bank 0, bank 1, controls, controls 2 (as tools::Recording::Inputs)
 
+struct RoomPlayer { uint8_t seat = 0; std::string name, diy_version; bool voice_capable = false; };
+
 // A game being offered, as discovery finds it.
 struct GameInfo {
     uint64_t session = 0;
@@ -87,6 +90,9 @@ struct GameInfo {
     uint8_t watchers = 0; // spectators (up to kMaxWatchers)
     uint8_t stage = 0, area = 0; // the game's stage and area as the host's game has them (0 not playing; Session::set_stage)
     uint8_t difficulty = 0; // the room's arcade difficulty + 1 (1 easiest - 5 hardest; 0 not known: an older build's)
+    std::string diy_version;
+    bool voice_only = false;
+    std::vector<RoomPlayer> roster;
 };
 
 // Listens for games on the networks this machine is on.
@@ -127,6 +133,8 @@ struct StartInfo {
     bool internet = false;
 };
 
+struct TestLine; // (net/test_line.hpp)
+
 class Session {
 public:
     struct Callbacks {
@@ -150,6 +158,8 @@ public:
         std::function<void(const StartInfo&)> resync;
         // Seat `seat` is a player's from `frame` on (a cabinet taken).
         std::function<void(uint8_t seat, uint64_t frame)> taken;
+        // (a seat's take cancelled before its frame (kRetaken to 0): open, its player watching, as before it asked)
+        std::function<void(uint8_t seat)> untaken;
         // One board a PC: seat `seat` wants our own board's state at the end of `frame` (send_board), for its shadow
         // of it; and a seat's board's state, as we asked (want_board).
         std::function<void(uint8_t seat, uint64_t frame)> board_wanted;
@@ -175,11 +185,23 @@ public:
 
     explicit Session(Callbacks callbacks, uint64_t build);
     ~Session();
+    // Tests (tools/netbench.cpp): this session's own simulated line (src/net/test_line.hpp), in place of the
+    // environment's; before host() or join().
+    void set_test_line(const TestLine& line);
 
     // Offer a game of `seats` cabinets (2-4) as `name`; the host is seat 0.
-    bool host(const std::string& name, uint8_t seats);
+    bool host(const std::string& name, uint8_t seats, bool voice_only = false);
+    void set_diy_version(const std::string& version, bool voice_capable = true);
+    std::string diy_version() const;
+    bool voice_only() const;
+    std::string join_refusal() const;
+    std::vector<RoomPlayer> room_players() const;
     // Join a game discovery (or the lobby) found, as `name`.
-    bool join(const GameInfo& game, const std::string& name);
+    // A Bot joining during play needs a cabinet that has never been used.
+    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3 };
+    bool join(const GameInfo& game, const std::string& name, JoinMode mode = JoinMode::any);
+    bool fresh_cabinet(uint8_t seat) const;
+    Address host_address() const;
     // Watch it instead (a spectator: docs/netplay.md, "Spectators"): every board's inputs from the room's host, each
     // frame's given out kWatchLag frames after they're all in; no seat, nothing sent the players wait for. The start
     // (and, the game in progress, every board's state) come as a late joiner's; StartInfo::my_seat is 0xFF.
@@ -298,6 +320,32 @@ public:
     void want_backup(uint8_t seat);
     // One board a PC's check: our own board's part of its link packet `seq` (packed: tools::NodeCheck) to every
     // other player, reliably, so that a machine making our board's packets (side runs) can compare its own with them.
+    // Voice is low priority and lossy. A full queue drops its oldest audio.
+    static constexpr std::size_t kVoiceBytes = 240;
+    struct VoicePacket {
+        uint8_t seat;
+        std::vector<uint8_t> data;
+    };
+    void set_player_ticket(const std::string& ticket);
+    std::array<std::string, kMaxSeats> player_tickets() const;
+    // Supply the seats and control link for a voice-only Session owned by Arcade Link.
+    using VoiceControlSend = std::function<void(uint8_t, std::span<const uint8_t>)>;
+    void update_voice_link(const VoiceRoomLink& link, const VoiceControlSend& send);
+    bool set_voice_enabled(bool enabled);
+    // Voice media uses a separate socket and a TURN allocation supplied by
+    // DIY Game Lab. Without one, voice remains unavailable.
+    bool configure_voice_relay(const std::vector<Address>& servers, const std::string& username,
+                               const std::string& password);
+    void clear_voice_relay();
+    bool voice_relay_ready() const;
+    // A room admission secret is sent only as small control data to players
+    // already connected to this game. A member login is still required.
+    void set_voice_room_secret(const std::string& secret);
+    std::string voice_room_secret() const;
+    bool send_voice(std::span<const uint8_t> opus);
+    std::vector<VoicePacket> receive_voice();
+    std::array<bool, kMaxSeats> voice_peers() const;
+
     void send_node(uint64_t seq, std::vector<uint8_t> node);
     // Tests: our own inputs sent to the others `frames` frames' time (1/60 s each) after they're set, as a slow
     // network's (the others, with rollback, run on on guesses meanwhile).
@@ -318,14 +366,26 @@ public:
     uint64_t seat_from() const;
     // Joined in progress: our cabinet asked for, the authority's answer not here yet.
     bool seat_pending() const;
+    // Our cabinet ours from seat_from(), which we won't reach before the room does (catching up slower than measured):
+    // asked of the authority (kPostpone) to move it to `at` (a new meeting, as take_seat's, with `frame` and `rate`), or,
+    // `at` 0 (not gaining on the room), not to hand it over after all: watching then, the seat kept, taken again by the
+    // usual rules (take_cancelled says so, once). Too near for the room (kPostponeLead): refused, ours from there as
+    // before. Our own inputs from seat_from() are held back until the answer. False: not asked (none to move, or one
+    // asked already).
+    bool postpone_seat(uint64_t at, uint64_t frame, double rate);
+    bool postpone_pending() const;
+    bool take_cancelled();
     // Seat `seat`'s inputs are in up to (not including) this frame.
     uint64_t inputs_known(uint8_t seat) const;
     // Whether this machine makes seat `seat`'s inputs of `frame` itself (its own; an empty cabinet's, as the
     // authority): never guessed (rollback's lazy snapshots don't wait for them).
     bool fills_inputs(uint8_t seat, uint64_t frame) const;
     // Every input from `frame` on, again through Callbacks::input (a
-    // machine running on from a state, its table made afresh).
-    void feed_inputs(uint64_t frame);
+    // machine running on from a state, its table made afresh). `first`, if given, runs before them under the same
+    // lock as the inputs coming in: the table cleared there, no input that comes meanwhile set before the older ones
+    // (a table starts at the first frame set: one come between a clear and the feed left every frame before it out for
+    // good, and the board waited for ever, net-cases -Players 4 g22e, 2026-12-03).
+    void feed_inputs(uint64_t frame, const std::function<void()>& first = {});
     bool running() const { return started_; }
     // Our cabinet ours: from the start, or (joined in progress) once taken.
     bool seated() const;
@@ -420,6 +480,8 @@ public:
             gone,    // its player dropped (or left: `left`); the character stands idle
         };
         State state = State::none;
+        std::string diy_version;
+        bool voice_capable = false;
         std::string name; // the player's (gone: the one who was)
         std::string country; // theirs, two lower-case letters ("" unknown)
         bool left = false; // gone after saying goodbye

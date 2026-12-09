@@ -336,3 +336,22 @@ TEST_CASE("self-spoken: the machines' hash leaves out only a node out of the tea
     ram[ss::kCopies + ss::kCopyBytes + 0x100 + 0x30] ^= 0xFF;                 // (node 0's record: in the team, counted)
     CHECK(ss::net_hash(ram) != out);
 }
+
+TEST_CASE("self-spoken: a node joining back that only it has taken is still out to the others") {
+    namespace ss = tools::self_spoken;
+    std::vector<uint8_t> ram(0x800000, 0);
+    const std::span<const uint8_t> view(ram);
+    ram[ss::kNodeCount] = 4;
+    put32(ram, ss::kSyncFlag, 0xF0000001), put32(ram, ss::kTeamMask, 0); // (in play: every node in sync)
+    CHECK(!ss::out_to_others(view, 2));
+    put32(ram, ss::kSyncFlag, 0), put32(ram, ss::kTeamMask, 0);          // (its game over: out to everyone)
+    CHECK(ss::out_to_others(view, 2));
+    CHECK(ss::out_of_team(view, 2));
+    put32(ram, ss::kSyncFlag, 0x20000002);                               // (its continue: its own sync bit alone, net-cases g28o)
+    CHECK(!ss::out_of_team(view, 2));                                    // (in, as its own board has it)
+    CHECK(ss::out_to_others(view, 2));                                   // (out, as the others have it)
+    put32(ram, ss::kSyncFlag, 0), put32(ram, ss::kTeamMask, 0xF0000000); // (the team taking it back: in)
+    CHECK(!ss::out_to_others(view, 2));
+    ram[ss::kNodeCount] = 1, put32(ram, ss::kTeamMask, 0), put32(ram, ss::kSyncFlag, 0x80000000); // (alone: as out_of_team)
+    CHECK(!ss::out_to_others(view, 0));
+}

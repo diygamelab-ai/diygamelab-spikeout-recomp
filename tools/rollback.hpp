@@ -12,6 +12,7 @@
 // going back, the board then going on from its own snapshot (throw Rewound, caught where it runs: resume_block).
 #pragma once
 
+#include "faults.hpp"
 #include "input_table.hpp"
 #include "runtime/memory_free.hpp"
 #include "runtime/netboard.hpp"
@@ -174,10 +175,12 @@ public:
     // One board a PC: a board on side runs (made by another's module, its main board idle) is no part of its own: its
     // network board is in the staying board's walk; its thread asks rewound_to() as it takes its turns. Made whole
     // again (a shadow), a part from its next frame on (its history from there). Called where that board's thread is
-    // (no meeting under way).
+    // (no meeting under way), with parts_lock() held: with the board's own change (its state loaded, or handed back)
+    // under the same hold, as one step to the staying board's walk.
     void set_active(std::size_t board, bool on, uint64_t frame = 0) {
         Part& p = parts_[board];
         if (p.active == on) return;
+        p.back_to = 0; // (a going back meant for it on side runs: not for its new history)
         p.active = on, p.fresh = on, p.since = on ? frame : 0; // (made whole: a part once it has saved a frame)
         p.snaps = std::make_unique<m3::Snapshots>(depth_ + 1);
         if (!std::getenv("ROLLBACK_EVERY_FRAME")) p.snaps->set_sparse(kDense, kEvery);
@@ -185,6 +188,12 @@ public:
         p.pins_seen = 0; // (its new history takes them all again)
     }
     bool active(std::size_t board) const { return parts_[board].active; }
+    // Who owns a board on side runs' network board: the staying board's walk (it saves and puts it back with its own)
+    // or, once made whole, the board itself. Held by the walk while it reads active() and walks the others' network
+    // boards, and by a board's switch (its state loaded and set_active, or handed back and set_active) around both:
+    // else the walk put back a network board's packet lists while its own thread loaded them (heap damaged, 2026-12-03,
+    // found with ThreadSanitizer).
+    std::mutex& parts_lock() { return parts_lock_; }
     // A board's state as it saved it at kept frame `frame` (m3::Snapshots::state_at), read out; from that board's own
     // thread (its saves are). False: not a part (on side runs), or that frame not kept. (Every kAlways-th frame is saved
     // and never thinned out within the window: a joiner's seat frame is one, tools::net_frame::JoinBases)
@@ -295,10 +304,12 @@ public:
         const uint64_t frame = first->saved;
         for (std::size_t b = 0; b < parts_.size(); ++b)
             if (const Part& p = parts_[b]; p.active && !p.fresh && p.saved != frame) {
-                if (!mismatched_) // (once a stretch of them: every meeting else)
+                if (!mismatched_) { // (once a stretch of them: every meeting else)
                     std::fprintf(stderr, "rollback: the boards saved different frames (board %zu %llu, board %zu %llu)\n",
                                  static_cast<std::size_t>(first - parts_.data()), (unsigned long long)frame, b,
                                  (unsigned long long)p.saved);
+                    tools::faults::note("rollback: the boards saved different frames");
+                }
                 mismatched_ = true;
                 return 0;
             }
@@ -320,14 +331,30 @@ public:
         // its frame of a count in this board's frame before, reading that frame's buttons then: the frame before the
         // wrong one already holds the wrong guess (2026-11-08, gamerun --rollback-sim 10: the frame run again the
         // same as the first time, out of step for good))
+        // (not for a late shadow's state alone (InputTable::run_again_from, exact): its frame is the one to go back to, kept
+        // and pinned for it, and no guess is wrong. With the frame before it, rarely kept (lazy snapshots), the nearest kept
+        // before that was often past the window: "too far back to go", the shadow never loaded, out of step, the board
+        // stopping later on a frame not kept (net-cases' one-board cases, every round; found 2026-12-04))
         const bool making = std::any_of(parts_.begin(), parts_.end(), [](const Part& p) { return !p.active; });
-        const uint64_t back = first->snaps->kept_at_or_before(wrong - 1 - (making && wrong > 2 ? 1 : 0));
+        const bool exact = wrong == table_.wrong_from() && table_.again_only();
+        const uint64_t back = first->snaps->kept_at_or_before(wrong - 1 - (making && !exact && wrong > 2 ? 1 : 0));
         if (back == ~0ull || !cuts_.count(back)) {
             std::fprintf(stderr, "rollback: frame %llu guessed wrong, too far back to go (at %llu)\n", (unsigned long long)wrong,
                          (unsigned long long)frame);
+            describe(stderr, back, static_cast<std::size_t>(first - parts_.data()));
+            tools::faults::note("rollback: frame " + std::to_string(wrong) + " guessed wrong, too far back to go (at " +
+                                std::to_string(frame) + ")");
             table_.take_wrong();
             return 0;
         }
+        for (const Part& p : parts_) // (every part restored must have it: said with each one's history, then thrown below)
+            if (p.active && !p.fresh && !p.snaps->has(back)) {
+                std::fprintf(stderr, "rollback: going back to frame %llu (wrong from %llu, at %llu): a board hasn't kept it\n",
+                             (unsigned long long)back, (unsigned long long)wrong, (unsigned long long)frame);
+                describe(stderr, back, static_cast<std::size_t>(first - parts_.data()));
+                tools::faults::note("rollback: going back to frame " + std::to_string(back) + ": a board hasn't kept it");
+                break;
+            }
         { // (its own rule checked: never back past a switch (pin) already passed (a board made whole or put on side runs
           // there has nothing kept before it: restored, the process crashed, 2026-11-27). Said, with both frames, and not
           // gone back: as "too far back to go", this machine out of step at worst, which the hash checks find and the host's
@@ -336,11 +363,14 @@ public:
             // a frame is pinned too just to be kept for a shadow's state coming late, gone back past freely)
             bool past = false;
             for (std::size_t b = 0; b < parts_.size() && !past; ++b)
-                if (parts_[b].active && parts_[b].since && back < parts_[b].since) {
+                // (at its switch frame too: made whole there, its first save is the frame after; restored to it, the board
+                // failed on a frame not kept, 2026-12-04)
+                if (parts_[b].active && parts_[b].since && back <= parts_[b].since) {
                     std::fprintf(stderr, "rollback: going back to frame %llu, past board %zu's switch at frame %llu (wrong from %llu, "
                                          "at %llu): a guess before the switch wasn't settled; not gone back\n",
                                  (unsigned long long)back, b, (unsigned long long)parts_[b].since, (unsigned long long)wrong,
                                  (unsigned long long)frame);
+                    tools::faults::note("rollback: going back past a board's switch");
                     past = true;
                 }
             if (past) {
@@ -386,8 +416,11 @@ public:
         table_.forget_guesses_after(back); // (and the wrong guesses after `back`: one before it, found meanwhile, kept)
         ++backs_;
         back_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (std::getenv("ROLLBACK_LOG")) std::printf("rollback: at frame %llu, wrong from %llu: back to %llu\n", (unsigned long long)frame,
-                                                    (unsigned long long)wrong, (unsigned long long)back);
+        if (std::getenv("ROLLBACK_LOG")) { // (the wall clock's seconds within the hour, as GAMERUN_NET_TIMES's lines)
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            std::printf("rollback: at frame %llu, wrong from %llu: back to %llu [at %.3f s]\n", (unsigned long long)frame,
+                        (unsigned long long)wrong, (unsigned long long)back, static_cast<double>(ms % 3600000) / 1000.0);
+        }
         return back;
     }
     // A board leaving the meeting: true once after going back.
@@ -442,6 +475,20 @@ public:
     }
 
 private:
+    // (a going back that can't be: each part's history and the ring's cuts around `back`, to find why)
+    void describe(std::FILE* out, uint64_t back, std::size_t first) const {
+        for (std::size_t b = 0; b < parts_.size(); ++b) {
+            const Part& p = parts_[b];
+            std::string kept;
+            if (p.snaps)
+                for (uint64_t f : p.snaps->kept_frames()) kept += " " + std::to_string(f);
+            std::fprintf(out, "  board %zu%s: active %d fresh %d since %llu saved %llu, kept:%s\n", b, b == first ? " (first)" : "",
+                         p.active, p.fresh, (unsigned long long)p.since, (unsigned long long)p.saved, kept.c_str());
+        }
+        std::string cuts;
+        for (const auto& c : cuts_) cuts += " " + std::to_string(c.first);
+        std::fprintf(out, "  the ring's cuts:%s (back %llu)\n", cuts.c_str(), (unsigned long long)back);
+    }
     struct Part {
         std::function<void(m3::State&)> walk;
         std::unique_ptr<m3::Snapshots> snaps;
@@ -463,6 +510,7 @@ private:
     std::vector<Part> parts_;
     std::map<uint64_t, std::vector<uint8_t>> cuts_; // the ring's part, by frame
     std::mutex pins_lock_;
+    std::mutex parts_lock_; // (parts_lock())
     std::vector<uint64_t> pins_; // (pin: every one asked, in order)
     bool mismatched_ = false;    // (between: the boards' saved frames differed at the last meeting)
     std::mutex decide_lock_;     // (wants)

@@ -1,5 +1,6 @@
 // Direct connect's room and link (direct.hpp; docs/direct-connect.md).
 #include "net/direct.hpp"
+#include "net/room_access.hpp"
 #include "net/stun.hpp"
 
 #include <algorithm>
@@ -23,21 +24,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <timeapi.h>
 #endif
 
 namespace net {
 
-namespace {
-// The system's timer at 1 ms while a room is open (Windows' default step, 15.6 ms, would hold a datagram sent again,
-// or a test's held one, that long): the room's network thread waits in steps of a millisecond.
-struct FineTimer {
-#ifdef _WIN32
-    FineTimer() { timeBeginPeriod(1); }
-    ~FineTimer() { timeEndPeriod(1); }
-#endif
-};
-} // namespace
+// (FineTimer, net/udp.hpp: the system's timer at 1 ms while a room is open; Windows' default step, 15.6 ms, would hold a
+// datagram sent again, or a test's held one, that long)
 
 namespace {
 
@@ -59,7 +51,12 @@ enum Kind : uint8_t {
     kBye,        // leaving
     kBeacon,     // host -> every network it is on (kDirectDiscoveryPort): build, room, name, seats, taken, started, port
     kPunch,      // host -> a joiner's addresses (the lobby's): only to open the host's router to them
+    kVoiceControl = 240, // optional extension, never holds up the arcade link
 };
+
+// Optional HELLO suffix. Legacy peers ignore extra bytes after the candidate list.
+constexpr uint32_t kVoiceCapability = 0x33564944; // DIV3: Arcade Link voice
+constexpr uint32_t kExpectedRoom = 0x4D4F4F52; // ROOM: a specific instance of a room
 
 constexpr std::size_t kPiece = 1200;                         // a segment's piece (a datagram's safe size)
 constexpr auto kInGameLimit = std::chrono::seconds(10);      // a player waited for this long is gone
@@ -150,7 +147,11 @@ struct DirectRoom::Impl {
     mutable std::mutex lock; // everything below
     std::condition_variable changed;
     bool hosting = false;
+    bool voice_capable = false;
+    bool voice_only = false;
+    std::vector<VoiceRoomLink::Control> voice_control;
     uint64_t session = 0;
+    uint64_t expected_room = 0;
     uint8_t seats = 0, my_seat = 0xFF;
     bool started = false, stopped = false;
     bool want_ready = false; // (this player's Ready, sent with its measures until the start)
@@ -173,6 +174,7 @@ struct DirectRoom::Impl {
     Clock::time_point epoch = Clock::now();
 
     struct Peer {
+        bool voice_capable = false;
         bool present = false, ready = false;
         std::string name;
         std::vector<Address> candidates; // where it may be reached
@@ -289,6 +291,10 @@ struct DirectRoom::Impl {
                 w.u32(l.one_way_ms < 0 ? kNone : static_cast<uint32_t>(l.one_way_ms * 1000));
                 w.u32(l.spread_ms < 0 ? kNone : static_cast<uint32_t>(l.spread_ms * 1000));
             }
+        if (voice_capable) {
+            w.u32(kVoiceCapability);
+            for (uint8_t s = 0; s < seats; ++s) w.u8(s == 0 || peer[s].voice_capable ? 1 : 0);
+        }
         for (uint8_t s = 1; s < seats; ++s)
             if (peer[s].present) send_peer(s, w);
     }
@@ -315,6 +321,10 @@ struct DirectRoom::Impl {
                 l.spread_ms = sp == kNone ? -1 : static_cast<float>(sp) / 1000.0f;
                 if (r.ok) peer[a].reported[b] = l;
             }
+        if (r.ok && r.end - r.p == 4 + n && r.u32() == kVoiceCapability)
+            for (uint8_t s = 0; s < n; ++s) peer[s].voice_capable = r.u8() == 1;
+        else
+            for (uint8_t s = 0; s < n; ++s) peer[s].voice_capable = false;
         if (r.ok && go && !started) {
             started = true;
             say("direct: the room has started");
@@ -348,7 +358,9 @@ struct DirectRoom::Impl {
             const uint8_t protocol = r.u8();
             const std::string name = r.str();
             std::vector<Address> cands;
-            for (uint8_t i = 0, n = r.u8(); i < n && r.ok && i < 8; ++i) cands.push_back(r.addr());
+            const uint8_t n = r.u8();
+            if (n > 8) return;
+            for (uint8_t i = 0; i < n && r.ok; ++i) cands.push_back(r.addr());
             if (!r.ok) return;
             auto refuse = [&](const std::string& why) {
                 Writer w(kRefuse);
@@ -356,6 +368,17 @@ struct DirectRoom::Impl {
                 send_raw(d.from, w.out);
             };
             if (b != build || protocol != kDirectProtocol) return refuse("that room is on another version of the game");
+            bool peer_voice_capable = false;
+            if (r.end - r.p >= 4) {
+                uint32_t tag = r.u32();
+                if (tag == kVoiceCapability) {
+                    peer_voice_capable = true;
+                    if (r.end - r.p >= 4) tag = r.u32();
+                }
+                if (tag == kExpectedRoom && (r.end - r.p != 8 || r.u64() != session))
+                    return refuse("the Arcade Link room changed");
+            }
+            if (voice_only && !peer_voice_capable) return refuse(kDiyVersionRequired);
             uint8_t seat = 0xFF;
             for (uint8_t s = 1; s < seats; ++s)
                 if (peer[s].present && peer[s].address && peer[s].address->same_place(d.from)) seat = s;
@@ -367,6 +390,7 @@ struct DirectRoom::Impl {
                 Peer& p = peer[seat];
                 p = Peer{};
                 p.present = true, p.name = name, p.candidates = cands, p.address = d.from, p.heard = Clock::now();
+                p.voice_capable = peer_voice_capable;
                 say("direct: " + name + " joined, seat " + std::to_string(seat + 1));
             }
             Writer w = head(kWelcome);
@@ -376,7 +400,9 @@ struct DirectRoom::Impl {
             return;
         }
         if (kind == kRefuse) {
-            if (hosting || my_seat != 0xFF) return;
+            if (hosting || my_seat != 0xFF ||
+                std::none_of(host_candidates.begin(), host_candidates.end(), [&](const Address& a) { return a.same_place(d.from); }))
+                return;
             ended = r.str();
             if (ended.empty()) ended = "the room said no";
             changed.notify_all();
@@ -387,10 +413,11 @@ struct DirectRoom::Impl {
             if (hosting || my_seat != 0xFF ||
                 std::none_of(host_candidates.begin(), host_candidates.end(), [&](const Address& a) { return a.same_place(d.from); }))
                 return;
+            if (expected_room && sid != expected_room) return;
             const uint8_t seat = r.u8(), n = r.u8();
             if (!r.ok || seat == 0 || seat >= n || n < 2 || n > kDirectSeats) return;
             host_address = d.from; // (the host's address that answered)
-            session = sid, my_seat = seat, seats = n;
+            session = sid, my_seat = seat, seats = n, joining = false;
             peer[0].present = true, peer[0].address = host_address, peer[0].candidates = {host_address};
             peer[0].heard = Clock::now();
             say("direct: in the room, seat " + std::to_string(seat + 1) + " of " + std::to_string(n));
@@ -408,6 +435,13 @@ struct DirectRoom::Impl {
         const uint8_t from = r.u8();
         if (!r.ok || from >= seats || from == my_seat) return;
         Peer& p = peer[from];
+        if (kind == kVoiceControl) {
+            if (!voice_capable || !p.voice_capable || !p.present || !p.mine.direct ||
+                !p.address || !p.address->same_place(d.from) || static_cast<std::size_t>(r.end - r.p) > kVoiceControlBytes) return;
+            if (voice_control.size() >= 32) voice_control.erase(voice_control.begin());
+            voice_control.push_back({from, d.from, r.rest()});
+            return;
+        }
         p.heard = Clock::now();
         if (!p.address) p.address = d.from; // (the first place it answered from)
         switch (kind) {
@@ -553,6 +587,8 @@ struct DirectRoom::Impl {
                     w.u64(build), w.u8(kDirectProtocol), w.str(my_name);
                     w.u8(static_cast<uint8_t>(std::min<std::size_t>(my_candidates.size(), 8)));
                     for (std::size_t i = 0; i < my_candidates.size() && i < 8; ++i) w.addr(my_candidates[i]);
+                    if (voice_capable) w.u32(kVoiceCapability);
+                    if (expected_room) w.u32(kExpectedRoom), w.u64(expected_room);
                     for (const Address& a : host_candidates) send_raw(a, w.out);
                 }
                 continue;
@@ -662,7 +698,9 @@ struct DirectRoom::Impl {
     }
 };
 
-DirectRoom::DirectRoom(uint64_t build, std::function<void(const std::string&)> log) : impl_(std::make_unique<Impl>()) {
+DirectRoom::DirectRoom(uint64_t build, std::function<void(const std::string&)> log, bool voice_capable)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->voice_capable = voice_capable;
     impl_->build = build;
     impl_->log = std::move(log);
 }
@@ -711,13 +749,14 @@ void DirectRoom::expect(const std::vector<Address>& addresses) {
     impl_->punches.push_back({addresses, Clock::now() + std::chrono::seconds(15)});
 }
 
-bool DirectRoom::host(const std::string& name, uint8_t seats, uint16_t port) {
+bool DirectRoom::host(const std::string& name, uint8_t seats, uint16_t port, bool voice_only) {
     Impl& m = *impl_;
     if (seats < 2 || seats > kDirectSeats) return error_ = "2 to 4 players", false;
     if (!open(port)) return false;
     std::random_device rd;
     std::lock_guard g(m.lock);
     m.session = (static_cast<uint64_t>(rd()) << 32) | rd();
+    m.voice_only = voice_only;
     m.hosting = true, m.seats = seats, m.my_seat = 0, m.my_name = name;
     m.peer[0].present = true, m.peer[0].name = name;
     m.peer[0].candidates = m.my_candidates;
@@ -725,14 +764,17 @@ bool DirectRoom::host(const std::string& name, uint8_t seats, uint16_t port) {
     return true;
 }
 
-bool DirectRoom::join(const Address& host, const std::string& name) { return join(std::vector<Address>{host}, name); }
+bool DirectRoom::join(const Address& host, const std::string& name, uint64_t expected_room) {
+    return join(std::vector<Address>{host}, name, expected_room);
+}
 
-bool DirectRoom::join(const std::vector<Address>& hosts, const std::string& name) {
+bool DirectRoom::join(const std::vector<Address>& hosts, const std::string& name, uint64_t expected_room) {
     Impl& m = *impl_;
     if (hosts.empty()) return error_ = "no address for the room", false;
     if (!open(0)) return false;
     std::lock_guard g(m.lock);
     m.host_candidates = hosts, m.host_address = hosts.front(), m.my_name = name, m.joining = true;
+    m.expected_room = expected_room;
     m.join_since = Clock::now();
     m.say("direct: joining " + hosts.front().str() + (hosts.size() > 1 ? " (or " + std::to_string(hosts.size() - 1) + " other addresses)" : ""));
     return true;
@@ -744,6 +786,8 @@ DirectRoom::View DirectRoom::view() const {
     const Impl& m = *impl_;
     std::lock_guard g(m.lock);
     View v;
+    v.id = m.session;
+    v.host = m.hosting ? Address{0x7F000001u, m.socket.port()} : m.host_address;
     v.seats = m.seats, v.my_seat = m.my_seat, v.started = m.started, v.ended = m.ended;
     for (uint8_t s = 0; s < m.seats; ++s) {
         v.seat[s].present = m.peer[s].present, v.seat[s].ready = m.peer[s].ready, v.seat[s].name = m.peer[s].name;
@@ -758,6 +802,33 @@ DirectRoom::View DirectRoom::view() const {
             v.links[a][b] = v.links[b][a] = Impl::worse(la, lb);
         }
     return v;
+}
+
+VoiceRoomLink DirectRoom::voice_link() {
+    Impl& m = *impl_;
+    std::lock_guard g(m.lock);
+    VoiceRoomLink link;
+    if (!m.voice_capable || m.my_seat >= m.seats || m.stopped || !m.ended.empty()) return link;
+    link.id = m.session;
+    link.local_seat = m.my_seat;
+    for (uint8_t s = 0; s < m.seats; ++s) {
+        const auto& peer = m.peer[s];
+        if (s != m.my_seat && peer.present && peer.voice_capable && peer.mine.direct)
+            link.peers[s] = peer.address;
+    }
+    link.received.swap(m.voice_control);
+    return link;
+}
+
+void DirectRoom::send_voice_control(uint8_t seat, std::span<const uint8_t> data) {
+    Impl& m = *impl_;
+    std::lock_guard g(m.lock);
+    if (!m.voice_capable || m.my_seat >= m.seats || seat >= m.seats || m.stopped || !m.ended.empty() ||
+        !m.peer[seat].present || !m.peer[seat].voice_capable || data.size() > kVoiceControlBytes) return;
+    auto w = m.head(kVoiceControl);
+    w.u8(m.my_seat);
+    w.out.insert(w.out.end(), data.begin(), data.end());
+    m.send_peer(seat, w);
 }
 
 void DirectRoom::set_ready(bool ready) {

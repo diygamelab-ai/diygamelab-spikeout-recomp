@@ -107,6 +107,13 @@ public:
         }
         return true;
     }
+    // Whether any of the first `boards` boards' player's machine is quiet now (set_quiet).
+    bool any_quiet(std::size_t boards) const {
+        std::lock_guard guard(lock_);
+        for (std::size_t i = 0; i < boards && i < boards_.size(); ++i)
+            if (boards_[i].quiet) return true;
+        return false;
+    }
     // Board `board`'s player's machine quiet (nothing heard from it for a while, the session says) or heard again.
     void set_quiet(std::size_t board, bool on) {
         {
@@ -119,6 +126,7 @@ public:
     // The first frame guessed wrong since the last asked (~0: none).
     uint64_t take_wrong() {
         std::lock_guard guard(lock_);
+        guessed_ = again_ = ~0ull;
         return std::exchange(wrong_, ~0ull);
     }
     uint64_t wrong_from() const {
@@ -127,10 +135,20 @@ public:
     }
     // Every board to run again from `frame` on, as if a guess there had been wrong (one board a PC: a shadow's state
     // come after its frame, loaded there: tools::one_board).
-    void run_again_from(uint64_t frame) {
+    // `exact`: back to the very frame before `frame` (a late shadow's, kept and pinned for it: again_only); else as a
+    // guess found wrong there (the node check's correction, a made packet's frame).
+    void run_again_from(uint64_t frame, bool exact = false) {
         std::lock_guard guard(lock_);
         if (std::getenv("ROLLBACK_LOG")) std::printf("rollback: run again from frame %llu (a shadow's state late)\n", static_cast<unsigned long long>(frame));
-        wrong_ = std::min(wrong_, frame);
+        if (exact) wrong_ = std::min(wrong_, frame), again_ = std::min(again_, frame);
+        else found_wrong(frame, "run again (the node check)");
+    }
+    // Whether the first frame to run again (wrong_from) is there only for run_again_from, no guess wrong at or before
+    // it: going back is then to exactly the frame before it (a late shadow's frame, kept for it), not one more for a
+    // cabinet made a frame ahead, which only a wrong guess needs (tools::rollback::Linked::between).
+    bool again_only() const {
+        std::lock_guard guard(lock_);
+        return again_ != ~0ull && again_ == wrong_ && again_ < guessed_;
     }
     // Going back to the end of `frame`: the guesses after it made again as the frames run again, and the wrong ones
     // after it so dealt with. One found wrong at or before `frame` meanwhile (another board's inputs come in while the
@@ -140,14 +158,23 @@ public:
         std::lock_guard guard(lock_);
         for (Board& b : boards_) b.guesses.erase(b.guesses.upper_bound(frame), b.guesses.end());
         if (wrong_ != ~0ull && wrong_ > frame) wrong_ = ~0ull;
+        if (guessed_ != ~0ull && guessed_ > frame) guessed_ = ~0ull;
+        if (again_ != ~0ull && again_ > frame) again_ = ~0ull;
     }
     // Every board's inputs up to `frame` set (none guessed or still to be).
     bool all_set(uint64_t frame, std::size_t boards, std::size_t but = ~std::size_t{0}) const { // (the first `boards`: those
                                                                                            // in the game; `but`: ours)
         std::lock_guard guard(lock_);
         if (packet_guessed_through(frame)) return false;
+        // (and no guess of a frame before it still to be confirmed: a held board (a player stepped aside, dropped) is
+        // "set" from its hold on at once, while its player's last frames before it may still be guesses here (a slow
+        // player's come late). Taken as settled, its hash went out, those frames' real inputs came, were run again, and
+        // a second, different hash followed: the others called it a desync and put every board back from the host's
+        // state, the room held ~1.7 s (net-cases -Players 4 g22je, 2026-12-03: the final RAM the same on every machine))
         for (std::size_t i = 0; i < boards && i < boards_.size(); ++i)
-            if (i != but && !find(boards_[i], frame)) return false;
+            if (i != but && (!find(boards_[i], frame) ||
+                             (!boards_[i].guesses.empty() && boards_[i].guesses.begin()->first <= frame)))
+                return false;
         return true;
     }
     // Packets guessed too (tools::NodeCheck: a cabinet out of the team spoken for, its packet guessed until its real one
@@ -234,7 +261,7 @@ public:
             for (auto it = b.guesses.lower_bound(frame); it != b.guesses.end();) { // (guessed: held now)
                 const auto want = held_at(b, it->first);
                 if (!want) { ++it; continue; } // (the input before the hold not in yet: checked when it comes, settle)
-                if (!same(it->second, *want)) wrong_ = std::min(wrong_, it->first);
+                if (!same(it->second, *want)) found_wrong(it->first, "a guess held now (hold_from)");
                 it = b.guesses.erase(it);
             }
         }
@@ -261,7 +288,7 @@ public:
             const auto was = held_at(b, f); // (what was read for it, held)
             if (!was) continue;
             if (b.known && f >= b.first && f < b.next) {
-                if (!same(b.frames[static_cast<std::size_t>(f - b.first)], *was)) wrong_ = std::min(wrong_, f);
+                if (!same(b.frames[static_cast<std::size_t>(f - b.first)], *was)) found_wrong(f, "read as held, the hold cut (hold_until)");
             } else if (!b.known || f >= b.next) {
                 b.guesses.emplace(f, *was);
             }
@@ -274,7 +301,14 @@ public:
         std::lock_guard guard(lock_);
         for (Board& b : boards_) b = Board{};
         closed_ = false;
-        wrong_ = ~0ull;
+        wrong_ = guessed_ = again_ = ~0ull;
+    }
+    // A guess found wrong at `frame` (~0: none): the first frame to go back for.
+    void found_wrong(uint64_t frame, const char* why) {
+        static const bool log = std::getenv("ROLLBACK_LOG") != nullptr; // (tests: each wrong frame, and what found it)
+        if (log && frame != ~0ull) std::printf("rollback: frame %llu wrong: %s\n", static_cast<unsigned long long>(frame), why);
+        wrong_ = std::min(wrong_, frame);
+        guessed_ = std::min(guessed_, frame);
     }
 
     // Wakes every wait (a session ending).
@@ -352,7 +386,7 @@ private:
         if (const auto it = b.guesses.find(b.next); it != b.guesses.end()) {
             const bool held = b.hold_from && b.next >= *b.hold_from && (!b.hold_until || b.next < *b.hold_until);
             if (!held && !same(it->second, in)) {
-                wrong_ = std::min(wrong_, b.next);
+                found_wrong(b.next, "a guess");
                 // (tests, ROLLBACK_LOG: whose guess was wrong, and how far past it the game had guessed then)
                 static const bool log = std::getenv("ROLLBACK_LOG") != nullptr;
                 if (log)
@@ -365,7 +399,7 @@ private:
             b.guesses.erase(it);
         }
         push(b, in);
-        wrong_ = std::min(wrong_, std::exchange(b.wrong_pending, ~0ull)); // (push's finding, a last-held frame guessed wrong)
+        found_wrong(std::exchange(b.wrong_pending, ~0ull), "a last-held frame (push)"); // (push's finding, a last-held frame guessed wrong)
     }
     static void push(Board& b, const Inputs& in) {
         if (!b.known) b.first = b.next;
@@ -405,7 +439,8 @@ private:
     std::condition_variable changed_;
     std::vector<Board> boards_;
     bool closed_ = false;
-    uint64_t wrong_ = ~0ull; // (rollback: the first frame guessed wrong)
+    uint64_t wrong_ = ~0ull; // (rollback: the first frame guessed wrong, or asked to run again)
+    uint64_t guessed_ = ~0ull, again_ = ~0ull; // (of those: the first by a guess found wrong, and by run_again_from)
     std::multiset<uint64_t> packets_guessed_; // (packet_guessed: the frames of packets guessed, not yet confirmed)
     bool packet_guessed_through(uint64_t frame) const { return !packets_guessed_.empty() && *packets_guessed_.begin() <= frame; }
 };

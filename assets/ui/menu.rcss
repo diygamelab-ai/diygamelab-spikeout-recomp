@@ -136,7 +136,7 @@ div { display: block; }
 .row .value.pvalue { flex: 0 0 auto; width: 190dp; }
 /* A slider (the volumes): the same bar, taller to be pressed and dragged. Past 100% (the arcade's level) the fill
    turns orange (the owner's choice of the mockups, D: no mark), so that it's clear the level goes past it. */
-.row .pbar.slider { position: relative; flex: 0 0 auto; width: 220dp; height: 16dp; margin-top: 7dp; border-radius: 8dp; }
+.row .pbar.slider { position: relative; flex: 0 1 auto; width: 220dp; min-width: 100dp; height: 16dp; margin-top: 7dp; border-radius: 8dp; }
 .row .value.svalue { flex: 0 0 auto; width: 100dp; } /* (all the sliders the same length, lined up) */
 .row .slider .pfill { position: absolute; left: 0; top: 0; }
 .row .slider .pfill .gt { border-radius: 7dp 0dp 0dp 0dp; }

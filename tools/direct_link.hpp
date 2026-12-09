@@ -133,9 +133,9 @@ inline bool direct_lobby_hello(DirectLobby& l, uint64_t build, const std::string
 // Host a room of `seats` on the internet (listed, or private: by its code only): the room opened, our addresses found,
 // the lobby told; its code in l.code. Blocks up to some seconds (a thread's work in the window).
 inline bool direct_lobby_host(DirectLobby& l, net::DirectRoom& room, uint64_t build, const std::string& name, uint8_t seats,
-                              bool listed, std::string& why, const std::string& url = net::kLobbyUrl) {
+                              bool listed, std::string& why, const std::string& url = net::kLobbyUrl, bool voice_only = false) {
     if (!direct_lobby_hello(l, build, name, url, why)) return false;
-    if (!room.host(name, seats)) return why = room.error(), false;
+    if (!room.host(name, seats, 0, voice_only)) return why = room.error(), false;
     direct_find_address(room);
     net::Json m = net::Json::object();
     m.set("t", "host"), m.set("name", name), m.set("seats", static_cast<int>(seats)), m.set("public", listed);
@@ -171,7 +171,8 @@ inline void direct_lobby_pump(DirectLobby& l, net::DirectRoom& room) {
 
 // Join a room by its code: our addresses found, the lobby asked, the host's addresses tried. Blocks some seconds.
 inline bool direct_lobby_join(DirectLobby& l, net::DirectRoom& room, uint64_t build, const std::string& name,
-                              const std::string& code, std::string& why, const std::string& url = net::kLobbyUrl) {
+                              const std::string& code, std::string& why, const std::string& url = net::kLobbyUrl,
+                              uint64_t expected_room = 0, const std::optional<net::Address>& local_host = {}) {
     if (!direct_lobby_hello(l, build, name, url, why)) return false;
     if (!room.open()) return why = room.error(), false;
     direct_find_address(room);
@@ -185,7 +186,9 @@ inline bool direct_lobby_join(DirectLobby& l, net::DirectRoom& room, uint64_t bu
     std::vector<net::Address> hosts;
     for (const net::Json& c : (*joining)["candidates"].items())
         if (auto a = net::parse_address(c.as_string())) hosts.push_back(*a);
-    if (!room.join(hosts, name)) return why = room.error(), false;
+    if (local_host) hosts.insert(hosts.begin(), *local_host);
+    if (!room.join(hosts, name, expected_room)) return why = room.error(), false;
+    l.code = code;
     return true;
 }
 

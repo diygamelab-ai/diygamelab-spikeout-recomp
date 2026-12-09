@@ -251,6 +251,14 @@ public:
     // -extend. 0: the arcade's screen.
     void set_extend(int pixels) { extend_ = pixels; }
     int extend() const { return extend_; }
+    // The window's "Widescreen HUD" (TilegenRenderer::set_hud_shift): the viewport at culling address `addr`,
+    // when at `priority`, drawn `by` screen pixels to the right (Spikeout's radar: m3::games::kRadarViewport; its
+    // picture moved, the frustum's culling planes as they were: it stays on the screen). 0: as the arcade's.
+    void set_hud_viewport(uint32_t addr, int priority, int by) {
+        hud_viewport_ = addr;
+        hud_priority_ = priority;
+        hud_by_ = by;
+    }
     // Scroll fog drawn when the frame has no polygons too, as Supermodel
     // (Real3dScene::background_fog; --fog-over-nothing).
     void set_fog_over_nothing(bool on) { fog_over_nothing_ = on; }
@@ -314,6 +322,8 @@ private:
     uint32_t path_ = 0; // the culling nodes walked down through, hashed (FNV-1a of their addresses)
     std::vector<uint32_t> ancestors_; // path_ at each of them, the viewport's first
     int extend_ = 0; // set_extend
+    uint32_t hud_viewport_ = 0; // set_hud_viewport
+    int hud_priority_ = 0, hud_by_ = 0;
     bool fog_over_nothing_ = false; // set_fog_over_nothing
     const std::unordered_map<uint32_t, uint32_t>* model_nodes_ = nullptr; // set_model_nodes
     uint32_t model_number_ = Real3dScene::kNoModel;                       // the nearest above, walking down

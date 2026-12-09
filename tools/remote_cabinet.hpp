@@ -112,10 +112,7 @@ constexpr uint32_t kTasksReturn = 0x11AE0, kWakeFlag = 0x10004B;
 // In 0x36E94, its frames pushed and its time taken, its wait while the decrementer is negative (0x36F24; just
 // after, it reads the wake flag for its idle wait): the decrementer's interrupt (0x900) bumps the flag, the
 // board's wake-up.
-constexpr uint32_t kBeforeIdle = 0x36F24, kIdleLoop = 0x36F44; // (and its wait for any interrupt, -32709(r13) changing)
-// The 2D picture queue's wait for a free slot (fn_00008948: 0x1878A0 +904 the read index, +906 the write index, 32 slots):
-// the video interrupt's 2D jobs (0xB4AC) free them.
-constexpr uint32_t kPictureQueueWait = 0x8954;
+constexpr uint32_t kBeforeIdle = 0x36F24;
 // The vblank wait's loop (0x36E08, until -32712(r13), the vblank count, changes) and a transfer's (0x4DD8, the OS
 // waiting for 0x7100B4 to clear when the transfer is done): in a side run that goes through the drawing, no
 // vblank comes and no transfer is made (device writes held), so each is let through there.
@@ -916,9 +913,6 @@ private:
         double& whole;
         int& depth;
         bool inside = false, in_tasks = false, in_drawing = false;
-        // (its flow's waits for a vblank this side run (the mode's own code, in the middle of its frame: a mode change's): each
-        // a frame its real board spends waiting, which no side run gets (no vblank comes to one): mid_wait)
-        uint32_t mid_waits = 0;
         bool given = false; // (a worker's: its buttons and frames given it, worked out on this board's thread)
         Worker* paged = nullptr; // (a worker's: its RAM put back as the pages it marked, no journal)
         Stats* stats = nullptr;  // (a worker's: its counts, not this board's)
@@ -1077,48 +1071,9 @@ private:
                 }
         }
     };
-    // A side run of a cabinet's flow (not its tasks, not a capture's drawing) reaching the vblank wait (0x36E04): the mode's
-    // own code waiting for the next vblank in the middle of its frame (a mode change's: the continue's end, mode 15). Its
-    // real board spends the rest of that frame there; its pass ends a frame late, its next frame lost (side_run: lose_after).
-    // Counted, and let through (no vblank comes to a side run: its count moved on, as a capture's drawing has it). Before,
-    // the run went round the wait until its budget ran out, the made cabinet a frame ahead of its real one for good
-    // (tools/onepc-diff.ps1 from build/onepc/mash-10890.state: the games apart at 20036, 2026-11-28). Exact, no cycles
-    // guessed: in this emulator a frame isn't long for its work (a CPU four times as fast, the same long frames).
-    // The set-ups (mode_sel_int 0x4A630, mode_over_int ...) run frames of their own this way, no link step between them:
-    // the vblank waits (0x36E08 going round: the count -32712(r13) as its r3 had it) and the main loop's end (0x36E94: its
-    // decrementer wait 0x36F24 while DEC is negative, then 0x36F44 for any interrupt, -32709(r13)). Each vblank that
-    // would end such a wait is made here as the real one is (inner_vblank): one frame of its real board's.
-    static bool inner_frames() { static const bool on = std::getenv("ONEBOARD_INNER_FRAMES") != nullptr; return on; } // (tests, unproved: off)
-    static void mid_wait(Exec& e, uint32_t pc) {
-        if (!inner_frames()) return;
-        constexpr uint32_t kAnyInterrupt = 0x10003B;
-        if (pc == kVblankLoop && e.bus.read8(kVblankCount) == static_cast<uint8_t>(e.c.cpu.gpr[3])) inner_vblank(e);
-        else if (pc == kBeforeIdle && static_cast<int32_t>(e.c.read_dec()) < 0) inner_vblank(e);
-        else if (pc == kIdleLoop && e.bus.read8(kAnyInterrupt) == static_cast<uint8_t>(e.c.cpu.gpr[3]))
-            e.bus.write8(kAnyInterrupt, static_cast<uint8_t>(e.bus.read8(kAnyInterrupt) + 1)); // (its decrementer's, that frame)
-        else if (pc == kPictureQueueWait) { // (the 2D picture queue not yet done: the next vblank's 2D jobs go on with it)
-            constexpr uint32_t kQueue = 0x1878A0;
-            // (fn_00008948 goes round until +904 is +906 + 1 (of 32): every job queued done)
-            if (e.bus.read16(kQueue + 904) != (e.bus.read16(kQueue + 906) + 1u) % 32u) inner_vblank(e);
-        }
-    }
-    // A vblank in a side run's own frame: as the video interrupt (0x4878): DEC loaded from -32716(r13), the vblank count
-    // and the any-interrupt count raised, then its hook (frame_interrupt's), the run's CPU put back after.
-    static void inner_vblank(Exec& e) {
-        if (++e.mid_waits > 600) throw std::runtime_error("a wait of its own over 600 vblanks"); // (never ending: as before)
-        const ppc::CpuState saved = e.c.cpu;
-        e.c.write_dec(e.bus.read32(0x100034));
-        e.bus.write8(kVblankCount, static_cast<uint8_t>(e.bus.read8(kVblankCount) + 1));
-        e.bus.write8(0x10003B, static_cast<uint8_t>(e.bus.read8(0x10003B) + 1));
-        recomp::Context::Aside aside{};
-        aside.cpu = saved;
-        frame_interrupt(e, e.now, aside);
-        e.c.cpu = saved;
-    }
     static void worker_hook(recomp::Context&, uint32_t pc, void* user) {
         Exec& e = *static_cast<Exec*>(user);
         if (e.in_tasks && pc == kVblankWait) throw TasksDrawing{};
-        if (e.inside && !e.in_drawing) mid_wait(e, pc); // (its tasks too: a 2D task's picture queue)
         if (e.inside && pc == kTransferLoop) e.bus.write8(kTransferBusy, 0);
         if (e.inside) handshake_hook(e, pc);
     }
@@ -1350,7 +1305,6 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
     // (its buttons, 0x5094's words, for its frame of this count; its toggles flipped once a frame)
     const uint64_t frame = e.given ? e.frame : frame_for(r, logic); // (a worker's: given it, worked out on this board's thread)
     const uint32_t now = e.given ? e.now : held_(r.seat, frame), was = e.given ? e.was : held_(r.seat, frame - 1);
-    if (!e.given) e.now = now, e.was = was; // (its buttons for an inner vblank's interrupt: inner_vblank)
     e.bus.write32(0x100100, now), e.bus.write32(0x100104, now & ~was), e.bus.write32(0x100108, was & ~now);
     if (r.toggled_at != frame) e.bus.write32(0x10010C, e.bus.read32(0x10010C) ^ (now & ~was)), r.toggled_at = frame;
     // (its local player, its number, its time's entry: as 0x11C3C sets them)
@@ -1386,18 +1340,7 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
             e.c.cpu.gpr[12] = kCamera;
             e.c.call(kCameraView);
         } else {
-            e.mid_waits = 0;
-            const uint64_t flow_t0 = e.c.cycles();
             e.c.call(pc);
-            // (its flow's own cycles: a mode's work (a picture unpacked at a mode change: 0x8EFC, 2 frames at 20034 from
-            // mash-10890) is its frame's as much as its tasks' are; judged with them below. Its waits' frames counted apart)
-            const uint64_t flow_cycles = !inner_frames() || e.mid_waits ? 0 : e.c.cycles() - flow_t0;
-            if (pc == kModeDispatch && e.mid_waits && count) { // (its flow waited for a vblank: its next frame lost, mid_wait)
-                if (std::getenv("ONEBOARD_LOST_LOG"))
-                    std::printf("seat %zu: count %u's flow waited for %u vblank(s)\n", r.seat, count, e.mid_waits);
-                if (e.stats) e.stats->lost.emplace_back(&r, count, e.mid_waits);
-                else lose_after(r, count, e.mid_waits);
-            }
             if (pc == kModeDispatch && tasks) { // (and its frame's tasks, up to the drawing: the world's step)
                 e.c.cpu = aside.cpu;
                 e.c.cpu.msr &= ~recomp::Context::kMsrEE;
@@ -1424,7 +1367,6 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                         for (uint32_t a : {0x150u, 0x151u, 0x152u, 0x153u, 0x15Cu, 0x15Du, 0x15Eu, 0x15Fu}) e.bus.write8(kLinkMemory + a, r.link[a]);
                     e.in_tasks = true;
                     const uint64_t t0 = e.c.cycles();
-                    const uint32_t waits_from = e.mid_waits; // (its tasks' own waits for a vblank: mid_wait)
                     uint64_t irq = 0; // (its interrupt's cycles: not its world step's, which its lost frames are judged by)
                     const uint32_t task_count = e.bus.read32(kTaskCount);
                     uint32_t entry = kTaskList;
@@ -1448,12 +1390,6 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                         entry += e.bus.read32(entry + 8);
                     }
                     e.in_tasks = false;
-                    if (const uint32_t waited = e.mid_waits - waits_from; waited && count) {
-                        if (std::getenv("ONEBOARD_LOST_LOG"))
-                            std::printf("seat %zu: count %u's tasks waited for %u vblank(s)\n", r.seat, count, waited);
-                        if (e.stats) e.stats->lost.emplace_back(&r, count, waited);
-                        else lose_after(r, count, waited);
-                    }
                     // (its interrupt comes every frame: one past its vblank wait for good (most frames) takes it after
                     // its frame's work)
                     if (!r.vblank_taken) {
@@ -1461,7 +1397,7 @@ inline void Cabinets::side_run(Exec& e, Remote& r, uint32_t pc, uint32_t* flags,
                         frame_interrupt(e, now, aside);
                         irq += e.c.cycles() - c0;
                     }
-                    const uint64_t step = e.c.cycles() - t0 - irq + flow_cycles;
+                    const uint64_t step = e.c.cycles() - t0 - irq;
                     if ((step > 400'000 || irq > 200'000) && std::getenv("ONEBOARD_LOST_LOG"))
                         std::printf("seat %zu: count %u's world step %llu cycles, its interrupt %llu\n", r.seat, count,
                                     static_cast<unsigned long long>(step), static_cast<unsigned long long>(irq));
@@ -1580,7 +1516,6 @@ inline bool Cabinets::hook(uint32_t pc) {
     if (in_link_ && pc == kLinkSkipped) throw LinkSkipped{};
     if (main_.in_tasks && pc == kVblankWait) throw TasksDrawing{};
     if (main_.inside) { // (a transfer its tasks wait for (a banner's tiles): done at once, its device writes held)
-        if (!main_.in_drawing) mid_wait(main_, pc);
         if (pc == kTransferLoop) bus_.write8(kTransferBusy, 0);
         handshake_hook(main_, pc);
         return true;
@@ -1627,7 +1562,14 @@ inline bool Cabinets::hook(uint32_t pc) {
         std::vector<Job> jobs;
         for (Remote& r : remotes_) {
             if (r.hand_back_asked && r.shadowed && r.stop_after == 0) { // (a hand-back: where its shadow stops; a slave's world)
-                r.stop_after = logic + static_cast<uint32_t>(r.ahead);
+                // (handed back as spoken: at its next count's end, whatever its count (1: any). Out of the team a
+                // cabinet's count is its own: frozen (two cabinets at 1396 with this board at 1347: past this board's stop,
+                // stopped at once, as wanted), or behind (two at 3089 with this board at 3301: this board's stop came 213
+                // frames late, and meanwhile the other cabinet run whole on the first's guessed packets stood still, its
+                // stale ones taken in: out of step, 2026-12-01, internet case mixed-host1). Nothing goes on from it (no
+                // seed), so no count to match; set here, at this board's dispatcher, before the shadows' count ends of
+                // this frame (a slice and more later): the same frame on every run)
+                r.stop_after = r.speak_asked ? 1 : logic + static_cast<uint32_t>(r.ahead);
                 if (r.ahead < 0) r.saved_world = std::make_shared<const std::vector<uint8_t>>(bus_.ram().begin(), bus_.ram().end()), r.saved_count = logic;
             }
             // (and any cabinet's whose hand-back hasn't come by this board's flow of the count after its shadow's last (it

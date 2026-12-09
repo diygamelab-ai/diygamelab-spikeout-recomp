@@ -44,10 +44,23 @@ void TilegenRenderer::begin_frame() {
     top_own_.assign(side, 0u);
     bottom_real_.assign(extend_ > 0 ? kHeight : 0, 0);
     top_real_.assign(extend_ > 0 ? kHeight : 0, 0);
+    hud_by_ = std::clamp(next_hud_by_, 0, extend_);
+    hud_.assign(hud_by_ > 0 ? static_cast<std::size_t>(kWidth + 2 * extend_) * kHeight : 0, 0u);
+    hud_home_.assign(hud_by_ > 0 ? static_cast<std::size_t>(kWidth) * kHeight : 0, 0);
+    hud_under_.assign(hud_home_.size(), 0u);
 }
 
 void TilegenRenderer::draw_line(const Bus& bus, int line) {
     draw_line(bus.tile_ram(), bus.tile_regs(), line, &bus.tile_sides());
+}
+
+void TilegenRenderer::redraw(const Bus& bus) {
+    const auto seen = scroll_seen_;
+    const auto still = scroll_still_;
+    begin_frame();
+    for (int line = 0; line < kHeight; ++line) draw_line(bus, line);
+    scroll_seen_ = seen;
+    scroll_still_ = still;
 }
 
 void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
@@ -260,23 +273,43 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                 base = entry & 0x7F00;
             }
             uint32_t* out;
+            uint32_t* moved = nullptr; // (Widescreen HUD: its pixels there too, and where they were marked)
+            uint8_t* home = nullptr;
+            uint32_t* under = nullptr; // (and what was under them: the layers drawn before)
             if (!side)
                 out = (l.above ? top_ : bottom_).data() + row + sx;
             else // this line's left pixels, then its right ones
                 out = (pass == 1 ? (l.above ? top_own_ : bottom_own_) : (l.above ? top_side_ : bottom_side_)).data() +
                       static_cast<std::size_t>(2 * extend_) * y + (sx < 0 ? sx + extend_ : sx - kWidth + extend_);
+            const uint8_t way = !side && hud_by_ > 0 && l.above && sides
+                                    ? sides->hud(l.index, static_cast<int>(py / 8), static_cast<int>(px / 8))
+                                    : 0;
+            if (way != 0) { // (a span is within one tile)
+                moved = hud_.data() + static_cast<std::size_t>(kWidth + 2 * extend_) * y + extend_ + sx +
+                        (way == TileSides::kHudLeft ? -hud_by_ : hud_by_);
+                home = hud_home_.data() + row + sx;
+                under = hud_under_.data() + row + sx;
+            }
             const uint32_t n = end - x;
             // (a tile row of one pixel value, as an empty tile's or a plain fill's: its colour once, then the run
             // skipped when it is transparent, else filled: the same pixels as one at a time)
             uint64_t row8;
             std::memcpy(&row8, pixels, 8);
             if (row8 == (pixels[0] * 0x0101010101010101ull)) {
-                if (const uint32_t c = pixel_colour(base, pixels[0])) std::fill_n(out, n, c);
+                if (const uint32_t c = pixel_colour(base, pixels[0])) {
+                    if (moved) {
+                        std::copy_n(out, n, under), std::fill_n(moved, n, c), std::fill_n(home, n, uint8_t{1});
+                    }
+                    std::fill_n(out, n, c);
+                }
                 sx += static_cast<int>(n);
                 continue;
             }
             for (uint32_t i = 0, fx = px & 7; i < n; ++i, ++fx)
-                if (const uint32_t c = pixel_colour(base, pixels[fx])) out[i] = c; // (0: transparent)
+                if (const uint32_t c = pixel_colour(base, pixels[fx])) { // (0: transparent)
+                    if (moved) under[i] = out[i], moved[i] = c, home[i] = 1;
+                    out[i] = c;
+                }
             sx += static_cast<int>(n);
         }
     }

@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace ui {
+
+struct HudPlayer {
+    std::string name;
+    bool speaking = false;
+    bool voice_visible = false, voice_armed = false;
+    bool local = false;
+    std::string voice_status; // local voice authorization/status, below the microphone
+    bool operator==(const HudPlayer&) const = default;
+};
+
+struct HudViewport {
+    int x = 0, y = 0, width = 0, height = 0;
+    HudPlayer player;
+};
+
+struct HudPixel {
+    uint32_t index, argb; // premultiplied, in the final broadcast frame
+};
+
+} // namespace ui

@@ -3,6 +3,7 @@
 #include "runtime/state.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace m3 {
 
@@ -71,6 +72,7 @@ void TileSides::fill_edge(int layer, int row, bool right) {
 void TileSides::clear_layer(int layer) {
     if (layer < 0 || layer >= kLayers) return;
     picture_[layer] = 0;
+    std::fill_n(hud_pending_.begin() + layer * kRows * kColumns, kRows * kColumns, uint8_t{0});
     for (int row = 0; row < kRows; ++row)
         for (int side = 0; side < 2; ++side)
             for (int i = 0; i < kSide; ++i) pending_[static_cast<std::size_t>(index(layer, row, side != 0, i))] = Cell{};
@@ -78,6 +80,27 @@ void TileSides::clear_layer(int layer) {
 
 void TileSides::copy(int layer) {
     if (layer < 0 || layer >= kLayers) return;
+    // The HUD's cells as shown: each row's pieces (one part's marked cells, gaps of up to kHudGap columns within;
+    // another part's cells don't join them) moved whole to the side their middle is on; a piece about the
+    // screen's middle stays.
+    for (int row = 0; row < kRows; ++row) {
+        const std::size_t at = static_cast<std::size_t>((layer * kRows + row) * kColumns);
+        const uint8_t* pending = hud_pending_.data() + at;
+        uint8_t* shown = hud_shown_.data() + at;
+        std::fill_n(shown, kColumns, uint8_t{0});
+        std::array<bool, kScreen> placed{};
+        for (int column = 0; column < kScreen; ++column) {
+            const uint8_t part = pending[column];
+            if (!part || placed[static_cast<std::size_t>(column)]) continue;
+            int end = column + 1; // (past the piece's last cell)
+            for (int next = end; next < kScreen && next <= end + kHudGap; ++next)
+                if (pending[next] == part) end = next + 1;
+            const int twice_middle = column + end; // (in half columns)
+            const uint8_t way = std::abs(twice_middle - kScreen) < 2 * kHudMiddle ? 0 : twice_middle < kScreen ? kHudLeft : kHudRight;
+            for (int c = column; c < end; ++c)
+                if (pending[c] == part) shown[c] = way, placed[static_cast<std::size_t>(c)] = true;
+        }
+    }
     for (int row = 0; row < kRows; ++row)
         for (int side = 0; side < 2; ++side)
             for (int i = 0; i < kSide; ++i) {
@@ -104,7 +127,11 @@ bool TileSides::any(int layer, int row, bool right, int columns) const {
 }
 
 void TileSides::state(State& s) {
-    if (s.loading()) picture_ = {}, black_ = false;
+    if (s.loading()) {
+        picture_ = {}, black_ = false;
+        // (the HUD's marks: none in a state from before them, until the game next draws its panels)
+        hud_pending_ = {}, hud_shown_ = {}, buffers = {}, hud_watch = {};
+    }
     // A state from before 21:9 (kOldSide columns a side, its own tag): those, the rest empty (until next drawn).
     if (s.tagged("tile sides")) {
         std::array<Cell, kCells / kSide * kOldSide> pending{};
@@ -119,9 +146,21 @@ void TileSides::state(State& s) {
             }
         return;
     }
-    s.tag("tile sides 26");
+    const bool hud = !s.tagged("tile sides 26"); // (a state from before the HUD's marks: the sides only)
+    if (hud) s.tag("tile sides hud");
     s.io(pending_);
     s.io(shown_);
+    if (!hud) return;
+    // The Widescreen HUD's marks (picture only, but a panel the game draws once, the credits, the copyright line,
+    // would stay unmoved after a load until drawn again): the cells, the layers' buffers, the HUD layer as last
+    // copied and the cells a HUD part wrote since, and a HUD part's watch (a state can be taken in one).
+    s.io(hud_pending_);
+    s.io(hud_shown_);
+    s.io(buffers);
+    s.io(hud_watch.until);
+    s.io(hud_watch.before);
+    s.io(hud_watch.seen);
+    s.io(hud_watch.touched);
 }
 
 } // namespace m3

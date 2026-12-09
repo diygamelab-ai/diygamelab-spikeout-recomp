@@ -40,9 +40,22 @@ std::string escape(const std::string& s) {
     return o;
 }
 
+// The version sets the block's width. The absolutely positioned title
+// shares that width without changing it, so both lines have the same center.
+constexpr const char* kNetworkBrandStyle =
+    ".net-brand { position: absolute; min-width: 150dp; text-align: center; white-space: nowrap; color: #ffffff; "
+    "font-size: 20dp; line-height: 1.15em; font-effect: outline(2dp #000000); } "
+    ".net-brand-title { position: absolute; top: 0; left: 0; width: 100%; color: #ffd34a; font-size: 1.18em; } "
+    ".net-brand-version { display: block; padding-top: 1.24em; } ";
+
+std::string network_brand(std::string_view version) {
+    return "<div class='net-brand-title'>DIY Game Lab</div><div class='net-brand-version'>Version - " +
+           escape(std::string(version)) + "</div>";
+}
+
 int first_selectable(const MenuPage& p) {
     for (size_t i = 0; i < p.items.size(); i++)
-        if (!p.items[i].info) return static_cast<int>(i);
+        if (p.items[i].selectable()) return static_cast<int>(i);
     return 0;
 }
 
@@ -70,6 +83,7 @@ struct AssetFiles : Rml::FileInterface {
         auto* f = new struct Open;
         if (path.size() >= 9 && path.compare(path.size() - 9, 9, "flags.png") == 0) f->asset = &assets::flags_png;
         else if (path.size() >= 13 && path.compare(path.size() - 13, 13, "platforms.png") == 0) f->asset = &assets::platforms_png;
+        else if (path.ends_with("mic-speaking.png")) f->asset = &assets::mic_speaking;
         else if (!(f->file = open_utf8(path))) return delete f, 0;
         return reinterpret_cast<Rml::FileHandle>(f);
     }
@@ -131,8 +145,10 @@ struct MenuListener : Rml::EventListener {
         Rml::Element* slider = e; // (a slider under the pointer: pressed or dragged, the level there)
         while (slider && !slider->IsClassSet("slider")) slider = slider->GetParentNode();
         while (e && !e->IsClassSet("row")) e = e->GetParentNode();
-        if (!e || e->IsClassSet("info")) return;
+        if (!e || menu->stack_.empty()) return;
         const int i = std::atoi(e->GetId().c_str() + 1);
+        const auto& items = menu->stack_.back().items;
+        if (i < 0 || static_cast<std::size_t>(i) >= items.size() || !items[i].selectable()) return;
         const bool held = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
         if (ev.GetId() == Rml::EventId::Mousemove && !(slider && held)) return; // (only a drag on a slider)
         menu->select(i);
@@ -160,6 +176,13 @@ struct MenuListener : Rml::EventListener {
 
 struct Menu::Impl {
     SDL_Window* window = nullptr;
+    SDL_GPUDevice* device = nullptr;
+    Rml::Context* hud_context = nullptr;
+    Rml::ElementDocument* hud_doc = nullptr;
+    std::string hud_markup, net_brand_version;
+    HudPlayer hud_player;
+    bool hud_visible = false;
+    int hud_extend = 0;
     std::unique_ptr<RenderInterface_SDL_GPU> gfx;
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
@@ -184,6 +207,11 @@ Menu::Menu() : impl_(std::make_unique<Impl>()) {}
 Menu::~Menu() { shutdown(); }
 
 void Menu::shutdown() {
+    if (impl_->hud_context) {
+        Rml::RemoveContext(impl_->hud_context->GetName());
+        impl_->hud_context = nullptr;
+        impl_->hud_doc = nullptr;
+    }
     if (impl_->ctx) {
         Rml::RemoveContext(impl_->ctx->GetName());
         impl_->ctx = nullptr;
@@ -200,6 +228,7 @@ void Menu::shutdown() {
 
 bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
     impl_->window = window;
+    impl_->device = device;
     impl_->gfx = std::make_unique<RenderInterface_SDL_GPU>(device, window);
     Rml::SetRenderInterface(impl_->gfx.get());
     Rml::SetFileInterface(&impl_->files);
@@ -243,7 +272,8 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
     // game's seats under it in the same style (each player's flag from
     // flags.rcss's sprite sheet).
     impl_->fps = impl_->ctx->LoadDocumentFromMemory(
-        "<rml><head><style>" + std::string(assets::flags_rcss.text()) + std::string(assets::platforms_rcss.text()) +
+        "<rml><head><style>" + std::string(assets::flags_rcss.text()) + std::string(assets::platforms_rcss.text()) + kNetworkBrandStyle +
+        "#netbrand { display: none; right: 16dp; bottom: 65%; margin-bottom: 8dp; } "
         "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
         "#corner { position: absolute; right: 16dp; top: 10dp; } "
         "#fps { display: block; text-align: right; font-size: 26dp; color: #ffd34a; font-effect: outline(2dp #000000); } "
@@ -252,7 +282,21 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         ".seat { display: flex; justify-content: flex-end; align-items: flex-end; height: 24dp; font-size: 20dp; "
         "color: #ffd34a; font-effect: outline(2dp #000000); } "
         ".seat.player { color: #ffffff; } .seat.fresh { color: #7fe07f; } .seat.dim { color: #9a9a9a; } "
+        ".seat .account-name { font-size: 14dp; color: #a9c9ef; max-width: 360dp; overflow: hidden; white-space: nowrap; margin-right: 6dp; } "
         ".seat .p { margin-right: 6dp; } .seat .name { white-space: nowrap; } " // (right-aligned, each as wide as it is: a long name the row out to the left)
+        ".mic { position: relative; width: 19dp; height: 18dp; margin: 0 0 2dp 6dp; } "
+        ".mic span { position: absolute; display: block; } "
+        ".mic .backdrop { left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; border-radius: 12dp; background-color: #171a20; } "
+        ".mic .capsule { left: 7dp; top: 0; width: 4dp; height: 8dp; border: 1dp #aab1bc; border-radius: 4dp; } "
+        ".mic .yoke { left: 5dp; top: 5dp; width: 8dp; height: 7dp; border: 1dp #aab1bc; "
+        "border-top-width: 0; border-radius: 0 0 6dp 6dp; } "
+        ".mic .stem { left: 9dp; top: 13dp; width: 2dp; height: 3dp; background-color: #aab1bc; } "
+        ".mic .base { left: 6dp; top: 16dp; width: 8dp; height: 1dp; background-color: #aab1bc; } "
+        ".mic .slash { left: 9dp; top: 0; width: 2dp; height: 18dp; background-color: #aab1bc; "
+        "transform: rotate(-43deg); box-shadow: 1dp 0 #11151a; } "
+        ".mic.listening .stem, .mic.listening .base { background-color: #ffd34a; } "
+        ".mic.listening .capsule, .mic.listening .yoke { border-color: #ffd34a; } "
+        ".mic .speaking { position: absolute; left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; } "
         ".seat .st { margin-left: 8dp; white-space: nowrap; } "
         // (the progress bars, glossy (the owner's choice, 2026-11-17): a sunken track, the fill two halves, a light top
         // and a darker bottom (RmlUi's gradients here have two colours); yellow, the seat list's green)
@@ -332,18 +376,46 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "<span id=\"lsub\"></span>"
         "<div id=\"lbar\"><div id=\"lfill\"><div class=\"gt\"></div><div class=\"gb\"></div></div></div><span id=\"lpct\"></span>"
         "<span class=\"detail\" id=\"ldetail\"></span><div id=\"lsteps\"></div><div id=\"lbtns\"></div></div></div>"
-        "<div id=\"swcover\"><span class=\"t\" id=\"swtext\"></span></div><div id=\"corner\"><div id=\"fps\"></div></div><div id=\"net\"></div><div id=\"watchb\"></div></body></rml>");
+        "<div id=\"swcover\"><span class=\"t\" id=\"swtext\"></span></div><div id=\"corner\"><div id=\"fps\"></div></div><div id=\"netbrand\" class=\"net-brand\"></div><div id=\"net\"></div><div id=\"watchb\"></div></body></rml>");
+    impl_->hud_context = Rml::CreateContext("play-hud", {w, h});
+    if (!impl_->hud_context) {
+        error_ = "no play HUD context";
+        return false;
+    }
+    impl_->hud_doc = impl_->hud_context->LoadDocumentFromMemory(
+        std::string("<rml><head><style>") +
+        "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
+        ".hud-text { position: absolute; color: #ffffff; font-effect: outline(2dp #000000); white-space: nowrap; } "
+        ".hud-text.gold { color: #ffd34a; } "
+        ".hud-img { position: absolute; } "
+        "</style></head><body><div id='players'></div></body></rml>");
+    if (!impl_->hud_doc) {
+        error_ = "the play HUD didn't load";
+        return false;
+    }
+    impl_->hud_doc->Show();
     return true;
 }
 
 void Menu::show_corner() {
     if (!impl_->fps) return;
-    if (fps_shown_ || net_shown_ || loading_shown_ || banner_shown_ || cover_shown_) impl_->fps->Show();
+    if (fps_shown_ || net_shown_ || loading_shown_ || banner_shown_ || cover_shown_ || !impl_->net_brand_version.empty()) impl_->fps->Show();
     else impl_->fps->Hide();
 }
 
 // (the arcade's difficulty levels as the game's test menu names them: tools::ArcadeSettings::kDifficultyNames)
 constexpr const char* kDifficultyPills[] = {"EASIEST", "EASY", "NORMAL", "HARD", "HARDEST"};
+
+void Menu::set_net_brand(std::string_view version) {
+    if (!impl_->fps || version == impl_->net_brand_version) return;
+    impl_->net_brand_version = version;
+    if (auto* brand = impl_->fps->GetElementById("netbrand")) {
+        brand->SetInnerRML(version.empty() ? std::string() : network_brand(version));
+        brand->SetProperty("display", version.empty() ? "none" : "block");
+    }
+    show_corner();
+}
+
 
 void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, const NetPills& pills) {
     if (!impl_->fps) return;
@@ -371,7 +443,17 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             rml += "<img class=\"plat\" sprite=\"platform-" + escape(r.platform) + "\" style=\"image-color: " +
                    kTints[static_cast<int>(r.look)] + ";\"/>";
         if (has_flag(r)) rml += "<img class=\"flag\" sprite=\"flag-" + r.country + "\"/>";
+        if (!r.account_name.empty()) rml += "<span class=\"account-name\">[" + escape(r.account_name.substr(0,32)) + "]</span>";
         rml += "<span class=\"name\">" + escape(r.name) + "</span>";
+        if (r.voice != NetRow::Voice::hidden) {
+            const bool speaking = r.voice == NetRow::Voice::speaking;
+            if (speaking) rml += "<div class=\"mic\"><img class=\"speaking\" src=\"mic-speaking.png\"/>";
+            else if (r.voice == NetRow::Voice::listening) rml += "<div class=\"mic listening\">";
+            else rml += "<div class=\"mic\">";
+            if (!speaking) rml += "<span class=\"backdrop\"/><span class=\"capsule\"/><span class=\"yoke\"/><span class=\"stem\"/><span class=\"base\"/>";
+            if (r.voice == NetRow::Voice::off) rml += "<span class=\"slash\"/>";
+            rml += "</div>";
+        }
         if (!r.status.empty()) { // (our own row: none, its name at the right edge as the others' bars)
             rml += "<span class=\"st\">" + escape(r.status) + "</span>";
             if (r.progress >= 0)
@@ -404,10 +486,12 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             rml += "</div></div>";
         }
         rml += "</div>";
+
         // (its badges on a line of their own under it: how its machine plays, and how often it was gone back for lately
         // (few green, some yellow, many red: the bands to be tuned with real networks))
-        if (!r.mode.empty() || r.rollbacks >= 0) {
+        if (!r.edition.empty() || !r.mode.empty() || r.rollbacks >= 0) {
             rml += "<div class=\"badges\">";
+            if (!r.edition.empty()) rml += "<span class=\"badge mode\">" + escape(r.edition) + "</span>";
             if (!r.mode.empty()) rml += "<span class=\"badge mode\">" + escape(r.mode) + "</span>";
             if (r.rollbacks >= 0)
                 rml += "<span class=\"badge " + std::string(r.rollbacks <= 2 ? "g" : r.rollbacks <= 15 ? "y" : "r") + "\">RB " +
@@ -429,7 +513,7 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
     net_shown_ = !rows.empty() || !header.empty();
     if (rml != net_rml_) {
         net_rml_ = rml;
-        if (Rml::Element* e = impl_->fps->GetElementById("net")) e->SetInnerRML(rml);
+        if (Rml::Element* net = impl_->fps->GetElementById("net")) net->SetInnerRML(rml);
     }
     show_corner();
 }
@@ -503,7 +587,8 @@ void Menu::set_watch_banner(const std::string& who, const std::string& note) {
     const bool shown = !who.empty() || !note.empty();
     if (Rml::Element* e = impl_->fps->GetElementById("watchb")) {
         if (!note.empty())
-            e->SetInnerRML("<span class=\"pill\">" + escape(note) + "</span>");
+            e->SetInnerRML(std::string("<span class='pill'>") +
+                           escape(note) + "</span>");
         else if (!who.empty())
             e->SetInnerRML("<span class=\"pill\">WATCHING " + escape(who) + "&nbsp;&nbsp;<span class=\"key\">LEFT</span><span class=\"key\">RIGHT</span>"
                            " / <span class=\"key\">LB</span><span class=\"key\">RB</span>&nbsp;another player</span>");
@@ -574,8 +659,8 @@ void Menu::replace(MenuPage page) {
     const MenuPage& p = stack_.back();
     const int rows = static_cast<int>(p.items.size());
     if (selected_ >= rows) selected_ = rows - 1;
-    while (selected_ > 0 && p.items[static_cast<std::size_t>(selected_)].info) --selected_; // (a row that can be chosen)
-    if (selected_ < 0 || (rows && p.items[static_cast<std::size_t>(selected_)].info)) selected_ = first_selectable(p);
+    while (selected_ > 0 && !p.items[static_cast<std::size_t>(selected_)].selectable()) --selected_;
+    if (selected_ < 0 || (rows && !p.items[static_cast<std::size_t>(selected_)].selectable())) selected_ = first_selectable(p);
     if (open_) build();
 }
 
@@ -624,13 +709,17 @@ void Menu::build() {
                    escape(it.label) + "</span></div>";
             continue;
         }
-        rml += "<div class=\"row" + std::string(it.info ? " info" : "") + (it.tall ? " tall" : "") + (it.dim ? " dim" : "") +
-               (static_cast<int>(i) == selected_ ? " selected" : "") + "\" id=\"r" + std::to_string(i) + "\">" + picture +
-               "<span class=\"label\">" +
-               (impl_->flags.count(it.country) ? "<img class=\"flag\" sprite=\"flag-" + it.country + "\"/>" : std::string()) +
-               (it.tall ? "<span class=\"line\">" + escape(it.label) + "</span><span class=\"detail\">" + escape(it.detail) + "</span>"
-                        : escape(it.label)) +
-               (it.watchers > 0 ? "<img class=\"eye\" sprite=\"eye\"/>" + std::to_string(it.watchers) : std::string()) + "</span>";
+        const bool two_lines = it.tall || !it.detail.empty();
+        rml += "<div class=\"row" + std::string(it.info ? " info" : "") +
+               (it.tall ? " tall" : two_lines ? " has-detail" : "") +
+               (it.dim || it.is_disabled() ? " dim" : "") + (static_cast<int>(i) == selected_ && !it.is_disabled() ? " selected" : "") +
+               "\" id=\"r" + std::to_string(i) + "\">" + picture + "<span class=\"label\">";
+        if (two_lines) rml += "<span class=\"line\">";
+        if (impl_->flags.count(it.country)) rml += "<img class=\"flag\" sprite=\"flag-" + it.country + "\"/>";
+        rml += escape(it.label);
+        if (it.watchers > 0) rml += "<img class=\"eye\" sprite=\"eye\"/>" + std::to_string(it.watchers);
+        if (two_lines) rml += "</span><span class=\"detail\">" + escape(it.detail) + "</span>";
+        rml += "</span>";
         if (it.estimate_ms >= 0) { // (the same bars as the seat list's, by the same bands)
             const int ms = it.estimate_ms, bars = ms < 40 ? 4 : ms < 80 ? 3 : ms < 140 ? 2 : 1;
             rml += "<span class=\"speed\"><span class=\"bars " + std::string(bars >= 3 ? "g" : bars == 2 ? "y" : "r") + "\">";
@@ -765,7 +854,7 @@ void Menu::code_press(int k) {
 // ---- A text page (MenuPage::text) ----
 void Menu::build_text() {
     const TextInput& t = *stack_.back().text;
-    std::string shown = escape(t.text);
+    std::string shown = t.password ? std::string(t.text.size(), '*') : escape(t.text);
     if (t.multiline)
         for (std::size_t at; (at = shown.find('\n')) != std::string::npos;) shown.replace(at, 1, "<br/>");
     impl_->doc->GetElementById("rows")->SetInnerRML(std::string("<div id=\"textbox\"") + (t.multiline ? " class=\"multi\"" : "") +
@@ -815,7 +904,7 @@ bool Menu::text_event(const SDL_Event& e) {
             return true;
         default: break;
         }
-        if ((e.key.mod & SDL_KMOD_CTRL) && e.key.key == SDLK_V)
+        if ((e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && e.key.key == SDLK_V)
             if (char* clip = SDL_GetClipboardText()) {
                 text_type(clip);
                 SDL_free(clip);
@@ -937,8 +1026,12 @@ void Menu::scroll_to_selected() {
 }
 
 void Menu::capture(std::string prompt, std::function<bool(const SDL_Event&)> on_event) {
-    capture_prompt_ = std::move(prompt);
     capture_ = std::move(on_event);
+    set_capture_prompt(std::move(prompt));
+}
+
+void Menu::set_capture_prompt(std::string prompt) {
+    capture_prompt_ = std::move(prompt);
     show_help();
 }
 
@@ -970,7 +1063,7 @@ void Menu::show_side() {
 
 void Menu::select(int i) {
     const MenuPage& p = stack_.back();
-    if (i < 0 || i >= static_cast<int>(p.items.size()) || p.items[static_cast<size_t>(i)].info || i == selected_) return;
+    if (i < 0 || i >= static_cast<int>(p.items.size()) || !p.items[static_cast<size_t>(i)].selectable() || i == selected_) return;
     if (auto* old = impl_->doc->GetElementById("r" + std::to_string(selected_))) old->SetClass("selected", false);
     selected_ = i;
     if (auto* e = impl_->doc->GetElementById("r" + std::to_string(selected_))) e->SetClass("selected", true);
@@ -985,7 +1078,7 @@ void Menu::move(int d) {
     int i = selected_;
     for (int k = 0; k < n; k++) {
         i = (i + d + n) % n;
-        if (!p.items[static_cast<size_t>(i)].info) {
+        if (p.items[static_cast<size_t>(i)].selectable()) {
             select(i);
             return;
         }
@@ -993,7 +1086,8 @@ void Menu::move(int d) {
 }
 
 void Menu::change(int d) {
-    if (stack_.empty() || static_cast<size_t>(selected_) >= stack_.back().items.size()) return; // closed by a change
+    if (stack_.empty() || static_cast<size_t>(selected_) >= stack_.back().items.size()) return;
+    if (!stack_.back().items[static_cast<std::size_t>(selected_)].selectable()) return; // closed by a change
     auto f = stack_.back().items[static_cast<size_t>(selected_)].change; // a copy: it may rebuild the pages
     if (!f) return;
     f(d);
@@ -1029,7 +1123,9 @@ void Menu::clear() {
 }
 
 void Menu::activate() {
+    if (stack_.empty() || static_cast<size_t>(selected_) >= stack_.back().items.size()) return;
     const MenuItem& it = stack_.back().items[static_cast<size_t>(selected_)];
+    if (!it.selectable()) return;
     if (it.activate) {
         auto f = it.activate; // a copy: it may push, pop or close
         f();
@@ -1148,8 +1244,159 @@ bool Menu::handle_event(const SDL_Event& e) {
     }
 }
 
+void Menu::set_play_hud(bool visible, int extend, const HudPlayer& player) {
+    impl_->hud_visible = visible;
+    impl_->hud_extend = extend;
+    impl_->hud_player = player;
+}
+
+void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t width, uint32_t height,
+                          std::span<const HudViewport> views, std::string_view version) {
+    (void)version;
+    if (!impl_->hud_doc) return;
+    std::string markup;
+    const auto px = [](float v) { return std::to_string(std::lround(v)) + "px"; };
+    for (const auto& view : views) {
+        const float sx = static_cast<float>(view.width) / 496.0f, sy = static_cast<float>(view.height) / 384.0f;
+        const auto position = [&](float x, float y) {
+            return "left:" + px(static_cast<float>(view.x) + x * sx) + ";top:" +
+                   px(static_cast<float>(view.y) + y * sy) + ";";
+        };
+        const auto label = [&](std::string_view text, float x, float y, float size, bool gold, std::string extra = {}) {
+            markup += std::string("<div class='hud-text") + (gold ? " gold" : "") + "' style='" +
+                      position(x, y) + "font-size:" + px(size * sy) + ";" + extra + "'>" +
+                      escape(std::string(text)) + "</div>";
+        };
+        const auto image = [&](const char* source, float x, float y, float size) {
+            markup += std::string("<img class='hud-img' src='") + source + "' style='" + position(x, y) +
+                      "width:" + px(size * sx) + ";height:" + px(size * sy) + ";'/>";
+        };
+        if (!view.player.name.empty()) {
+            const auto length = static_cast<float>(view.player.name.size());
+            label(view.player.name, 2, 56, std::min(12.0f, 86.0f / length), view.player.local,
+                  "width:" + px(46 * sx) + ";text-align:center;");
+            if (view.player.speaking) image("mic-speaking.png", 16, 73, 18);
+            else if (view.player.voice_visible) {
+                const std::string colour = view.player.voice_armed ? "#ffd34a" : "#aab1bc";
+                markup += "<div style='position:absolute;" + position(16, 73) + "'>";
+                const auto part = [&](float x, float y, float w, float h, std::string style) {
+                    markup += "<span style='position:absolute;left:" + px(x * sx) + ";top:" + px(y * sy) +
+                              ";width:" + px(w * sx) + ";height:" + px(h * sy) + ";" + style + "'/>";
+                };
+                const std::string border = "border:" + px(std::max(1.0f, sy)) + " " + colour + ";";
+                part(7, 0, 4, 8, border + "border-radius:" + px(4 * sy) + ";");
+                part(5, 5, 8, 7, border + "border-top-width:0;border-radius:0 0 " + px(6 * sy) + " " + px(6 * sy) + ";");
+                part(9, 13, 2, 3, "background-color:" + colour + ";");
+                part(6, 16, 8, 1, "background-color:" + colour + ";");
+                if (!view.player.voice_armed) part(9, 0, 2, 18, "background-color:#aab1bc;transform:rotate(-43deg);");
+                markup += "</div>";
+            }
+            // Reserve the microphone's space even when it is not currently speaking.
+            // Draw each line through the same escaped HUD text path as the player name.
+            std::string_view remaining = view.player.voice_status;
+            for (int line = 0; !remaining.empty() && line < 3; ++line) {
+                const auto end = remaining.find('\n');
+                const auto text = remaining.substr(0, end);
+                label(text, 2, 94 + line * 9, std::min(8.0f, 86.0f / static_cast<float>(text.size())), true,
+                      "width:" + px(46 * sx) + ";text-align:center;");
+                remaining = end == remaining.npos ? std::string_view{} : remaining.substr(end + 1);
+            }
+        }
+    }
+    if (markup != impl_->hud_markup) {
+        impl_->hud_doc->GetElementById("players")->SetInnerRML(markup);
+        impl_->hud_markup = std::move(markup);
+    }
+    impl_->hud_context->SetDimensions({static_cast<int>(width), static_cast<int>(height)});
+    impl_->hud_context->SetDensityIndependentPixelRatio(static_cast<float>(height) / 720.0f);
+    impl_->hud_context->Update();
+    impl_->gfx->BeginFrame(cmd, target, width, height);
+    impl_->hud_context->Render();
+    impl_->gfx->EndFrame();
+}
+
+bool Menu::capture_play_hud(uint32_t width, uint32_t height, std::span<const HudViewport> views,
+                           std::string_view version, std::vector<HudPixel>& result) {
+    auto* device = impl_->device;
+    const auto format = SDL_GetGPUSwapchainTextureFormat(device, impl_->window);
+    const bool rgba = format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+    const bool bgra = format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM || format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+    if (!rgba && !bgra) return false;
+    SDL_GPUTextureCreateInfo texture{};
+    texture.type = SDL_GPU_TEXTURETYPE_2D;
+    texture.format = format;
+    texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    texture.width = width;
+    texture.height = height;
+    texture.layer_count_or_depth = texture.num_levels = 1;
+    auto* target = SDL_CreateGPUTexture(device, &texture);
+    SDL_GPUTransferBufferCreateInfo buffer{};
+    buffer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    buffer.size = width * height * 4;
+    auto* download = target ? SDL_CreateGPUTransferBuffer(device, &buffer) : nullptr;
+    auto* cmd = download ? SDL_AcquireGPUCommandBuffer(device) : nullptr;
+    bool complete = false;
+    if (cmd) {
+        SDL_GPUColorTargetInfo clear{};
+        clear.texture = target;
+        clear.load_op = SDL_GPU_LOADOP_CLEAR;
+        clear.store_op = SDL_GPU_STOREOP_STORE;
+        auto* render = SDL_BeginGPURenderPass(cmd, &clear, 1, nullptr);
+        if (render) {
+            SDL_EndGPURenderPass(render);
+            render_play_hud(cmd, target, width, height, views, version);
+        }
+        auto* copy = render ? SDL_BeginGPUCopyPass(cmd) : nullptr;
+        if (!copy) {
+            SDL_CancelGPUCommandBuffer(cmd);
+            SDL_ReleaseGPUTransferBuffer(device, download);
+            SDL_ReleaseGPUTexture(device, target);
+            return false;
+        }
+        SDL_GPUTextureRegion from{};
+        from.texture = target;
+        from.w = width;
+        from.h = height;
+        from.d = 1;
+        SDL_GPUTextureTransferInfo to{};
+        to.transfer_buffer = download;
+        to.pixels_per_row = width;
+        to.rows_per_layer = height;
+        SDL_DownloadFromGPUTexture(copy, &from, &to);
+        SDL_EndGPUCopyPass(copy);
+        if (auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) {
+            if (SDL_WaitForGPUFences(device, true, &fence, 1)) {
+                if (const auto* pixels = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device, download, false))) {
+                    result.clear();
+                    for (uint32_t i = 0; i < width * height; ++i) {
+                        uint32_t pixel = pixels[i];
+                        if (!(pixel >> 24)) continue;
+                        if (rgba) pixel = (pixel & 0xff00ff00u) | ((pixel & 0xffu) << 16) | ((pixel >> 16) & 0xffu);
+                        result.push_back({i, pixel});
+                    }
+                    SDL_UnmapGPUTransferBuffer(device, download);
+                    complete = true;
+                }
+            }
+            SDL_ReleaseGPUFence(device, fence);
+        }
+    }
+    if (download) SDL_ReleaseGPUTransferBuffer(device, download);
+    if (target) SDL_ReleaseGPUTexture(device, target);
+    return complete;
+}
+
 void Menu::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t width, uint32_t height) {
-    if ((!open_ && !fps_shown_ && !net_shown_ && !loading_shown_ && !banner_shown_ && !cover_shown_) || !impl_->ctx) return;
+    if (impl_->hud_visible) {
+        const float full_width = static_cast<float>(496 + 2 * impl_->hud_extend);
+        const float scale = std::min(static_cast<float>(width) / full_width, static_cast<float>(height) / 384);
+        const HudViewport view{static_cast<int>(std::lround((width - 496 * scale) / 2)),
+                               static_cast<int>(std::lround((height - 384 * scale) / 2)),
+                               static_cast<int>(std::lround(496 * scale)), static_cast<int>(std::lround(384 * scale)),
+                               impl_->hud_player};
+        render_play_hud(cmd, swapchain, width, height, {&view, 1});
+    }
+    if ((!open_ && !fps_shown_ && !net_shown_ && !loading_shown_ && !banner_shown_ && !cover_shown_ && impl_->net_brand_version.empty()) || !impl_->ctx) return;
     impl_->ctx->SetDimensions(Rml::Vector2i(static_cast<int>(width), static_cast<int>(height)));
     impl_->ratio = static_cast<float>(height) / 720.0f;
     impl_->ctx->SetDensityIndependentPixelRatio(static_cast<float>(height) / 720.0f);

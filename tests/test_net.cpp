@@ -1,5 +1,6 @@
 #include "test.hpp"
 
+#include "net/direct.hpp"
 #include "net/digest.hpp"
 #include "net/session.hpp"
 #include "net/stun.hpp"
@@ -53,6 +54,94 @@ struct Seen {
     template <class F> bool wait(F done, int ms = 5000) {
         std::unique_lock g(lock);
         return changed.wait_for(g, std::chrono::milliseconds(ms), done);
+    }
+};
+
+// A small local TURN relay for the voice test. Its advertised addresses are
+// public test addresses; only this test socket actually carries the media.
+struct VoiceRelay {
+    UdpSocket socket;
+    std::jthread thread;
+    struct Allocation { Address client, relay; };
+    std::vector<Allocation> allocations;
+    VoiceRelay() {
+        socket.open(0);
+        thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                socket.wait(1);
+                while (auto d = socket.receive()) handle(*d);
+            }
+        });
+    }
+    ~VoiceRelay() { thread.request_stop(); thread.join(); }
+    Address server() const { return {0x7F000001u, socket.port()}; }
+    static void be16(std::vector<uint8_t>& out, uint16_t n) {
+        out.push_back(static_cast<uint8_t>(n >> 8)); out.push_back(static_cast<uint8_t>(n));
+    }
+    static void be32(std::vector<uint8_t>& out, uint32_t n) {
+        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(n >> (8 * k)));
+    }
+    static void attr(std::vector<uint8_t>& out, uint16_t type, const std::vector<uint8_t>& value) {
+        be16(out, type); be16(out, static_cast<uint16_t>(value.size()));
+        out.insert(out.end(), value.begin(), value.end());
+        while (out.size() % 4) out.push_back(0);
+    }
+    static std::vector<uint8_t> xor_address(const Address& address) {
+        std::vector<uint8_t> value{0, 1};
+        be16(value, static_cast<uint16_t>(address.port ^ 0x2112));
+        be32(value, address.ip ^ 0x2112A442u);
+        return value;
+    }
+    static std::vector<uint8_t> response(uint16_t type, const std::array<uint8_t, 12>& id) {
+        std::vector<uint8_t> out;
+        be16(out, type); be16(out, 0); be32(out, 0x2112A442u);
+        out.insert(out.end(), id.begin(), id.end());
+        return out;
+    }
+    static void length(std::vector<uint8_t>& out) {
+        const auto size = static_cast<uint16_t>(out.size() - 20);
+        out[2] = static_cast<uint8_t>(size >> 8); out[3] = static_cast<uint8_t>(size);
+    }
+    void handle(const UdpSocket::Datagram& d) {
+        const auto m = stun::parse(d.data);
+        if (!m) return;
+        if (m->type == 0x0016) { // Send indication from one allocated client.
+            const auto peer = m->xor_address(0x0012);
+            const auto* data = m->find(0x0013);
+            if (!peer || !data) return;
+            const auto from = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
+                return a.client.same_place(d.from);
+            });
+            const auto to = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
+                return a.relay.same_place(*peer);
+            });
+            if (from == allocations.end() || to == allocations.end()) return;
+            auto out = response(0x0017, m->id); // Data indication to the other client.
+            attr(out, 0x0012, xor_address(from->relay));
+            attr(out, 0x0013, *data);
+            length(out);
+            socket.send_to(to->client, out);
+            return;
+        }
+        if (m->type == 0x0003) { // Allocate success.
+            auto found = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
+                return a.client.same_place(d.from);
+            });
+            if (found == allocations.end()) {
+                const uint16_t port = static_cast<uint16_t>(50000 + allocations.size());
+                allocations.push_back({d.from, {0xC6336401u, port}}); // 198.51.100.1
+                found = allocations.end() - 1;
+            }
+            auto out = response(0x0103, m->id);
+            attr(out, 0x0016, xor_address(found->relay));
+            length(out);
+            socket.send_to(d.from, out);
+            return;
+        }
+        if (m->type == 0x0008 || m->type == 0x0004) {
+            auto out = response(static_cast<uint16_t>(m->type | 0x0100), m->id);
+            socket.send_to(d.from, out);
+        }
     }
 };
 
@@ -149,6 +238,25 @@ TEST_CASE("net session: a host alone, a player joining the game in progress and 
     for (const auto& [f, in] : host_seen.inputs[1])
         right = right && (f < taken_at ? in == InputBytes{0xFF, 0xFF, 0xFF, 0xFF} : in == InputBytes{0x10, 0xFF, 0xFE, 0xFF});
     CHECK(right); // none up to the hand-over, the player's from it
+}
+
+TEST_CASE("net session: Bot joins only the requested room stage") {
+    Seen seen;
+    Session host(seen.callbacks(), 42);
+    CHECK(host.host("host", 2));
+    const GameInfo game{host.session_id(), 42, "host", 2, 1, false, Address{0x7F000001u, host.port()}, {}};
+    const auto refused = [&](Session::JoinMode mode, const std::string& why) {
+        Session bot({}, 42);
+        CHECK(bot.join(game, "bot", mode));
+        for (int i = 0; i < 100 && bot.join_refusal().empty(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_EQ(bot.join_refusal(), why);
+    };
+    refused(Session::JoinMode::fresh_cabinet, "the game has not started");
+    host.start(StartInfo{});
+    CHECK(seen.wait([&] { return seen.started; }));
+    refused(Session::JoinMode::waiting_room, "the game has already started");
+    CHECK(host.fresh_cabinet(1));
 }
 
 // A joiner still catching up asks for its cabinet from where it will meet the others (0.1.0-preview5.1): the host hands
@@ -449,4 +557,153 @@ TEST_CASE("net update: versions compared as the releases' tags, the newest newer
     CHECK(b.has_value() && b->version == "0.1.0" && b->page == "r010");
     CHECK(!newer_release(*list, "0.1.0").has_value());
     CHECK(!newer_release(*list, "0.1.1-preview1").has_value());
+}
+
+TEST_CASE("net session: room voice needs opt-in at both ends and leaves gameplay inputs intact") {
+    VoiceRelay relay;
+    Seen host_seen, guest_seen;
+    Session host(host_seen.callbacks(), 42), guest(guest_seen.callbacks(), 42);
+    CHECK(host.host("host", 2));
+    GameInfo game{host.session_id(), 42, "host", 2, 1, false, Address{0x7F000001u, host.port()}, {}};
+    CHECK(guest.join(game, "guest"));
+    auto wait = [](auto done) {
+        for (int i = 0; i < 300; ++i) {
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    CHECK(wait([&] { return guest.greeted() && host.ready_players() == 2; }));
+    const std::vector<uint8_t> audio{1, 2, 3}, reply{4, 5};
+    CHECK(!host.set_voice_enabled(true)); // no approved relay, no voice on the game's socket
+    CHECK(!host.send_voice(audio));
+    CHECK(host.configure_voice_relay({relay.server()}, "host", "test"));
+    CHECK(guest.configure_voice_relay({relay.server()}, "guest", "test"));
+    // Account identity is an optional extension, independent of voice permission.
+    host.set_player_ticket(std::string(43,'A'));guest.set_player_ticket(std::string(43,'B'));
+    CHECK(wait([&] { return guest.player_tickets()[0]==std::string(43,'A') && host.player_tickets()[1]==std::string(43,'B'); }));
+    host.set_player_ticket("invalid");CHECK_EQ(host.player_tickets()[0],std::string(43,'A'));
+    guest.set_player_ticket("");CHECK(wait([&] { return host.player_tickets()[1].empty(); }));
+    CHECK(wait([&] { return host.voice_relay_ready() && guest.voice_relay_ready(); }));
+    CHECK(host.set_voice_enabled(true));
+    CHECK(wait([&] { return guest.voice_peers()[0]; }));
+    CHECK(!host.voice_peers()[1]);
+    CHECK(!host.send_voice(audio));
+    CHECK(!guest.send_voice(audio));
+    CHECK(guest.set_voice_enabled(true));
+    CHECK(wait([&] { return host.voice_peers()[1]; }));
+    CHECK(!host.send_voice({}));
+    CHECK(!host.send_voice(std::vector<uint8_t>(Session::kVoiceBytes + 1)));
+    host.start(StartInfo{});
+    CHECK(guest_seen.wait([&] { return guest_seen.started; }));
+    const InputBytes input{0xBE, 0xFF, 0xFF, 0xFF};
+    host.local_input(1, input);
+    CHECK(host.send_voice(audio));
+    CHECK(guest.send_voice(reply));
+    auto hears = [&](Session& session, uint8_t seat, const auto& data) {
+        return wait([&] {
+            const auto packets = session.receive_voice();
+            for (const auto& packet : packets)
+                if (packet.seat == seat && packet.data == data) return true;
+            return false;
+        });
+    };
+    CHECK(hears(guest, 0, audio));
+    CHECK(hears(host, 1, reply));
+    // Speech pre-roll plus a queued capture batch must survive existing receiver rate limits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(140));
+    for (uint8_t frame = 0; frame < 12; ++frame) CHECK(host.send_voice(std::vector<uint8_t>{0x7E, frame}));
+    std::vector<uint8_t> burst;
+    CHECK(wait([&] {
+        for (const auto& packet : guest.receive_voice())
+            if (packet.data.size() == 2 && packet.data[0] == 0x7E) burst.push_back(packet.data[1]);
+        return burst.size() == 12;
+    }));
+    for (std::size_t frame = 0; frame < burst.size(); ++frame) CHECK_EQ(burst[frame], frame);
+    host.set_voice_room_secret(std::string(43, 'A'));
+    CHECK(wait([&] { return guest.voice_room_secret() == std::string(43, 'A'); }));
+    CHECK(guest_seen.wait([&] {
+        for (const auto& [frame, bytes] : guest_seen.inputs[0])
+            if (frame == 1 && bytes == input) return true;
+        return false;
+    }));
+    guest.set_voice_enabled(false);
+    CHECK(wait([&] { return !host.voice_peers()[1]; }));
+    CHECK(!host.send_voice(audio));
+    CHECK(!guest.send_voice(reply));
+    CHECK(guest.receive_voice().empty());
+    // Turning voice off does not stop the game's inputs.
+    host.local_input(2, input);
+    CHECK(guest_seen.wait([&] {
+        for (const auto& [frame, bytes] : guest_seen.inputs[0])
+            if (frame == 2 && bytes == input) return true;
+        return false;
+    }));
+    guest.set_voice_enabled(true);
+    CHECK(wait([&] { return host.voice_peers()[1]; }));
+    CHECK(guest.receive_voice().empty()); // old voice is discarded across Off / On
+    CHECK(host.send_voice(audio));
+    CHECK(guest.send_voice(reply));
+    CHECK(hears(guest, 0, audio));
+    CHECK(hears(host, 1, reply));
+}
+
+TEST_CASE("Arcade Link: independent room voice shares credentials and carries audio in both directions") {
+    VoiceRelay relay;
+    DirectRoom host(42, {}, true), guest(42, {}, true);
+    Session host_voice({}, 0), guest_voice({}, 0);
+    CHECK(host.host("arcade voice", 2));
+    CHECK(guest.join({0x7F000001u, host.port()}, "guest"));
+    const auto pump = [](DirectRoom& room, Session& voice) {
+        voice.update_voice_link(room.voice_link(), [&](uint8_t seat, std::span<const uint8_t> data) {
+            room.send_voice_control(seat, data);
+        });
+    };
+    const auto wait = [&](auto done) {
+        for (int i = 0; i < 400; ++i) {
+            pump(host, host_voice);
+            pump(guest, guest_voice);
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    CHECK(wait([&] { return host_voice.session_id() != 0 && host_voice.session_id() == guest_voice.session_id(); }));
+    CHECK(!host_voice.set_voice_enabled(true));
+    const std::string secret(43, 'A');
+    host_voice.set_voice_room_secret(secret);
+    CHECK(wait([&] { return guest_voice.voice_room_secret() == secret; }));
+    CHECK(host_voice.configure_voice_relay({relay.server()}, "host", "test"));
+    CHECK(guest_voice.configure_voice_relay({relay.server()}, "guest", "test"));
+    CHECK(wait([&] { return host_voice.voice_relay_ready() && guest_voice.voice_relay_ready(); }));
+    CHECK(host_voice.set_voice_enabled(true));
+    CHECK(guest_voice.set_voice_enabled(true));
+    CHECK(wait([&] { return host_voice.voice_peers()[1] && guest_voice.voice_peers()[0]; }));
+
+    guest.set_ready(true);
+    host.set_ready(true);
+    CHECK(wait([&] { return host.can_start(); }));
+    CHECK(host.start());
+    CHECK(wait([&] { return guest.started(); }));
+    const std::vector<uint8_t> audio{1, 2}, reply{3, 4};
+    CHECK(host_voice.send_voice(audio));
+    CHECK(guest_voice.send_voice(reply));
+    bool host_heard = false, guest_heard = false;
+    CHECK(wait([&] {
+        for (const auto& packet : host_voice.receive_voice())
+            host_heard |= packet.seat == 1 && packet.data == reply;
+        for (const auto& packet : guest_voice.receive_voice())
+            guest_heard |= packet.seat == 0 && packet.data == audio;
+        return host_heard && guest_heard;
+    }));
+    guest_voice.clear_voice_relay();
+    CHECK(wait([&] { return !host_voice.voice_peers()[1]; }));
+    CHECK(!host_voice.send_voice(audio));
+    CHECK(host.started() && guest.started());
+    std::vector<uint8_t> cabinet_packet;
+    host.ring_send(reply.data(), reply.size());
+    CHECK(guest.ring_receive(cabinet_packet));
+    CHECK(cabinet_packet == reply);
+    guest.leave();
+    CHECK(wait([&] { return !host.view().ended.empty(); }));
 }

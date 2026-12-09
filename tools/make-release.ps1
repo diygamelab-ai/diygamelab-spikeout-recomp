@@ -4,8 +4,8 @@ param(
     [string]$LinuxExe = "",                            # the Linux JIT window, copied out of WSL (optional)
     [string]$Deps = "build-jit\_deps",                 # FetchContent's sources (their licences)
     [string]$Out = "build-jit\release",
-    [string]$Signer = "")                              # update_sign.exe: each download signed (<file>.sig), with
-                                                       # the secret in SPIKEOUT_UPDATE_SECRET(_FILE) (docs/updating.md)
+    [string]$Signer = "",                              # update_sign.exe (docs/updating.md)
+    [string]$Python = "python")                        # Python 3 for release icon verification
 # The downloads: the game's window built with the JIT (the game is translated from the player's own ROM set at its
 # first start; nothing made from the ROM is inside), stripped, with the licences and a short readme:
 #   spikeout-<version>-windows-x64.zip, spikeout-<version>-linux-x64.tar.gz
@@ -123,10 +123,15 @@ function stage([string]$name, [string]$exe, [string]$exe_name) {
 
 $win = stage "spikeout-$Version-windows-x64" $WindowsExe "spikeout.exe"
 strip (Join-Path $win "spikeout.exe")
+& $Python "$PSScriptRoot/verify-release-icons.py" windows (Join-Path $win "spikeout.exe")
+if ($LASTEXITCODE -ne 0) { throw "Windows release icon verification failed" }
 Compress-Archive -Path "$win\*" -DestinationPath (Join-Path $Out "spikeout-$Version-windows-x64.zip")
 
 if ($LinuxExe) {
     $lin = stage "spikeout-$Version-linux-x64" $LinuxExe "spikeout"
+    Copy-Item "$repo/assets/icon/diygamelab.png" (Join-Path $lin "spikeout.png")
+    & $Python "$PSScriptRoot/verify-release-icons.py" linux (Join-Path $lin "spikeout")
+    if ($LASTEXITCODE -ne 0) { throw "Linux release icon verification failed" }
     $wsl_dir = (wsl -e wslpath -a ($lin -replace '\\', '/')).Trim()
     $wsl_out = (wsl -e wslpath -a ((Resolve-Path $Out).Path -replace '\\', '/')).Trim()
     wsl -e bash -c "strip '$wsl_dir/spikeout' && chmod +x '$wsl_dir/spikeout' && cd '$wsl_out' && tar -czf 'spikeout-$Version-linux-x64.tar.gz' --owner=0 --group=0 'spikeout-$Version-linux-x64'"

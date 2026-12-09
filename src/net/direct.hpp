@@ -16,6 +16,7 @@
 #pragma once
 
 #include "net/udp.hpp"
+#include "net/voice_room_link.hpp"
 
 #include <array>
 #include <chrono>
@@ -76,6 +77,8 @@ public:
         std::string name;
     };
     struct View {
+        uint64_t id = 0;
+        Address host;
         uint8_t seats = 0;
         uint8_t my_seat = 0xFF; // (0xFF: not seated yet)
         bool started = false;
@@ -85,7 +88,7 @@ public:
         std::string ended; // why the room ended ("" while it goes on)
     };
 
-    explicit DirectRoom(uint64_t build, std::function<void(const std::string&)> log = {});
+    explicit DirectRoom(uint64_t build, std::function<void(const std::string&)> log = {}, bool voice_capable = false);
     ~DirectRoom();
     DirectRoom(const DirectRoom&) = delete;
     DirectRoom& operator=(const DirectRoom&) = delete;
@@ -102,14 +105,16 @@ public:
     // to theirs.
     void expect(const std::vector<Address>& addresses);
     // A room of `seats` cabinets (2-4) on game port `port` (0: any); the host is seat 0.
-    bool host(const std::string& name, uint8_t seats, uint16_t port = 0);
+    bool host(const std::string& name, uint8_t seats, uint16_t port = 0, bool voice_only = false);
     // Join the room at `host` (or at whichever of `hosts` answers: the lobby's list of the host's addresses).
-    bool join(const Address& host, const std::string& name);
-    bool join(const std::vector<Address>& hosts, const std::string& name);
+    bool join(const Address& host, const std::string& name, uint64_t expected_room = 0);
+    bool join(const std::vector<Address>& hosts, const std::string& name, uint64_t expected_room = 0);
     const std::string& error() const { return error_; }
     uint16_t port() const;
 
     View view() const;
+    VoiceRoomLink voice_link();
+    void send_voice_control(uint8_t seat, std::span<const uint8_t> data);
     // This player ready (or not any more), before the start.
     void set_ready(bool ready);
     // The host: whether the room can start (every seat taken, ready, every pair connected directly), and why not.
