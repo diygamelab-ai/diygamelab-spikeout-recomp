@@ -28,7 +28,7 @@ bundle_id=io.github.tastyrepublic.spikeout-recomp
 if [ "$local_multiplayer" = 1 ]; then
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'DIY releases require MAJOR.MINOR.PATCH.' >&2; exit 1; }
     case "$platform" in
-        macos-*) name="diygamelab-spikeout-recomp-$version" ;;
+        macos-arm64) name="diygamelab-spikeout-recomp-$version" ;;
         *) name="diygamelab-spikeout-recomp-$version-$platform" ;;
     esac
     app_name='Spikeout Local Multiplayer'

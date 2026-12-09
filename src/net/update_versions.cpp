@@ -103,7 +103,11 @@ const char* platform() {
 std::string download_name(std::string_view version) {
     const std::string p = platform();
     if (p.empty() || version.empty()) return {};
-    return "spikeout-" + std::string(version) + "-" + p + (p.rfind("linux", 0) == 0 ? ".tar.gz" : ".zip");
+    if (p == "macos-arm64") return "diygamelab-spikeout-recomp-" + std::string(version) + ".zip";
+    if (p == "windows-x64" || p == "macos-x64")
+        return "diygamelab-spikeout-recomp-" + std::string(version) + "-" + p + ".zip";
+    if (p == "linux-x64") return "spikeout-" + std::string(version) + "-" + p + ".tar.gz";
+    return {};
 }
 
 } // namespace net

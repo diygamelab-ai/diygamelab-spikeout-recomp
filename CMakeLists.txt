@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.16
+    VERSION 0.2.17
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -92,7 +92,7 @@ target_link_libraries(m3runtime PUBLIC ppc PRIVATE moira minimp3 spikeout_warnin
 # The default is the project version. Release automation can override it with
 # its tag without the "v", and local builds can use a "-dev" suffix to skip update checks.
 set(SPIKEOUT_VERSION "${PROJECT_VERSION}" CACHE STRING "This build's version (a release: its tag without the v)")
-set(SPIKEOUT_RELEASES_URL "https://api.github.com/repos/tastyrepublic/spikeout-recomp/releases?per_page=30" CACHE STRING "The releases checked for a newer version (GitHub's API)")
+set(SPIKEOUT_RELEASES_URL "https://api.github.com/repos/diygamelab-ai/diygamelab-spikeout-recomp/releases?per_page=30" CACHE STRING "The releases checked for a newer version (GitHub's API)")
 add_library(m3net src/net/udp.cpp src/net/session.cpp src/net/direct.cpp src/net/stun.cpp src/net/digest.cpp src/net/compress.cpp src/net/update_versions.cpp)
 target_include_directories(m3net PUBLIC src)
 target_compile_definitions(m3net PUBLIC SPIKEOUT_VERSION="${SPIKEOUT_VERSION}")
@@ -227,7 +227,7 @@ endif()
 # The in-game update (src/net/install.hpp, docs/updating.md): a newer release downloaded, checked against the
 # project's update key (Monocypher EdDSA; tools/update_sign.c signs the downloads in the release workflow), put in
 # place of the program and started. SPIKEOUT_UPDATE_KEY: the public key (hex); empty: the game never installs.
-set(SPIKEOUT_UPDATE_KEY "9fbdba2f72c5d62f0064caf73ec14bb9ff11c9cf9142bbd075cc9f3a2ef692b3" CACHE STRING "The project's update key (public, hex: tools/update_sign.c keygen, 2026-11-17); empty: no in-game installing")
+set(SPIKEOUT_UPDATE_KEY "8014c39077a12fd2098122f32f67d234e365522a90f1e6371cfff03632a3bcd6" CACHE STRING "DIY Game Lab public update signing key; empty: no in-game installing")
 add_library(m3install src/net/install.cpp)
 target_link_libraries(m3install PUBLIC m3net m3runtime PRIVATE spikeout_warnings)
 target_compile_definitions(m3install PRIVATE SPIKEOUT_UPDATE_KEY="${SPIKEOUT_UPDATE_KEY}")

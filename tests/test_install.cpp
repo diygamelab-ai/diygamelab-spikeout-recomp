@@ -111,7 +111,7 @@ std::string make_tar_gz(const std::vector<File>& files) {
 #ifdef _WIN32
 constexpr const char* kProgram = "spikeout.exe";
 #elif defined(__APPLE__)
-constexpr const char* kProgram = "Spikeout.app/Contents/MacOS/spikeout";
+constexpr const char* kProgram = "Spikeout Local Multiplayer.app/Contents/MacOS/spikeout";
 #else
 constexpr const char* kProgram = "spikeout";
 #endif
@@ -131,6 +131,11 @@ TEST_CASE("net install: SHA-256 as FIPS 180-4's examples, in pieces too") {
 
 TEST_CASE("net install: a release's download for this system found with its signature, else none") {
     const std::string name = download_name("0.2.0");
+    const std::string system = platform();
+    if (system == "macos-arm64") CHECK_EQ(name, std::string("diygamelab-spikeout-recomp-0.2.0.zip"));
+    if (system == "windows-x64" || system == "macos-x64")
+        CHECK_EQ(name, "diygamelab-spikeout-recomp-0.2.0-" + system + ".zip");
+    if (system == "linux-x64") CHECK_EQ(name, std::string("spikeout-0.2.0-linux-x64.tar.gz"));
     if (name.empty()) return; // (a system with no downloads)
     const std::string list = R"([{"tag_name":"v0.2.0","draft":false,"prerelease":false,"html_url":"page","assets":[
         {"name":")" + name + R"(","browser_download_url":"u1","size":1234,"digest":"sha256:ab","state":"uploaded"},

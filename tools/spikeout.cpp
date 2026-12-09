@@ -6128,7 +6128,7 @@ int main(int argc, char** argv) {
         else if (const std::string why = net::install::cant_install(*install_place); !why.empty()) cant = "Can't install here: " + why + ".";
         if (!cant.empty()) {
             p.items.push_back({cant, "", {}, {}, {}, true});
-        } else if (netgame) {
+        } else if (netgame || direct_room) {
             p.items.push_back({"Install it after the network game", "Restarting would take you out of the room.", {}, {}, {}, true});
         } else {
             switch (update_download.stage()) {
@@ -6217,7 +6217,7 @@ int main(int argc, char** argv) {
                                    changed();
                                }});
         // (the version an update replaced, kept beside the game until the next update: started again from here)
-        if (install_place && !netgame && !update_install_off && net::install::can_go_back(*install_place))
+        if (install_place && !netgame && !direct_room && !update_install_off && net::install::can_go_back(*install_place))
             if (const auto last = net::install::read_state(*install_place); last && !last->from.empty())
                 p.items.push_back({"Go back to version " + last->from,
                                    "The version before the last update, kept beside the game. The game closes and starts "

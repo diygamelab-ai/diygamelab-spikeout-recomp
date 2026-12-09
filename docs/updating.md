@@ -1,7 +1,6 @@
 # Updating from inside the game
 
-The update check (step 1, `src/net/update.*`) asks GitHub's release list at start and says when a newer version
-is out. The in-game update (step 2, `src/net/install.*`, the owner's OK of 2026-11-17) installs it: the release
+The normal game window checks the DIY Game Lab fork's public GitHub Releases at startup when **Game → Check for updates** is on. Independent player windows skip the check. When a newer published version is available, the game shows a notice. The in-game updater installs it: the release
 for this computer is downloaded, checked, put in place of the running program and started; the version before
 is kept to go back to.
 
@@ -29,9 +28,16 @@ is kept to go back to.
 
 GitHub's release list already gives each file's `name`, `browser_download_url`, `size` and `digest`
 (`sha256:...`, worked out by GitHub at upload). `net::newer_release` takes, from the newest newer release, the
-download for this computer, `spikeout-<version>-<platform>.zip` (`.tar.gz` on Linux; platforms `windows-x64`,
-`linux-x64`, `macos-arm64`, `macos-x64`, as `tools/package-release.sh` names them), and its signature
-`<name>.sig`. A release without both: told, not installable.
+download for this computer and the matching `.sig` file. The Release workflow creates a draft with signed
+packages. Publish the numeric release only after testing. A draft never appears in the game. A release
+without its download and signature is announced but cannot be installed from the game.
+
+| Target | Signed download |
+| --- | --- |
+| Mac (Apple silicon) | `diygamelab-spikeout-recomp-<version>.zip` |
+| Mac (Intel) | `diygamelab-spikeout-recomp-<version>-macos-x64.zip` |
+| Windows x64 | `diygamelab-spikeout-recomp-<version>-windows-x64.zip` |
+| Linux x64 | `spikeout-<version>-linux-x64.tar.gz` |
 
 `net::install::Download` (libcurl, a thread of its own; `src/net/install_download.cpp`) fetches the signature,
 then the download into `spikeout-update/download/` beside the program (the same drive, so that every later step
@@ -70,7 +76,7 @@ Any failure puts back what was moved. Then `spikeout-update/state.txt` says what
 - **Windows**: `spikeout.exe`, README/LICENSE/THIRD-PARTY-NOTICES.
 - **Linux** (and the Steam Deck): `spikeout`, the text files, `spikeout.png`, `add-to-menu.sh` (its menu entry
   points at the folder: still right).
-- **macOS**: the whole `Spikeout.app` (found from the running program, `Contents/MacOS/spikeout`). Its ad-hoc
+- **macOS**: the whole `Spikeout Local Multiplayer.app` (found from the running program, `Contents/MacOS/spikeout`). Its ad-hoc
   signature travels in the zip; a file downloaded by the game has no quarantine mark, so Gatekeeper doesn't ask
   again. Not installable when macOS runs the app translocated (opened straight from Downloads: a read-only
   hidden copy, `/AppTranslocation/` in its path): the page says to move it to Applications.
@@ -97,7 +103,7 @@ until the next update.
 - `-dev` builds (they don't check), gamerun, the C++ reference build unless built with a key.
 - A build without `SPIKEOUT_UPDATE_KEY`, or without libcurl, or for a system with no downloads.
 - A program folder this user can't write in (Program Files, a read-only mount), macOS translocation.
-- In a network game.
+- In a Network Play or Arcade Link room. Close extra player windows before updating the main app.
 - `SPIKEOUT_UPDATE_INSTALL=0` (tests).
 
 ## Network play
@@ -115,11 +121,12 @@ lobby's "games on another version" line leads to it).
                                      SPIKEOUT_UPDATE_SECRET_FILE names)
     update_sign check KEY FILE...    each FILE.sig checked
 
-Made once: `keygen`, the public key into CMake's `SPIKEOUT_UPDATE_KEY` default, the secret into the GitHub
-secret (`gh secret set SPIKEOUT_UPDATE_SECRET < SECRETFILE`) and a copy kept safe off the repository. Losing it
-means a new key, and players update by hand once (their game only trusts the old one). The release workflow
-signs the downloads (warns and leaves them unsigned without the secret) and checks the signatures against the
-key in `CMakeLists.txt`. `tools/make-release.ps1 -Signer build\update_sign.exe` signs local builds.
+Set CMake's `SPIKEOUT_UPDATE_KEY` to the DIY Game Lab public key. Keep the private key and its backup
+outside the repository. The release workflow reads the fork's `SPIKEOUT_UPDATE_SECRET`, signs each download
+and checks its signature against the public key in `CMakeLists.txt`. For local builds, set
+`SPIKEOUT_UPDATE_SECRET_FILE` to the private key's path and run `update_sign sign` on the final ZIPs.
+Players using a build with no key, or a build that trusts a different key, need to install the first
+DIY Game Lab signed build manually.
 
 ## Tests
 

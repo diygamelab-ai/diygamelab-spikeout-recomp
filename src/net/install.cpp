@@ -54,7 +54,7 @@ constexpr const char* kKey = "";
 #if defined(_WIN32)
 constexpr const char* kProgramInDownload = "spikeout.exe";
 #elif defined(__APPLE__)
-constexpr const char* kProgramInDownload = "Spikeout.app";
+constexpr const char* kProgramInDownload = "Spikeout Local Multiplayer.app";
 #else
 constexpr const char* kProgramInDownload = "spikeout";
 #endif
@@ -120,7 +120,7 @@ Place place_of(const fs::path& program) {
     p.program = program;
     p.unit = program;
 #ifdef __APPLE__
-    // .../Spikeout.app/Contents/MacOS/spikeout: the whole bundle is what's replaced
+    // .../<game>.app/Contents/MacOS/spikeout: the whole bundle is what's replaced
     const fs::path macos = program.parent_path(), contents = macos.parent_path(), bundle = contents.parent_path();
     if (macos.filename() == "MacOS" && contents.filename() == "Contents" && bundle.extension() == ".app") p.unit = bundle;
 #endif

@@ -7,7 +7,7 @@ name: Release
 # release with them (published by the owner, by hand). CI has no ROM: the downloads are started on real machines
 # before publishing.
 #
-# Started by pushing a branch release-build/VERSION (e.g. release-build/0.1.0-preview2), or by hand (Actions > Release
+# Started by pushing a branch release-build/VERSION (e.g. release-build/0.2.17), or by hand (Actions > Release
 # > Run workflow) once this file is on main. LLVM, and OpenSSL where it is built in, are built once per system and
 # kept in the cache (the first run takes a few hours; later ones 30-60 minutes).
 
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The version, without v (e.g. 0.1.0-preview2)
+        description: The numeric version without v (e.g. 0.2.17)
         required: true
 
 permissions:
@@ -79,7 +79,7 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 4 --target spikeout-jit
       - name: Pack
-        run: PYTHON=python tools/package-release.sh "$VERSION" windows-x64 build/spikeout-jit.exe build out
+        run: SPIKEOUT_LOCAL_MULTIPLAYER=1 PYTHON=python tools/package-release.sh "$VERSION" windows-x64 build/spikeout-jit.exe build out
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -229,16 +229,15 @@ jobs:
       - name: What it needs from the system
         run: otool -L build/spikeout-jit
       - name: Pack
-        run: OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" ${{ matrix.platform }} build/spikeout-jit build out
+        run: SPIKEOUT_LOCAL_MULTIPLAYER=1 OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" ${{ matrix.platform }} build/spikeout-jit build out
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
           path: out/*.zip
 
-  # A draft release with what was built (the Mac's only if it built: it's the first Mac build). Published by the owner.
+  # Publish the draft by hand after the platform packages and signatures have been checked.
   release:
     needs: [windows, linux, macos]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -255,15 +254,16 @@ jobs:
           # (each download signed into <file>.sig with the project's update key, kept in this secret only; the game
           # installs only a download whose signature matches the public key built into it, CMake's SPIKEOUT_UPDATE_KEY)
           if [ -z "$SPIKEOUT_UPDATE_SECRET" ]; then
-            echo "::warning::No SPIKEOUT_UPDATE_SECRET: the downloads aren't signed, so the game won't install this version itself (it still says it's out)"
-            exit 0
+            echo "::error::SPIKEOUT_UPDATE_SECRET is required to sign the release packages"
+            exit 1
           fi
           cc -O2 -Ithird_party/monocypher -Isrc tools/update_sign.c third_party/monocypher/monocypher.c -o update_sign
           downloads=$(ls files/* | grep -v -- '-debug-symbols\.')
           ./update_sign sign $downloads
           # (the secret and the key the game was built with must be a pair: checked, else the game would refuse them)
           key=$(sed -n 's/^set(SPIKEOUT_UPDATE_KEY "\([0-9a-f]*\)".*/\1/p' CMakeLists.txt)
-          if [ -n "$key" ]; then ./update_sign check "$key" $downloads; else echo "::warning::CMake's SPIKEOUT_UPDATE_KEY is empty: this version's game installs no updates"; fi
+          test -n "$key" || { echo "::error::CMake has no update public key"; exit 1; }
+          ./update_sign check "$key" $downloads
           rm update_sign
       - name: The draft release
         env:
@@ -276,8 +276,8 @@ jobs:
           fi
           # (the players' downloads only; the debug symbols, for reading crash reports (the owner, 2026-11-09), in a
           # draft of their own that stays a draft: seen by the repo's owner only, kept as long as wanted)
-          gh release create "v$VERSION" $(ls files/* | grep -v -- '-debug-symbols\.') --draft --prerelease --target "$GITHUB_SHA" \
-            --title "$VERSION (test build)" --notes "A test build, made by the Release workflow from $GITHUB_SHA. Not published yet."
+          gh release create "v$VERSION" $(ls files/* | grep -v -- '-debug-symbols\.') --draft --target "$GITHUB_SHA" \
+            --title "$VERSION" --notes "Built and signed from $GITHUB_SHA. Publish after acceptance testing."
           if [ "$(gh release view "symbols-v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then gh release delete "symbols-v$VERSION" --yes; fi
           gh release create "symbols-v$VERSION" files/*-debug-symbols.* --draft --target "$GITHUB_SHA" \
             --title "Debug symbols for $VERSION (never publish)" \
