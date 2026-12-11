@@ -322,6 +322,10 @@ screens the 3D is in the middle, and what it has past the arcade's screen
 `gamerun --wide 93` writes widescreen screenshots as the window draws them
 (16:9), and `--dump-layers` each tile layer's whole name table.
 
+With the Widescreen HUD on, the enlarged in-game radar (Start) moves its
+yellow frame together with the picture, so the radar is no longer clipped
+at its original position (upstream issue 49).
+
 The title's doors (between the character select and the map) and its
 strips (after the attract sequence) are parts of one tile map (0x53, the
 whole title, 62 x 48), drawn by the game each frame at the screen's edge,

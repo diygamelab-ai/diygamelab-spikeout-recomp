@@ -184,6 +184,7 @@ div { display: block; }
 .row.btn.dim { color: #6a605c; border-color: #4a403c; }
 .row.btn.dim.selected { color: #2a1a16; }
 .row.btn.info { height: 36dp; line-height: 34dp; font-size: 25dp; font-weight: 600; margin: 10dp 70dp 6dp 70dp; color: #8a7a74; }
+.row.btn.long, .row.btn.info.long { font-size: 19dp; } /* (a long label: ~34 capitals fit the pill at 25dp) */
 .ring { position: relative; width: 250dp; height: 250dp; }
 .rl { position: absolute; height: 4dp; transform-origin: 0% 50%; border-radius: 2dp; }
 .rl.thin { height: 2dp; }

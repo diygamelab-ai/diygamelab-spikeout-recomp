@@ -190,7 +190,13 @@ TEST_CASE("net stun: a binding request, and an answer's address read back") {
 TEST_CASE("net session: a host alone, a player joining the game in progress and taking the empty cabinet") {
     Seen host_seen, guest_seen;
     std::atomic<bool> wanted{false};
+    std::vector<std::pair<uint64_t, bool>> board_requests;
     auto host_cb = host_seen.callbacks();
+    host_cb.board_wanted = [&](uint8_t seat, uint64_t frame, bool whole) {
+        std::lock_guard g(host_seen.lock);
+        if (seat == 1) board_requests.emplace_back(frame, whole);
+        host_seen.changed.notify_all();
+    };
     host_cb.state_wanted = [&] { wanted = true; };
     uint64_t taken_at = 0;
     auto guest_cb = guest_seen.callbacks();
@@ -216,6 +222,15 @@ TEST_CASE("net session: a host alone, a player joining the game in progress and 
     host.send_state(60, std::vector<uint8_t>(5000, 0x77));
     CHECK(guest_seen.wait([&] { return guest_seen.started; }));
     CHECK_EQ(guest_seen.start.my_seat, 1);
+    // A late joiner can ask for a full cabinet before it has a base for backups.
+    guest.want_board(0, 61, true);
+    CHECK(host_seen.wait([&] { return board_requests.size() == 1; }));
+    guest.want_board(0, 62);
+    CHECK(host_seen.wait([&] { return board_requests.size() == 2; }));
+    {
+        std::lock_guard g(host_seen.lock);
+        CHECK(board_requests == (std::vector<std::pair<uint64_t, bool>>{{61, true}, {62, false}}));
+    }
     CHECK(guest_seen.start.state_frame.has_value() && *guest_seen.start.state_frame == 60u);
     CHECK(guest_seen.start.state == std::vector<uint8_t>(5000, 0x77));
     // Every input from the state's frame on comes to it (issue 22: never the game's whole history, frame 1 on): the
