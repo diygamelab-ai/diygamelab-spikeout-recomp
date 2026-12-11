@@ -157,7 +157,16 @@ int main() {
             menu.set_net_brand("0.2.5");menu.set_net(seats,"HOST / ROOM TEST");context->Update();
             Rml::ElementDocument* overlay=nullptr;for(int i=0;i<context->GetNumDocuments();++i)if(context->GetDocument(i)->GetElementById("net"))overlay=context->GetDocument(i);
             CHECK(overlay);if(overlay){CHECK(overlay->GetInnerRML().find("DIY Game Lab")!=std::string::npos);CHECK(overlay->GetInnerRML().find("Test Version")==std::string::npos);CHECK(overlay->GetElementById("netbrand"));auto* brand=overlay->GetElementById("netbrand");const auto bp=brand->GetAbsoluteOffset(),bs=brand->GetBox().GetSize();CHECK(bp.x>=0);CHECK(bp.x+bs.x<=dimensions.x+1);CHECK(bp.y+bs.y<=overlay->GetElementById("net")->GetAbsoluteOffset().y);Rml::ElementList labels,rows,badges;overlay->GetElementsByClassName(labels,"account-name");overlay->GetElementsByClassName(rows,"seat");overlay->GetElementsByClassName(badges,"badges");CHECK_EQ(labels.size(),std::size_t(4));CHECK_EQ(rows.size(),std::size_t(4));CHECK_EQ(badges.size(),std::size_t(4));
-                for(std::size_t i=0;i<labels.size();++i){const auto pos=labels[i]->GetAbsoluteOffset(),size=labels[i]->GetBox().GetSize();CHECK(pos.x>=0);CHECK(labels[i]->GetScrollWidth()<=size.x+1);CHECK(pos.x+size.x<=dimensions.x+1);CHECK(pos.y+size.y<=dimensions.y);CHECK(pos.y>=rows[i]->GetAbsoluteOffset().y-1);CHECK(pos.y+size.y<=rows[i]->GetAbsoluteOffset().y+rows[i]->GetBox().GetSize().y+1);Rml::ElementList game_names;rows[i]->GetElementsByClassName(game_names,"name");CHECK_EQ(game_names.size(),std::size_t(1));if(!game_names.empty())CHECK(game_names.front()->GetAbsoluteOffset().x>=pos.x+size.x-1);}
+                for (std::size_t i = 0; i < labels.size() && i < rows.size() && i < badges.size(); ++i) {
+                    auto* account = labels[i];
+                    const auto pos = account->GetAbsoluteOffset(), size = account->GetBox().GetSize();
+                    CHECK_EQ(account->GetInnerRML(), "[" + std::string(32, 'W') + "]");
+                    CHECK(account->GetScrollWidth() <= size.x + 1);
+                    CHECK(pos.x >= 0 && pos.x + size.x <= static_cast<float>(dimensions.x) + 1);
+                    CHECK(pos.y >= rows[i]->GetAbsoluteOffset().y + rows[i]->GetBox().GetSize().y - 1);
+                    CHECK(pos.y + size.y <= badges[i]->GetAbsoluteOffset().y + 1);
+                    CHECK(pos.y + size.y <= static_cast<float>(dimensions.y));
+                }
                 CHECK(overlay->GetInnerRML().find("ORIGINAL PLAYER")!=std::string::npos);CHECK(overlay->GetInnerRML().find("AUTO 0")!=std::string::npos);
             }
             seats[0].account_name="<private&name>";menu.set_net(seats,"HOST");context->Update();if(overlay)CHECK(overlay->GetInnerRML().find("<private&name>")==std::string::npos);
@@ -212,10 +221,75 @@ int main() {
                     CHECK(names[1]->GetBox().GetSize().x <= std::min(312.0f * height / 720.0f, width * 0.28f) + 1);
                 }
             }
+            // A short account stays inline, before the full display name.
+            seats[0].account_name = "DIY";
+            menu.set_net(seats, "HOST / ROOM TEST");
+            context->Update();
+            if (overlay) {
+                Rml::ElementList rows;
+                overlay->GetElementsByClassName(rows, "seat");
+                CHECK_EQ(rows.size(), std::size_t(4));
+                if (!rows.empty()) {
+                    Rml::ElementList accounts;
+                    rows.front()->GetElementsByClassName(accounts, "account-name");
+                    CHECK_EQ(accounts.size(), std::size_t(1));
+                    if (!accounts.empty()) CHECK_EQ(accounts.front()->GetInnerRML(), "[DIY]");
+                }
+            }
             seats.clear();
             menu.set_net(seats, "");
             context->Update();
             if (overlay) CHECK(overlay->GetElementById("net")->GetInnerRML().empty());
+        }
+        // The live player list must not intercept input. Refreshing a page
+        // during a press must keep its target until the mouse is released.
+        int clicked = 0;
+        menu.open({"Room", {}, {{"Remove player", {}, {}, {}, [&] { ++clicked; }}}});
+        menu.set_net({ui::NetRow{}}, "HOST");
+        auto point_at = [&](Rml::Element* element, SDL_MouseID mouse) {
+            context->Update();
+            const auto at = element->GetAbsoluteOffset() + element->GetBox().GetSize() * 0.5f;
+            const float density = SDL_GetWindowPixelDensity(window);
+            SDL_Event motion{};
+            motion.type = SDL_EVENT_MOUSE_MOTION;
+            motion.motion.which = mouse;
+            motion.motion.x = at.x / density;
+            motion.motion.y = at.y / density;
+            menu.handle_event(motion);
+        };
+        auto button = [&](SDL_EventType type, SDL_MouseID mouse) {
+            SDL_Event event{};
+            event.type = type;
+            event.button.which = mouse;
+            event.button.button = SDL_BUTTON_LEFT;
+            event.button.down = type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            menu.handle_event(event);
+        };
+        point_at(doc->GetElementById("r0"), 0);
+        button(SDL_EVENT_MOUSE_BUTTON_DOWN, 0);
+        menu.refresh();
+        context->Update();
+        button(SDL_EVENT_MOUSE_BUTTON_UP, 0);
+        CHECK_EQ(clicked, 1);
+
+        std::string room_code;
+        ui::MenuPage join{"Join by code"};
+        join.code = std::make_shared<ui::CodeInput>();
+        join.code->alphabet = "AB";
+        join.code->length = 1;
+        join.code->min_length = 1;
+        join.code->done = [&](const auto& value) { room_code = value; };
+        menu.open(std::move(join));
+        context->Update();
+        auto* letter = doc->GetElementById("k1");
+        CHECK(letter);
+        if (letter) {
+            point_at(letter, SDL_TOUCH_MOUSEID);
+            button(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_TOUCH_MOUSEID);
+            menu.refresh();
+            button(SDL_EVENT_MOUSE_BUTTON_UP, SDL_TOUCH_MOUSEID);
+            key(SDL_SCANCODE_RETURN);
+            CHECK_EQ(room_code, "B");
         }
         menu.shutdown();
     }

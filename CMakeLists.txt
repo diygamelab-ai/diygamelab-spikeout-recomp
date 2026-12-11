@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.42
+    VERSION 0.2.43
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -575,7 +575,7 @@ if(SPIKEOUT_GPU)
     endif()
     add_library(m3ui src/ui/menu.cpp ${ui_sources})
     target_include_directories(m3ui PUBLIC src)
-    target_link_libraries(m3ui PUBLIC SDL3::SDL3 PRIVATE rmlui_sdl_gpu RmlUi::RmlUi qrcodegen Freetype::Freetype utf8proc spikeout_warnings)
+    target_link_libraries(m3ui PUBLIC SDL3::SDL3 PRIVATE rmlui_sdl_gpu RmlUi::RmlUi qrcodegen Freetype::Freetype spikeout_warnings)
 
     add_library(m3gpu src/gpu/present.cpp src/gpu/real3d_gpu.cpp ${shader_sources})
     target_include_directories(m3gpu PUBLIC src)

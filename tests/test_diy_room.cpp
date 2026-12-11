@@ -23,6 +23,28 @@ int main(){
  {Session host({},42),guest({},42);guest.set_diy_version("0.2.5");CHECK(host.host("ordinary host",2));CHECK(guest.join(info(host),"DIY"));CHECK(until([&]{return guest.greeted();}));CHECK(guest.seats()[0].diy_version.empty());}
  {Session host({},42),watcher({},42);host.set_diy_version("0.2.5");watcher.set_diy_version("0.2.5");CHECK(host.host("watch host",2,true));CHECK(watcher.watch(info(host),"watcher"));CHECK(until([&]{return watcher.greeted()&&watcher.seats()[0].diy_version=="0.2.5";}));std::this_thread::sleep_for(1200ms);CHECK_EQ(watcher.seats()[0].diy_version,std::string("0.2.5"));}
  {Session s({},42);s.set_diy_version("<invalid>");CHECK(s.diy_version().empty());}
+ {
+  Session host({}, 42), guest({}, 42);
+  CHECK(host.host("ordinary host", 2));
+  CHECK(guest.join(info(host), "Guest"));
+  CHECK(until([&] { return guest.greeted(); }));
+  host.set_display_name("測試テスト");
+  CHECK(until([&] { return guest.seats()[0].display_name == "測試テスト"; }));
+  host.set_display_name("");
+  CHECK(until([&] { return guest.seats()[0].display_name.empty(); }));
+  CHECK_EQ(guest.seats()[0].name, std::string("ordinary host"));
+ }
+ {
+  DirectRoom host(42), guest(42);
+  CHECK(host.host("ordinary host", 2));
+  CHECK(guest.join(host.view().host, "Guest"));
+  CHECK(until([&] { return guest.view().my_seat == 1; }));
+  host.set_display_name("測試テスト");
+  CHECK(until([&] { return guest.view().seat[0].display_name == "測試テスト"; }));
+  host.set_display_name("");
+  CHECK(until([&] { return guest.view().seat[0].display_name.empty(); }));
+  CHECK_EQ(guest.view().seat[0].name, std::string("ordinary host"));
+ }
  // A legacy Arcade Link peer omits the optional capability suffix.
  {
   DirectRoom host(42), legacy(42), diy(42, {}, true);

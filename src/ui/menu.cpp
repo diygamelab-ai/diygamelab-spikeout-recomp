@@ -12,7 +12,6 @@
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/TextShapingContext.h>
-#include <utf8proc.h>
 
 #include <algorithm>
 #include <cmath>
@@ -56,32 +55,6 @@ int hud_name_size(const std::string& name, int preferred, int limit) {
         if (!font || fonts->GetStringWidth(font, name, shaping) <= limit) return size;
     }
     return 1;
-}
-
-std::string fit_hud_name(const std::string& name, Rml::FontFaceHandle font, int limit) {
-    if (!font) return name;
-    auto* fonts = Rml::GetFontEngineInterface();
-    const Rml::TextShapingContext shaping{std::string{}};
-    if (fonts->GetStringWidth(font, name, shaping) <= limit) return name;
-
-    constexpr std::string_view ellipsis = "…";
-    std::string fitted(ellipsis);
-    utf8proc_int32_t previous = 0, state = 0;
-    for (std::size_t at = 0; at < name.size();) {
-        utf8proc_int32_t point = 0;
-        const auto bytes = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(name.data() + at),
-            static_cast<utf8proc_ssize_t>(name.size() - at), &point);
-        if (bytes <= 0) break;
-        if (at != 0 && utf8proc_grapheme_break_stateful(previous, point, &state)) {
-            auto candidate = name.substr(0, at);
-            candidate += ellipsis;
-            if (fonts->GetStringWidth(font, candidate, shaping) > limit) break;
-            fitted = std::move(candidate);
-        }
-        previous = point;
-        at += static_cast<std::size_t>(bytes);
-    }
-    return fitted;
 }
 
 // The version sets the block's width. The absolutely positioned title
@@ -186,8 +159,7 @@ struct MenuListener : Rml::EventListener {
             if (ev.GetId() == Rml::EventId::Click) {
                 menu->code_press(k);
             } else if (menu->mouse_moved_ && menu->stack_.back().code->key != k) { // (not a key redrawn under a still pointer)
-                menu->stack_.back().code->key = k;
-                menu->build_code();
+                menu->select_key(k);
             }
             return;
         }
@@ -200,6 +172,8 @@ struct MenuListener : Rml::EventListener {
         if (i < 0 || static_cast<std::size_t>(i) >= items.size() || !items[i].selectable()) return;
         const bool held = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
         if (ev.GetId() == Rml::EventId::Mousemove && !(slider && held)) return; // (only a drag on a slider)
+        // A refreshed row under a still pointer must not change selection.
+        if (ev.GetId() == Rml::EventId::Mouseover && !menu->mouse_moved_) return;
         menu->select(i);
         const MenuItem& it = menu->stack_.back().items[static_cast<size_t>(i)];
         if (slider && it.set && it.slider_max > 0) {
@@ -348,7 +322,7 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
     impl_->fps = impl_->ctx->LoadDocumentFromMemory(
         "<rml><head><style>" + std::string(assets::flags_rcss.text()) + std::string(assets::platforms_rcss.text()) + kNetworkBrandStyle +
         "#netbrand { display: none; right: 16dp; bottom: 65%; margin-bottom: 8dp; } "
-        "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
+        "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; pointer-events: none; } "
         "#corner { position: absolute; right: 16dp; top: 10dp; } "
         "#fps { display: block; text-align: right; font-size: 26dp; color: #ffd34a; font-effect: outline(2dp #000000); } "
         "#net { position: absolute; right: 16dp; top: 35%; } " // (the seats down at the side, a little above the middle: the owner's choice)
@@ -361,7 +335,9 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         ".seat .ff-count { flex-shrink: 0; min-width: 8dp; text-align: right; white-space: nowrap; "
         "color: #fff4db; font-size: 16dp; margin-bottom: 2dp; } "
         ".seat .ff-count.ko { margin-right: 7dp; } "
-        ".seat .account-name { font-size: 14dp; color: #a9c9ef; max-width: 104dp; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 6dp; } "
+        ".account-name { font-size: 14dp; color: #a9c9ef; white-space: nowrap; } "
+        ".seat .account-name { flex-shrink: 0; margin-right: 6dp; } "
+        ".account-line { display: flex; justify-content: flex-end; line-height: 16dp; font-effect: outline(2dp #000000); } "
         ".seat .p { margin-right: 6dp; } .seat .name { flex-shrink: 0; white-space: nowrap; } "
         ".mic { position: relative; width: 19dp; height: 18dp; margin: 0 0 2dp 6dp; } "
         ".mic span { position: absolute; display: block; } "
@@ -515,9 +491,9 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
     const auto viewport = impl_->ctx->GetDimensions();
     const float scale = static_cast<float>(viewport.y) / 720.0f;
     const int name_size = std::max(1, static_cast<int>(20 * scale));
-    const auto account_font = hud_name_font(static_cast<int>(14 * scale));
-    const int brackets = account_font ? Rml::GetFontEngineInterface()->GetStringWidth(account_font, "[]", {std::string{}}) : 0;
-    const int account_limit = static_cast<int>(std::floor(104 * scale)) - brackets - 2;
+    const int account_size = std::max(1, static_cast<int>(14 * scale));
+    auto* fonts = Rml::GetFontEngineInterface();
+    const auto account_font = hud_name_font(account_size);
     const int name_limit = static_cast<int>(std::lround(std::min(312 * scale, static_cast<float>(viewport.x) * 0.28f)));
     auto has_flag = [&](const NetRow& r) { return impl_->flags.count(r.country) != 0; };
     for (const NetRow& r : rows) {
@@ -536,11 +512,25 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             rml += "<img class=\"plat\" sprite=\"platform-" + escape(r.platform) + "\" style=\"image-color: " +
                    kTints[static_cast<int>(r.look)] + ";\"/>";
         if (has_flag(r)) rml += "<img class=\"flag\" sprite=\"flag-" + r.country + "\"/>";
-        if (!r.account_name.empty()) {
-            const auto account = fit_hud_name(r.account_name.substr(0, 32), account_font, account_limit);
-            rml += "<span class=\"account-name\">[" + escape(account) + "]</span>";
-        }
         const int size = hud_name_size(r.name, name_size, name_limit);
+        std::string account;
+        bool account_below = false;
+        if (!r.account_name.empty()) {
+            const std::string text = "[" + r.account_name + "]";
+            const auto name_font = hud_name_font(size);
+            if (account_font && name_font) {
+                const Rml::TextShapingContext shaping{std::string{}};
+                const int account_width = fonts->GetStringWidth(account_font, text, shaping);
+                const int name_width = fonts->GetStringWidth(name_font, r.name, shaping);
+                account_below = static_cast<float>(account_width) > 104 * scale ||
+                    static_cast<float>(account_width + name_width) + 6 * scale > static_cast<float>(name_limit);
+            }
+            const int fitted = account_below ? hud_name_size(text, account_size, name_limit) : account_size;
+            account = "<span class=\"account-name\"" +
+                (fitted < account_size ? " style=\"font-size:" + std::to_string(fitted) + "px;\"" : "") +
+                ">" + escape(text) + "</span>";
+            if (!account_below) rml += account;
+        }
         rml += "<span class=\"name\"" + (size < name_size ? " style=\"font-size:" + std::to_string(size) + "px;\"" : "") +
                ">" + escape(r.name) + "</span>";
         if (r.voice == NetRow::Voice::off) {
@@ -583,6 +573,8 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             rml += "</div></div>";
         }
         rml += "</div>";
+
+        if (account_below) rml += "<div class=\"account-line\">" + account + "</div>";
 
         // (its badges on a line of their own under it: how its machine plays, and how often it was gone back for lately
         // (few green, some yellow, many red: the bands to be tuned with real networks))
@@ -726,6 +718,7 @@ void Menu::close() {
     capture_ = nullptr;
     impl_->doc->Hide();
     open_ = false;
+    pressed_ = false, refresh_due_ = false, held_page_.reset();
     stack_.clear();
     if (text_input_on_) SDL_StopTextInput(impl_->window), text_input_on_ = false;
     SDL_HideCursor();
@@ -752,6 +745,11 @@ void Menu::pop() {
 
 void Menu::replace(MenuPage page) {
     if (stack_.empty()) return;
+    if (pressing()) { // (a row being pressed: put in place once it's let go, if its page is still the one shown)
+        held_page_ = std::move(page), held_depth_ = stack_.size(), held_name_ = stack_.back().name;
+        return;
+    }
+    held_page_.reset(); // (an older one still held: this is newer)
     stack_.back() = std::move(page);
     const MenuPage& p = stack_.back();
     const int rows = static_cast<int>(p.items.size());
@@ -762,7 +760,33 @@ void Menu::replace(MenuPage page) {
 }
 
 void Menu::refresh() {
-    if (open_) build();
+    if (!open_) return;
+    if (pressing()) {
+        refresh_due_ = true;
+        return;
+    }
+    // (the page left where it was scrolled, not back at the selected row)
+    Rml::Element* rows = impl_->doc->GetElementById("rows");
+    const float top = rows->GetScrollTop();
+    build();
+    if (!stack_.back().text && !stack_.back().code) rows->SetScrollTop(top);
+}
+
+// A finger or the button down on a row: the rows made again under it (a network game's page, four times a second) would
+// lose the press, so they wait until it's let go (a few seconds at most, a release that never comes).
+bool Menu::pressing() const { return pressed_ && SDL_GetTicks() - pressed_at_ < 3000; }
+
+void Menu::released() {
+    if (!open_ || stack_.empty()) {
+        held_page_.reset(), refresh_due_ = false;
+        return;
+    }
+    if (held_page_) {
+        MenuPage page = std::move(*held_page_);
+        held_page_.reset();
+        if (stack_.size() == held_depth_ && stack_.back().name == held_name_) replace(std::move(page)), refresh_due_ = false;
+    }
+    if (std::exchange(refresh_due_, false)) refresh();
 }
 
 void Menu::build() {
@@ -910,6 +934,16 @@ void Menu::build_code() {
     impl_->doc->GetElementById("note")->SetInnerRML(escape(stack_.back().note));
 }
 
+// Another on-screen key selected, the keys left as they are: made again (build_code) as a finger went down on one, the
+// key it pressed was gone before it lifted, so the first touch only selected and a second typed (the owner's iPad,
+// 2026-12-11).
+void Menu::select_key(int k) {
+    CodeInput& c = *stack_.back().code;
+    if (auto* old = impl_->doc->GetElementById("k" + std::to_string(c.key))) old->SetClass("sel", false);
+    c.key = k;
+    if (auto* e = impl_->doc->GetElementById("k" + std::to_string(k))) e->SetClass("sel", true);
+}
+
 void Menu::code_move(int dx, int dy) {
     CodeInput& c = *stack_.back().code;
     const int letters = static_cast<int>(c.alphabet.size());
@@ -1050,7 +1084,6 @@ bool Menu::text_event(const SDL_Event& e) {
 bool Menu::code_event(const SDL_Event& e) {
     CodeInput& c = *stack_.back().code;
     const int letters = static_cast<int>(c.alphabet.size());
-    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) mouse_moved_ = false;
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN: {
         switch (e.key.scancode) {
@@ -1248,6 +1281,7 @@ void Menu::activate() {
 
 bool Menu::handle_event(const SDL_Event& e) {
     if (!open_) return false;
+    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) mouse_moved_ = false;
     if (capture_) {
         switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
@@ -1342,13 +1376,22 @@ bool Menu::handle_event(const SDL_Event& e) {
         return true;
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT) impl_->ctx->ProcessMouseButtonDown(0, 0);
-        else if (e.button.button == SDL_BUTTON_RIGHT) pop();
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            pressed_ = true, pressed_at_ = SDL_GetTicks();
+            impl_->ctx->ProcessMouseButtonDown(0, 0);
+        } else if (e.button.button == SDL_BUTTON_RIGHT) {
+            pop();
+        }
         return true;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT) impl_->ctx->ProcessMouseButtonUp(0, 0);
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            pressed_ = false; // (what the click does is shown at once)
+            impl_->ctx->ProcessMouseButtonUp(0, 0);
+            released();
+        }
         return true;
     case SDL_EVENT_MOUSE_WHEEL:
+        mouse_moved_ = false;
         if (e.wheel.y != 0) move(e.wheel.y > 0 ? -1 : +1);
         return true;
     default: return false;

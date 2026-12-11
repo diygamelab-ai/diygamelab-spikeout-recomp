@@ -117,7 +117,7 @@ esac
         echo 'App startup syncs pending account match totals; Retry or Skip for now if offline.'
         echo 'Player account > Friendly Fire History shows saved totals. This needs DIY VPS 0.4.8.'
         echo 'Local CSVs and sync journals are stored in the friendly-fire folder in your game data.'
-        echo 'Game networking: protocol 15, using the original public lobby. Voice-only rooms require compatible voice support, not sign-in or an open mic.'
+        echo 'Game networking: protocol 16, using the original public lobby. Voice-only rooms require compatible voice support, not sign-in or an open mic.'
         echo
     fi
     cat <<EOF

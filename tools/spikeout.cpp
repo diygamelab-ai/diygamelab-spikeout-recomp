@@ -4566,11 +4566,25 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point direct_list_at{};
     const uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
     bool direct_voice_only = false;
+    const auto player_signed_in = [&] { return !voice_account.access_token().empty(); };
+    const auto active_display_name = [&] {
+        return player_signed_in() ? settings.player_display_name : std::string{};
+    };
+    const auto sync_display_name = [&] {
+        const auto name = active_display_name();
+        if (netgame) netgame->session().set_display_name(name);
+        if (direct_room) direct_room->set_display_name(name);
+    };
+    const auto require_player_sign_in = [&] {
+        if (player_signed_in()) return true;
+        shared.say("SIGN IN UNDER PLAYER ACCOUNT");
+        return false;
+    };
     auto make_direct_room = [&] {
         auto room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& message) {
             std::printf("spikeout: %s\n", message.c_str());
         }, true);
-        room->set_display_name(settings.player_display_name);
+        room->set_display_name(active_display_name());
         return room;
     };
     // (the network game's start, for its numbers when it ends: tools/problem_report.hpp, part 2)
@@ -4798,7 +4812,7 @@ int main(int argc, char** argv) {
     int own_country = 0;
     auto new_netgame = [&] {
         netgame = std::make_unique<NetGame>(build);
-        netgame->session().set_display_name(settings.player_display_name);
+        netgame->session().set_display_name(active_display_name());
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
         {
@@ -4977,7 +4991,7 @@ int main(int argc, char** argv) {
         bots.update_seats(seats);
     };
     auto replace_bot = [&](uint8_t seat, const tools::BotProcesses::Replacement& previous) {
-        if (!bot_program || !netgame || !netgame->running) return false;
+        if (!player_signed_in() || !bot_program || !netgame || !netgame->running) return false;
         auto& session = netgame->session();
         const uint64_t token = session.reserve_bot_replacement(seat, previous.previous_name);
         if (!token) return false;
@@ -5510,6 +5524,7 @@ int main(int argc, char** argv) {
                 voice_transport()->set_voice_enabled(false);
             }
             voice_account.clear();
+            sync_display_name();
             menu.refresh();
         }});
         page.items.back().disabled = working || !signed_in;
@@ -6773,7 +6788,8 @@ int main(int argc, char** argv) {
                               std::function<bool()> remove) {
         ui::MenuPage confirm{"Remove player", "Remove " + std::to_string(seat + 1) + "P " + name + " from this room?", {}};
         confirm.items.push_back({"Cancel", "", {}, {}, [&] { menu.pop(); }});
-        confirm.items.push_back({"Remove from room", "", {}, {}, [&, seat, name, player_name, remove] {
+        confirm.items.push_back({"Remove from room", "Requires a signed-in Player Account.", {}, {}, [&, seat, name, player_name, remove] {
+            if (!require_player_sign_in()) return;
             if (remove()) {
 #if defined(SPIKEOUT_TEAMMATES)
                 bots.remove(seat, player_name, netgame && netgame->running && !direct_room);
@@ -6785,6 +6801,7 @@ int main(int argc, char** argv) {
             menu.pop();
             menu.pop();
         }});
+        confirm.items.back().disabled_when = [&] { return !player_signed_in(); };
         menu.push(std::move(confirm));
     };
 
@@ -6852,9 +6869,12 @@ int main(int argc, char** argv) {
                                },
                                {}, {}, true});
         const bool started = netgame && netgame->running;
-        if (netgame && netgame->session().hosting() && (!started || netgame->session().authority_here()))
-            p.items.push_back({"Remove player", "Remove a player or Bot. Other players stay in the game.",
-                               {}, {}, [&] { menu.push(network_remove_page()); }});
+        if (netgame && netgame->session().hosting() && (!started || netgame->session().authority_here())) {
+            p.items.push_back({"Remove player", "Sign in under Player Account to remove a player or Bot. Other players stay in the game.",
+                               [&] { return player_signed_in() ? "": "Sign in required"; }, {},
+                               [&] { if (require_player_sign_in()) menu.push(network_remove_page()); }});
+            p.items.back().disabled_when = [&] { return !player_signed_in(); };
+        }
         if (netgame && netgame->host && !started) // (once it has started, nothing to start)
             p.items.push_back({"Start game",
                                "Every cabinet from power-on, each player's from their own cabinet (the host's country). "
@@ -7113,9 +7133,10 @@ int main(int argc, char** argv) {
     };
 
     auto display_name_item = [&] {
-        return ui::MenuItem{"Display name (optional)",
-            "Shown to players on versions that support it. Leave blank to use Player name.",
-            [&] { return settings.player_display_name; }, {}, [&] {
+        ui::MenuItem item{"Display name (optional)",
+            "Sign in under Player Account to use a name in any language. Leave blank to use Player name.",
+            [&] { return player_signed_in() ? settings.player_display_name : "Sign in required"; }, {}, [&] {
+                if (!require_player_sign_in()) return;
                 ui::MenuPage page{"Display name",
                     "Type or paste your name in any language. Up to 24 characters and 128 UTF-8 bytes. Enter / Start: save.",
                     {}};
@@ -7125,16 +7146,18 @@ int main(int argc, char** argv) {
                 page.text->validate = net::valid_display_name;
                 page.text->invalid_note = "Use up to 24 visible characters and no control characters. Or leave it blank.";
                 page.text->done = [&](const std::string& name) {
+                    if (!require_player_sign_in()) { menu.pop(); return; }
                     const auto first = name.find_first_not_of(' ');
                     settings.player_display_name = first == std::string::npos ? std::string{} :
                         name.substr(first, name.find_last_not_of(' ') - first + 1);
-                    if (netgame) netgame->session().set_display_name(settings.player_display_name);
-                    if (direct_room) direct_room->set_display_name(settings.player_display_name);
+                    sync_display_name();
                     changed();
                     menu.pop();
                 };
                 menu.push(std::move(page));
             }};
+        item.disabled_when = [&] { return !player_signed_in(); };
+        return item;
     };
 
     // ---- Direct connect's pages (docs/direct-connect.md) ----
@@ -7381,9 +7404,12 @@ int main(int argc, char** argv) {
                 waiting.button = true, waiting.dim = true, waiting.info = true;
                 p.items.push_back(std::move(waiting));
             }
-            if (host)
-                p.items.push_back({"Remove player", "Remove a player or Bot before starting the game.",
-                                   {}, {}, [&] { menu.push(direct_remove_page()); }});
+            if (host) {
+                p.items.push_back({"Remove player", "Sign in under Player Account to remove a player or Bot before starting.",
+                                   [&] { return player_signed_in() ? "" : "Sign in required"; }, {},
+                                   [&] { if (require_player_sign_in()) menu.push(direct_remove_page()); }});
+                p.items.back().disabled_when = [&] { return !player_signed_in(); };
+            }
             p.items.push_back({host ? "Close room" : "Leave room", host ? "Close the room." : "Leave the room.", {}, {}, [&] {
                                    direct_end("");
                                    menu.open(make_root());
@@ -7565,14 +7591,17 @@ int main(int argc, char** argv) {
                     if (!previous || seats[seat].state != net::Session::SeatView::State::gone ||
                         seats[seat].name != previous->previous_name) continue;
                     fighters.items.push_back({"Resume " + std::to_string(seat + 1) + "P Bot",
-                        "Open a new Bot in this seat with its current fighter and game state.", {}, {},
+                        "Sign in under Player Account to resume this Bot's fighter and game state.",
+                        [&] { return player_signed_in() ? "" : "Sign in required"; }, {},
                         [&, room, seat, previous = *previous] {
+                            if (!require_player_sign_in()) return;
                             if (!netgame || netgame->session().session_id() != room || !replace_bot(seat, previous)) {
                                 shared.say("BOT SEAT IS NOT AVAILABLE YET");
                                 return;
                             }
                             menu.pop();
                         }});
+                    fighters.items.back().disabled_when = [&] { return !player_signed_in(); };
                 }
             }
             for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
@@ -8126,6 +8155,45 @@ int main(int argc, char** argv) {
                 to_room();
             }
         }
+        // Tests: SPIKEOUT_TEST_TAPS=SECOND:X:Y,... taps the window there as a finger does (SDL's mouse made from it: moved
+        // there, down, up 120 ms later), each at that second from the game's frame 300 (X and Y of the window, 0-1): the
+        // menu's touches checked with no touch screen (nothing is sent to the system).
+        if (static const char* test_taps = std::getenv("SPIKEOUT_TEST_TAPS"); test_taps && *test_taps && shown_number[0] >= 300) {
+            static const auto from = std::chrono::steady_clock::now();
+            static const char* at = test_taps;
+            static bool down = false;
+            float sec = 0, x = 0, y = 0;
+            int used = 0;
+            if (*at && std::sscanf(at, "%f:%f:%f%n", &sec, &x, &y, &used) == 3) {
+                const float gone = std::chrono::duration<float>(std::chrono::steady_clock::now() - from).count();
+                int ww = 0, wh = 0;
+                SDL_GetWindowSize(window, &ww, &wh);
+                auto mouse = [&](SDL_EventType type) {
+                    SDL_Event m{};
+                    m.type = type;
+                    const float mx = x * static_cast<float>(ww), my = y * static_cast<float>(wh);
+                    if (type == SDL_EVENT_MOUSE_MOTION) {
+                        m.motion.windowID = SDL_GetWindowID(window), m.motion.which = SDL_TOUCH_MOUSEID, m.motion.x = mx, m.motion.y = my;
+                    } else {
+                        m.button.windowID = SDL_GetWindowID(window), m.button.which = SDL_TOUCH_MOUSEID;
+                        m.button.button = SDL_BUTTON_LEFT, m.button.down = type == SDL_EVENT_MOUSE_BUTTON_DOWN, m.button.clicks = 1;
+                        m.button.x = mx, m.button.y = my;
+                    }
+                    SDL_PushEvent(&m);
+                };
+                if (!down && gone >= sec) {
+                    down = true;
+                    mouse(SDL_EVENT_MOUSE_MOTION), mouse(SDL_EVENT_MOUSE_BUTTON_DOWN);
+                } else if (down && gone >= sec + 0.12f) {
+                    down = false;
+                    mouse(SDL_EVENT_MOUSE_BUTTON_UP);
+                    at += used;
+                    if (*at == ',') ++at;
+                    std::printf("test tap: %.2f,%.2f on %s\n", x, y, menu.is_open() ? menu.top_name().c_str() : "the game");
+                    std::fflush(stdout);
+                }
+            }
+        }
         // Tests: SPIKEOUT_TEST_HOST=SEATS offers a private internet game of that many cabinets from frame 300 and starts
         // it alone at once (players join it in progress), its code printed ("spikeout: test room CODE"); SPIKEOUT_TEST_HOST_LAN=1 a LAN
         // game instead; SPIKEOUT_TEST_LEAVE_AT=FRAME leaves it at that frame (single play goes on).
@@ -8535,6 +8603,7 @@ int main(int argc, char** argv) {
         const bool menu_open = menu_ready && menu.is_open();
         // Network completion belongs to the worker; UI rebuilding stays on the window thread.
         const bool voice_account_changed=voice_account.changed.exchange(false);
+        if (voice_account_changed) sync_display_name();
         const bool player_social_changed=player_social.changed.exchange(false);
         if (menu_open && (voice_account_changed || player_social_changed)) {
             if (menu.top_name() == "Player account") menu.replace(player_account_page());
