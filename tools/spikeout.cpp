@@ -106,6 +106,7 @@
 #include "png_write.hpp"
 #include "arcade_settings.hpp"
 #include "net_frame.hpp"
+#include "net/display_name.hpp"
 #include "netplay.hpp"
 #include "direct_link.hpp"
 #include "net/room_access.hpp"
@@ -3502,6 +3503,7 @@ int main(int argc, char** argv) {
     // The settings, and the command line over them.
     const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
+    if (!net::valid_display_name(settings.player_display_name)) settings.player_display_name.clear();
     const auto live_settings_file = utf8_path(data_folder + "youtube-live.ini");
     auto live_settings = tools::LiveSettings::read(live_settings_file);
     const auto live_art_directory = utf8_path(data_folder + "live-art");

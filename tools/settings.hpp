@@ -5,7 +5,6 @@
 // ~/.local/share). Options on the command line win over them for that run.
 #pragma once
 
-#include "net/display_name.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -301,7 +300,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     if (auto it = v.find("front_output"); it != v.end()) s.front_output = it->second;
     if (auto it = v.find("rear_output"); it != v.end()) s.rear_output = it->second;
     if (auto it = v.find("player_name"); it != v.end()) s.player_name = clean_name(it->second);
-    if (auto it = v.find("player_display_name"); it != v.end() && net::valid_display_name(it->second))
+    if (auto it = v.find("player_display_name"); it != v.end())
         s.player_display_name = it->second;
     if (auto it = v.find("rom_path"); it != v.end()) s.rom_path = it->second;
     if (auto it = v.find("jit_cache"); it != v.end()) s.jit_cache = it->second;
