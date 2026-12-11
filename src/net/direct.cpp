@@ -1,5 +1,6 @@
 // Direct connect's room and link (direct.hpp; docs/direct-connect.md).
 #include "net/direct.hpp"
+#include "net/display_name.hpp"
 #include "net/room_access.hpp"
 #include "net/stun.hpp"
 
@@ -53,6 +54,7 @@ enum Kind : uint8_t {
     kPunch,      // host -> a joiner's addresses (the lobby's): only to open the host's router to them
     kLiveRequest = 241,
     kLivePicture = 242,
+    kDisplayName = 243,
     kVoiceControl = 240, // optional extension, never holds up the arcade link
 };
 
@@ -187,7 +189,11 @@ struct DirectRoom::Impl {
     std::vector<Punch> punches;
     Clock::time_point epoch = Clock::now();
 
+    std::string my_display_name;
+    Clock::time_point display_name_sent{};
+
     struct Peer {
+        std::string display_name;
         bool voice_capable = false;
         bool present = false, ready = false;
         std::string name;
@@ -320,7 +326,9 @@ struct DirectRoom::Impl {
             Peer& p = peer[s];
             p.present = r.u8() != 0;
             p.ready = r.u8() != 0;
-            p.name = r.str();
+            const auto name = r.str();
+            if (!p.present || p.name != name) p.display_name.clear();
+            p.name = name;
             const uint8_t c = r.u8();
             std::vector<Address> cands;
             for (uint8_t i = 0; i < c && r.ok; ++i) cands.push_back(r.addr());
@@ -475,6 +483,18 @@ struct DirectRoom::Impl {
             std::memcpy(preview.assembling.data() + offset, r.p, length);
             if (std::all_of(preview.parts.begin(), preview.parts.end(), [](bool part) { return part; })) {
                 preview.ready = std::move(preview.assembling);
+            }
+            return;
+        }
+        if (kind == kDisplayName) {
+            // On a LAN, each side can select a different working address for the
+            // same peer (for example, loopback and the host's LAN interface).
+            const bool known_address = (p.address && p.address->same_place(d.from)) ||
+                std::any_of(p.candidates.begin(), p.candidates.end(),
+                    [&](const Address& candidate) { return candidate.same_place(d.from); });
+            if (p.present && known_address) {
+                const auto name = r.str();
+                if (r.ok && r.p == r.end && valid_display_name(name)) p.display_name = name;
             }
             return;
         }
@@ -654,6 +674,14 @@ struct DirectRoom::Impl {
                     if (++live_out_piece == live_pieces) live_out.clear();
                 }
             }
+            if (now - display_name_sent >= std::chrono::seconds(1)) {
+                display_name_sent = now;
+                Writer w = head(kDisplayName);
+                w.u8(my_seat);
+                w.str(my_display_name);
+                for (uint8_t s = 0; s < seats; ++s)
+                    if (s != my_seat && peer[s].present && peer[s].address) send_peer(s, w);
+            }
             // Pings, 20 a second before the start, 10 in the game.
             if (now - last_ping > std::chrono::milliseconds(started ? 100 : 50)) {
                 last_ping = now;
@@ -766,6 +794,13 @@ DirectRoom::DirectRoom(uint64_t build, std::function<void(const std::string&)> l
     impl_->log = std::move(log);
 }
 
+void DirectRoom::set_display_name(const std::string& name) {
+    if (!valid_display_name(name)) return;
+    std::lock_guard guard(impl_->lock);
+    impl_->my_display_name = name;
+    impl_->display_name_sent = {};
+}
+
 DirectRoom::~DirectRoom() {
     leave();
     impl_->quit = true;
@@ -852,6 +887,7 @@ DirectRoom::View DirectRoom::view() const {
     v.seats = m.seats, v.my_seat = m.my_seat, v.started = m.started, v.ended = m.ended;
     for (uint8_t s = 0; s < m.seats; ++s) {
         v.seat[s].present = m.peer[s].present, v.seat[s].ready = m.peer[s].ready, v.seat[s].name = m.peer[s].name;
+        v.seat[s].display_name = s == m.my_seat ? m.my_display_name : m.peer[s].display_name;
         if (s == m.my_seat) v.seat[s].name = m.my_name;
     }
     // (each pair: the worse of the two sides' measures: ours where we're one side, the host's list for the others)

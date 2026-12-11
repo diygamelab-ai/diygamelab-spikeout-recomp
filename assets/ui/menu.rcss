@@ -194,7 +194,7 @@ div { display: block; }
 .rs.me { border-color: #ff6a1f; }
 .rs.sel { background-color: #3a2a1e; border-color: #ffd0a0; }
 .rs.out { border-color: #3a3436; background-color: #1a1b1f; color: #55565c; }
-.rn { position: absolute; width: 90dp; text-align: center; font-size: 15dp; color: #e6d3cc; }
+.rn { position: absolute; width: 90dp; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15dp; color: #e6d3cc; }
 .rn.out { color: #55565c; }
 .rt { position: absolute; width: 56dp; height: 18dp; line-height: 18dp; text-align: center; font-size: 14dp; color: #ffffff;
 	background-color: #16171bdd; border-radius: 4dp; }

@@ -1,4 +1,5 @@
 #include "net/session.hpp"
+#include "net/display_name.hpp"
 
 #include "net/compress.hpp"
 #include "net/event_log.hpp"
@@ -39,7 +40,7 @@ using Clock = std::chrono::steady_clock;
 // (kUrgent: a drop's messages (kSuspect, kHave, kIdle) as datagrams too, beside the reliable ones: in internet tests a
 // player's goodbye held the others 2-5 s, those waiting behind one-board backups' pieces in the reliable channel,
 // 2026-11-07; each harmless twice)
-enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242 };
+enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243 };
 constexpr uint8_t kNoSeat = 0xFF;
 
 // Control messages, on the reliable channel.
@@ -368,7 +369,8 @@ struct Session::Impl {
     uint8_t host_seat = 0;
     bool room_closed = false; // (a joiner: the host left before the game started)
     uint64_t session = 0;
-    std::string game_name, my_name;
+    std::string game_name, my_name, my_display_name;
+    Clock::time_point display_name_sent{};
     std::string my_diy_version, join_refusal;
     bool my_voice_capable = false, voice_only = false;
     Clock::time_point diy_sent{};
@@ -451,6 +453,7 @@ struct Session::Impl {
     std::deque<IncomingVoice> voice_in;
 
     struct Peer {
+        std::string display_name;
         bool present = false;   // a player in this seat (not me)
         bool connected = false; // heard from, not dropped
         bool dropped = false;
@@ -1890,6 +1893,15 @@ struct Session::Impl {
             return;
         }
         if (sess != session || from >= kMaxSeats || from == my_seat) return;
+        if (type == kDisplayName) {
+            Peer& p = peers[from];
+            if (!watch_mode && my_seat < seats && from < seats && p.present && p.reached &&
+                !p.dropped && p.address.same_place(d.from)) {
+                const auto name = r.str();
+                if (r.ok() && r.left() == 0 && valid_display_name(name)) p.display_name = name;
+            }
+            return;
+        }
         if (type == kDiyInfo) { receive_diy(from,d.from,r); return; }
         if (type == kPlayerTicket) {
             if (voice_peer(from) && peers[from].address.same_place(d.from)) {
@@ -3212,6 +3224,14 @@ struct Session::Impl {
             if (is_host && !leaving) serve_watchers(now);
             if (started && !leaving) check_drops();
             pump_diy(now);
+            if (my_seat < seats && !leaving && now - display_name_sent >= std::chrono::seconds(1)) {
+                display_name_sent = now;
+                Writer w = header(kDisplayName, session, my_seat);
+                w.str(my_display_name);
+                for (uint8_t s = 0; s < seats; ++s)
+                    if (s != my_seat && peers[s].present && peers[s].reached && !peers[s].dropped)
+                        send_peer(peers[s], w);
+            }
             if (my_seat != kNoSeat && !leaving && my_status != Session::Status{} && now - status_sent > kStatusEvery) send_status();
             if (take_wanted && !mine_from && !leaving && (authority() != take_asked || now - take_sent > kTakeRetry))
                 ask_take(now);
@@ -3482,6 +3502,13 @@ void Session::set_status(const Status& status) {
     if (status == m.my_status) return;
     m.my_status = status;
     if (m.my_seat != kNoSeat && !m.leaving) m.send_status(); // (changed: at once; else with the next repeat)
+}
+
+void Session::set_display_name(const std::string& name) {
+    if (!valid_display_name(name)) return;
+    std::lock_guard guard(impl_->lock);
+    impl_->my_display_name = name;
+    impl_->display_name_sent = {};
 }
 
 std::string Session::game_name() const {
@@ -4391,8 +4418,10 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
     const auto& p = peers[s];
     const auto& cab = cabinets[s];
     if (s == my_seat) {
+        v.display_name = my_display_name;
         v.state = State::me, v.name = my_name, v.country = my_country, v.status = my_status;
     } else if (p.present && !p.dropped) {
+        v.display_name = p.display_name;
         v.name = p.name, v.country = p.country, v.round_trip = p.rtt, v.status = p.status;
         // (a parting player's cabinet open from its last frame on (kParting) but still playing here until its goodbye)
         v.state = cab.open && !cab.until && !parting_seen[s] ? State::joining : State::playing;

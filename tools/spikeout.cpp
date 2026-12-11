@@ -3181,9 +3181,16 @@ std::string direct_ring_rml(const net::DirectRoom::View& v, int lit) {
         const std::string cls = std::string("rs") + (!in ? " out" : "") + (s == v.my_seat ? " me" : "") + (s == lit && in ? " sel" : "");
         rml += "<div class=\"" + cls + "\" style=\"left: " + dp(kAt[s][0] - 22) + "; top: " + dp(kAt[s][1] - 22) + ";\">" +
                std::to_string(s + 1) + "P</div>";
-        std::string name = !in ? "-" : v.seat[s].present ? v.seat[s].name : "(FREE)";
-        for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        if (name.size() > 12) name.resize(12);
+        std::string name = !in ? "-" : v.seat[s].present ? tools::clean_name(v.seat[s].name) : "(FREE)";
+        if (in && v.seat[s].present && !v.seat[s].display_name.empty()) {
+            name.clear();
+            for (const char c : v.seat[s].display_name) {
+                if (c == '&') name += "&amp;";
+                else if (c == '<') name += "&lt;";
+                else if (c == '>') name += "&gt;";
+                else name += c;
+            }
+        }
         rml += "<div class=\"rn" + std::string(in ? "" : " out") + "\" style=\"left: " + dp(kAt[s][0] - 45) + "; top: " +
                dp(s == 0 ? kAt[s][1] - 44 : kAt[s][1] + 24) + ";\">" + name + "</div>";
     }
@@ -4539,9 +4546,11 @@ int main(int argc, char** argv) {
     const uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
     bool direct_voice_only = false;
     auto make_direct_room = [&] {
-        return std::make_unique<net::DirectRoom>(direct_build, [](const std::string& message) {
+        auto room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& message) {
             std::printf("spikeout: %s\n", message.c_str());
         }, true);
+        room->set_display_name(settings.player_display_name);
+        return room;
     };
     // (the network game's start, for its numbers when it ends: tools/problem_report.hpp, part 2)
     std::chrono::steady_clock::time_point net_game_began{};
@@ -4741,6 +4750,7 @@ int main(int argc, char** argv) {
     int own_country = 0;
     auto new_netgame = [&] {
         netgame = std::make_unique<NetGame>(build);
+        netgame->session().set_display_name(settings.player_display_name);
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
         {
@@ -6715,6 +6725,8 @@ int main(int argc, char** argv) {
                                    if (!netgame) return std::string();
                                    const auto players = netgame->session().players();
                                    if (s >= players.size()) return std::string("-");
+                                   const auto seats = netgame->session().seats();
+                                   if (!seats[s].display_name.empty()) return seats[s].display_name;
                                    return players[s].empty() ? std::string("(free)") : players[s];
                                },
                                {}, {}, true});
@@ -6975,6 +6987,31 @@ int main(int argc, char** argv) {
         return p;
     };
 
+    auto display_name_item = [&] {
+        return ui::MenuItem{"Display name (optional)",
+            "Shown to players on versions that support it. Leave blank to use Player name.",
+            [&] { return settings.player_display_name; }, {}, [&] {
+                ui::MenuPage page{"Display name",
+                    "Type or paste your name in any language. Up to 24 characters and 128 UTF-8 bytes. Enter / Start: save.",
+                    {}};
+                page.text = std::make_shared<ui::TextInput>();
+                page.text->text = settings.player_display_name;
+                page.text->max_bytes = net::kDisplayNameBytes;
+                page.text->validate = net::valid_display_name;
+                page.text->invalid_note = "Use up to 24 visible characters and no control characters. Or leave it blank.";
+                page.text->done = [&](const std::string& name) {
+                    const auto first = name.find_first_not_of(' ');
+                    settings.player_display_name = first == std::string::npos ? std::string{} :
+                        name.substr(first, name.find_last_not_of(' ') - first + 1);
+                    if (netgame) netgame->session().set_display_name(settings.player_display_name);
+                    if (direct_room) direct_room->set_display_name(settings.player_display_name);
+                    changed();
+                    menu.pop();
+                };
+                menu.push(std::move(page));
+            }};
+    };
+
     // ---- Direct connect's pages (docs/direct-connect.md) ----
     // Out of the room: the game (if it had started) back to this computer's own, the room let go.
     auto direct_end = [&](const std::string& why) {
@@ -7095,7 +7132,8 @@ int main(int argc, char** argv) {
         for (uint8_t s = 0; s < v.seats; ++s) {
             const auto& seat = v.seat[s];
             const bool me = s == v.my_seat;
-            ui::MenuItem it{std::to_string(s + 1) + "P  " + (seat.present ? upper(seat.name) + (me ? " (YOU)" : "") : "(FREE)")};
+            const auto name = seat.display_name.empty() ? upper(seat.name) : seat.display_name;
+            ui::MenuItem it{std::to_string(s + 1) + "P  " + (seat.present ? name + (me ? " (YOU)" : "") : "(FREE)")};
             // (its words: this seat's links to every other one, the slowest named)
             std::string words, slowest;
             float worst = -1;
@@ -7253,6 +7291,8 @@ int main(int argc, char** argv) {
                        {}};
         if (direct_room) {
             p.items.push_back({"Your room", "The room you're in.", {}, {}, [&] { menu.push(direct_room_page()); }});
+            p.items.push_back({"Player name", "", [&] { return player_name(settings); }, {}, [&] { menu.push(name_page()); }});
+            p.items.push_back(display_name_item());
             p.items.push_back(back_item());
             return p;
         }
@@ -7301,6 +7341,8 @@ int main(int argc, char** argv) {
                                    menu.push(direct_room_page());
                                }});
         }
+        p.items.push_back({"Player name", "", [&] { return player_name(settings); }, {}, [&] { menu.push(name_page()); }});
+        p.items.push_back(display_name_item());
         p.items.push_back(back_item());
         return p;
     };
@@ -7328,6 +7370,7 @@ int main(int argc, char** argv) {
                                         {}, {}, [&] { menu.push(direct_page()); }});
         p.items.push_back({"Player name", "The name the other players see. Enter: change it.", [&] { return player_name(settings); },
                            {}, [&] { menu.push(name_page()); }});
+        p.items.push_back(display_name_item());
 
         if (net::report::available())
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
@@ -8567,16 +8610,22 @@ int main(int argc, char** argv) {
                     if (seat.state != State::me && seat.state != State::playing && seat.state != State::joining) continue;
                     if (!shared.hud_playing[s]) continue;
                     players[s].local = seat.state == State::me;
-                    players[s].name = seat.state == State::me ? player_name(settings) : tools::clean_name(seat.name);
+                    players[s].name = seat.display_name.empty()
+                        ? (seat.state == State::me ? player_name(settings) : tools::clean_name(seat.name))
+                        : seat.display_name;
                     show_voice(players[s], s);
                 }
             }
             const std::size_t shown_seat = network_playing ? (shared.spectating ? shared.watched.load() : shared.local) : 0;
-            if (direct_running && direct_voice && direct_link.local_seat < net::kMaxSeats) {
-                auto& player = players[0];
-                player.local = true;
-                player.name = player_name(settings);
-                show_voice(player, direct_link.local_seat);
+            if (direct_running && direct_room) {
+                const auto view = direct_room->view();
+                if (view.my_seat < view.seats) {
+                    auto& player = players[0];
+                    player.local = true;
+                    const auto& seat = view.seat[view.my_seat];
+                    player.name = seat.display_name.empty() ? seat.name : seat.display_name;
+                    if (direct_voice) show_voice(player, view.my_seat);
+                }
             }
             menu.set_play_hud(network_playing || direct_running, shared.gpu_3d ? shared.extend.load() : 0, players[shown_seat]);
             if (shared.live.running() && !network_playing && !direct_running) {
@@ -9285,7 +9334,7 @@ int main(int argc, char** argv) {
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
                     r.account_name = player_social.name(static_cast<int>(s)); // verified account names retain case and all 32 characters
-                    r.name = tools::clean_name(v.name); // (as ours: what the menu's font has)
+                    r.name = v.display_name.empty() ? tools::clean_name(v.name) : v.display_name;
                     if (damage_players && v.state == State::me) {
                         r.friendly_fire = ui::NetRow::FriendlyFire{damage_taken.hits, damage_taken.ko};
                     } else if (damage_players && v.state == State::playing) {
@@ -9540,7 +9589,9 @@ int main(int argc, char** argv) {
                 for (uint8_t s = 0; s < v.seats; ++s) {
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
-                    r.name = s == v.my_seat ? "YOU" : upper(v.seat[s].name);
+                    r.name = v.seat[s].display_name.empty()
+                        ? (s == v.my_seat ? "YOU" : upper(v.seat[s].name))
+                        : v.seat[s].display_name;
                     if (direct_voice && settings.voice_chat && !mute) {
                         const auto& voice = direct_voice->room.voice;
                         using Activity = tools::VoiceChat::Activity;

@@ -75,6 +75,7 @@ public:
         bool present = false;
         bool ready = false;
         std::string name;
+        std::string display_name;
     };
     struct View {
         uint64_t id = 0;
@@ -90,6 +91,7 @@ public:
 
     explicit DirectRoom(uint64_t build, std::function<void(const std::string&)> log = {}, bool voice_capable = false);
     ~DirectRoom();
+    void set_display_name(const std::string& name);
     DirectRoom(const DirectRoom&) = delete;
     DirectRoom& operator=(const DirectRoom&) = delete;
 

@@ -10,6 +10,8 @@
 #include "qrcodegen.hpp"
 
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/FontEngineInterface.h>
+#include <RmlUi/Core/TextShapingContext.h>
 
 #include <algorithm>
 #include <cmath>
@@ -248,6 +250,30 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
                            Rml::Style::FontWeight::Bold)) {
         error_ = "the menu's fonts didn't load";
         return false;
+    }
+    // Keep the menu's Latin typeface and use installed fonts for the other scripts.
+    std::vector<std::filesystem::path> fallback_fonts;
+#ifdef __APPLE__
+    for (const char* name : {"/System/Library/Fonts/Hiragino Sans GB.ttc",
+                             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                             "/System/Library/Fonts/Supplemental/Songti.ttc",
+                             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"})
+        fallback_fonts.emplace_back(name);
+#elif defined(_WIN32)
+    if (const char* directory = std::getenv("WINDIR"))
+        for (const char* name : {"msyh.ttc", "msgothic.ttc", "malgun.ttf", "arial.ttf"})
+            fallback_fonts.push_back(std::filesystem::path(directory) / "Fonts" / name);
+#else
+    for (const char* name : {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"})
+        fallback_fonts.emplace_back(name);
+#endif
+    for (const auto& font : fallback_fonts) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(font, ec)) continue;
+        const auto path = font.u8string();
+        Rml::LoadFontFace(std::string(path.begin(), path.end()), true);
     }
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
@@ -873,6 +899,7 @@ void Menu::code_press(int k) {
 void Menu::build_text() {
     const TextInput& t = *stack_.back().text;
     std::string shown = t.password ? std::string(t.text.size(), '*') : escape(t.text);
+    if (!t.password) shown += "<u>" + escape(t.composition) + "</u>";
     if (t.multiline)
         for (std::size_t at; (at = shown.find('\n')) != std::string::npos;) shown.replace(at, 1, "<br/>");
     impl_->doc->GetElementById("rows")->SetInnerRML(std::string("<div id=\"textbox\"") + (t.multiline ? " class=\"multi\"" : "") +
@@ -882,6 +909,7 @@ void Menu::build_text() {
 
 void Menu::text_type(const std::string& typed) {
     TextInput& t = *stack_.back().text;
+    t.composition.clear();
     for (std::size_t i = 0; i < typed.size();) { // (a character at a time: UTF-8's lead byte says how long)
         const unsigned char lead = static_cast<unsigned char>(typed[i]);
         const std::size_t n = lead < 0x80 ? 1 : lead >> 5 == 6 ? 2 : lead >> 4 == 14 ? 3 : lead >> 3 == 30 ? 4 : 1;
@@ -899,9 +927,24 @@ void Menu::text_type(const std::string& typed) {
 
 bool Menu::text_event(const SDL_Event& e) {
     TextInput& t = *stack_.back().text;
+    auto submit = [&] {
+        if (!t.composition.empty() || !t.done) return;
+        if (t.validate && !t.validate(t.text)) {
+            impl_->doc->GetElementById("note")->SetInnerRML(escape(t.invalid_note));
+            return;
+        }
+        auto done = t.done;
+        const std::string typed = t.text;
+        done(typed);
+    };
     switch (e.type) {
+    case SDL_EVENT_TEXT_EDITING:
+        t.composition = e.edit.text;
+        build_text();
+        return true;
     case SDL_EVENT_TEXT_INPUT: text_type(e.text.text); return true;
     case SDL_EVENT_KEY_DOWN:
+        if (!t.composition.empty()) return true;
         switch (e.key.scancode) {
         case SDL_SCANCODE_ESCAPE: if (!e.key.repeat) pop(); return true;
         case SDL_SCANCODE_BACKSPACE:
@@ -914,10 +957,8 @@ bool Menu::text_event(const SDL_Event& e) {
             if (e.key.repeat) return true;
             if (t.multiline && (e.key.mod & SDL_KMOD_SHIFT)) {
                 text_type("\n");
-            } else if (t.done) {
-                auto f = t.done;
-                const std::string typed = t.text; // (a copy: done may close the page)
-                f(typed);
+            } else {
+                submit();
             }
             return true;
         default: break;
@@ -932,11 +973,7 @@ bool Menu::text_event(const SDL_Event& e) {
         switch (e.gbutton.button) {
         case SDL_GAMEPAD_BUTTON_SOUTH:
         case SDL_GAMEPAD_BUTTON_START:
-            if (t.done) {
-                auto f = t.done;
-                const std::string typed = t.text;
-                f(typed);
-            }
+            submit();
             break;
         case SDL_GAMEPAD_BUTTON_EAST: pop(); break;
         case SDL_GAMEPAD_BUTTON_BACK:
@@ -1299,21 +1336,31 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             markup += std::string("<img class='hud-img' src='") + source + "' style='" + position(x, y) +
                       "width:" + px(size * sx) + ";height:" + px(size * sy) + ";'/>";
         };
+        const auto fit_name = [](const std::string& name, float max_size, float column_width) {
+            auto* fonts = Rml::GetFontEngineInterface();
+            const int baseline = std::max(1, static_cast<int>(std::round(max_size)));
+            const auto handle = fonts->GetFontFaceHandle("Barlow Condensed", Rml::Style::FontStyle::Normal,
+                Rml::Style::FontWeight(600), baseline);
+            const int width = handle ? fonts->GetStringWidth(handle, name, {std::string{}}) : 0;
+            return width > 0 ? max_size * std::min(1.0f, column_width / static_cast<float>(width)) : max_size;
+        };
         if (view.name_width > 0 && !view.player.name.empty()) {
             const float scale = static_cast<float>(height) / 720.0f;
-            const auto size = std::min(23.0f * scale,
-                1.55f * static_cast<float>(view.name_width) / static_cast<float>(view.player.name.size()));
+            const float name_width = static_cast<float>(view.name_width);
+            const float size = fit_name(view.player.name, 23.0f * scale, name_width);
             markup += std::string("<div class='hud-text") + (view.player.local ? " gold" : "") +
                       "' style='left:" + px(static_cast<float>(view.name_x)) +
                       ";top:" + px(static_cast<float>(view.name_y >= 0 ? view.name_y : view.y) + 5 * scale) +
-                      ";width:" + px(static_cast<float>(view.name_width)) +
-                      ";text-align:center;font-size:" + px(size) + ";'>" + escape(view.player.name) + "</div>";
+                      ";width:" + px(name_width) +
+                      ";text-align:center;overflow:hidden;text-overflow:ellipsis;font-size:" + px(size) + ";'>" +
+                      escape(view.player.name) + "</div>";
         }
         const std::string name = view.player.name.empty() && view.seat >= 0
             ? std::to_string(view.seat + 1) + "P" : view.player.name;
         if (!name.empty()) {
-            const std::string column = "width:" + px(46 * sx) + ";text-align:center;";
-            label(name, 2, 56, std::min(12.0f, 86.0f / static_cast<float>(name.size())), view.player.local, column);
+            const std::string column = "width:" + px(46 * sx) + ";text-align:center;overflow:hidden;text-overflow:ellipsis;";
+            const float size = fit_name(name, 12.0f * sy, 46 * sx);
+            label(name, 2, 56, std::max(7.0f, size / sy), view.player.local, column);
             if (view.player.speaking) image("mic-speaking.png", 16, 73, 18);
             else if (view.player.voice_visible) {
                 const std::string colour = view.player.voice_armed ? "#ffd34a" : "#aab1bc";

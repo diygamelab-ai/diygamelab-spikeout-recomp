@@ -231,6 +231,7 @@ public:
     void set_country(const std::string& country);
     // The game's name (the host's: its player's name, or as the lobby listed it).
     std::string game_name() const;
+    void set_display_name(const std::string& name);
 
     // The host: the players so far (seat, name), and starting the boards.
     std::vector<std::string> players() const;
@@ -487,6 +488,7 @@ public:
         State state = State::none;
         std::string diy_version;
         bool voice_capable = false;
+        std::string display_name;
         std::string name; // the player's (gone: the one who was)
         std::string country; // theirs, two lower-case letters ("" unknown)
         bool left = false; // gone after saying goodbye

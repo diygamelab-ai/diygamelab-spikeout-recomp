@@ -123,6 +123,9 @@ struct CodeInput {
 // (Shift+Enter: a new line, where it may have them); Backspace deletes; Esc / B: back without it.
 struct TextInput {
     std::string text;              // so far (UTF-8)
+    std::string composition;       // uncommitted text from the system input method
+    std::string invalid_note;
+    std::function<bool(std::string_view)> validate;
     std::size_t max_bytes = 2000;
     bool multiline = false;
     bool password = false;
