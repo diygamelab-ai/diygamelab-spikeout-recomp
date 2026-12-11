@@ -3622,7 +3622,7 @@ int main(int argc, char** argv) {
             // The menu, over the picture (and the start's screens).
             menu_ready = menu.init(gpu_device->get(), window);
             if (menu_ready) {
-                menu.set_footer(std::string("Spikeout: Final Edition recomp ") + net::kVersion);
+                menu.set_footer(std::string("DIY Game Lab Edition · ") + net::kVersion);
                 presenter->overlay = [&](SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t w, uint32_t h) {
                     menu.render(cmd, swapchain, w, h);
                 };
