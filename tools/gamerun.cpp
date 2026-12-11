@@ -390,6 +390,8 @@ struct Options {
     std::filesystem::path jit_cache;
     tools::spikebot::Fighter teammate_fighter = tools::spikebot::Fighter::spike;
     bool teammate_in_progress = false;
+    uint8_t teammate_replacement_seat = net::kMaxSeats;
+    uint64_t teammate_replacement_token = 0;
     std::size_t teammate_owner = net::kMaxSeats;
     uint64_t teammate_room = 0;
     std::optional<net::Address> teammate_lan, teammate_local_host;
@@ -4872,6 +4874,13 @@ int gamerun_main(int argc_given, char** argv_given) {
             if (!o.teammate_local_host || o.teammate_local_host->ip != 0x7F000001u) return 2;
         }
         else if (arg == "--bot-in-progress") o.teammate_in_progress = true;
+        else if (arg == "--bot-replacement" && i + 2 < argc) {
+            const std::string_view seat = argv[++i];
+            if (seat.size() != 1 || seat.front() < '0' || seat.front() >= '0' + static_cast<int>(net::kMaxSeats)) return 2;
+            o.teammate_replacement_seat = static_cast<uint8_t>(seat.front() - '0');
+            o.teammate_replacement_token = std::strtoull(argv[++i], nullptr, 10);
+            if (!o.teammate_replacement_token) return 2;
+        }
         else if (arg == "--bot-fighter" && i + 1 < argc) {
             const std::string_view value = argv[++i];
             if (value.size() != 1 || value.front() < '0' || value.front() > '3') return 2;
@@ -5268,6 +5277,7 @@ int gamerun_main(int argc_given, char** argv_given) {
         if (!blocks_given) o.blocks = INT64_MAX / 2; // (to the recording's end)
         std::printf("replay: %zu frames of inputs, %zu hashes\n", o.replay->inputs.size(), o.replay->hashes.size());
     }
+    if (o.teammate_replacement_token && (o.teammate_name.empty() || !o.teammate_in_progress)) return 2;
     if (!o.teammate_name.empty()) {
         const bool arcade_bot = !o.direct_join.empty();
         const bool net_bot = o.teammate_lan.has_value() != (!o.lobby_url.empty() && !o.net_join.empty());
@@ -5489,7 +5499,8 @@ int gamerun_main(int argc_given, char** argv_given) {
     if (networked) {
         if (o.teammate_orders && o.teammate_orders->closed) return 0;
         using JoinMode = net::Session::JoinMode;
-        const JoinMode bot_join_mode = o.teammate_in_progress ? JoinMode::fresh_cabinet
+        const JoinMode bot_join_mode = o.teammate_replacement_token ? JoinMode::replace_bot
+                                     : o.teammate_in_progress ? JoinMode::fresh_cabinet
                                      : o.teammate_orders ? JoinMode::waiting_room : JoinMode::any;
         const std::string join_name = o.teammate_name.empty() ? "gamerun" : o.teammate_name;
         if (o.replay || !o.save_state.empty()) {
@@ -5525,6 +5536,7 @@ int gamerun_main(int argc_given, char** argv_given) {
         });
         net::Session& session = netplay->session();
         if (o.teammate_orders) session.set_diy_version(net::kVersion);
+        if (o.teammate_replacement_token) session.set_bot_replacement_token(o.teammate_replacement_token);
         session.set_cabinet(o.eeprom_bytes, {}); // (this process's cabinet: --eeprom FILE)
         const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(120);
         auto log = [](const std::string& s) { std::printf("net: %s%s\n", s.c_str(), net_time_said().c_str()), std::fflush(stdout); };
@@ -5657,7 +5669,8 @@ int gamerun_main(int argc_given, char** argv_given) {
         }
         if (o.teammate_orders &&
             (start->state_frame.has_value() != o.teammate_in_progress ||
-             (o.teammate_in_progress && !session.fresh_cabinet(start->my_seat)) ||
+             (o.teammate_replacement_token && start->my_seat != o.teammate_replacement_seat) ||
+             (bot_join_mode == JoinMode::fresh_cabinet && !session.fresh_cabinet(start->my_seat)) ||
              start->my_seat >= start->names.size() || start->names[start->my_seat] != join_name ||
              o.teammate_owner >= start->names.size() || start->names[o.teammate_owner].empty() || start->my_seat == o.teammate_owner)) {
             session.leave();
@@ -5784,15 +5797,15 @@ int gamerun_main(int argc_given, char** argv_given) {
             // backups, Session::set_watch_one_board: at the set-up, as the window's, tools::net_frame::set_up_one_board)
             std::printf("net: watching %u cabinets, clock %lld%s\n", start->seats, static_cast<long long>(start->clock),
                         o.net_one_board ? (", on one board: seat " + std::to_string(o.local_seat + 1)).c_str() : "");
-            // (its game ended: the host gone, no new one greeting it: the boards waiting for inputs let go)
-            spectate_end = std::jthread([&inputs, &session = netplay->session()](std::stop_token stop) {
-                while (!stop.stop_requested() && !session.room_closed()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (!stop.stop_requested()) inputs.close();
-            });
         }
         else
             std::printf("net: playing seat %u of %u (board %u), clock %lld\n", start->my_seat + 1, start->seats,
                         start->my_seat, static_cast<long long>(start->clock));
+        spectate_end = std::jthread([&inputs, &session = netplay->session()](std::stop_token stop) {
+            while (!stop.stop_requested() && !session.room_closed())
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!stop.stop_requested()) inputs.close();
+        });
         if (start->state_frame) { // a game joined in progress: every board as the host had them
             g_join_frame = *start->state_frame;
             // (put together from chunks several players sent: as it is; else packed)

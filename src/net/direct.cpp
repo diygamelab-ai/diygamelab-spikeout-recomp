@@ -55,6 +55,7 @@ enum Kind : uint8_t {
     kLiveRequest = 241,
     kLivePicture = 242,
     kDisplayName = 243,
+    kRemoved = 244,
     kVoiceControl = 240, // optional extension, never holds up the arcade link
 };
 
@@ -192,7 +193,10 @@ struct DirectRoom::Impl {
     std::string my_display_name;
     Clock::time_point display_name_sent{};
 
+    uint64_t next_admission = 0;
+    std::deque<Address> removed_players;
     struct Peer {
+        uint64_t admission = 0;
         std::string display_name;
         bool voice_capable = false;
         bool present = false, ready = false;
@@ -324,15 +328,24 @@ struct DirectRoom::Impl {
         if (!r.ok || n != seats) return;
         for (uint8_t s = 0; s < n; ++s) {
             Peer& p = peer[s];
-            p.present = r.u8() != 0;
-            p.ready = r.u8() != 0;
-            const auto name = r.str();
-            if (!p.present || p.name != name) p.display_name.clear();
-            p.name = name;
+            const bool present = r.u8() != 0, ready = r.u8() != 0;
+            auto name = r.str();
             const uint8_t c = r.u8();
             std::vector<Address> cands;
             for (uint8_t i = 0; i < c && r.ok; ++i) cands.push_back(r.addr());
-            if (s != 0 && s != my_seat) p.candidates = cands;
+            if (!r.ok) return;
+            if (s != 0 && s != my_seat) {
+                // An empty seat or a replacement must not keep the previous player's active route.
+                const bool same_endpoint = p.address && std::any_of(cands.begin(), cands.end(),
+                    [&](const Address& candidate) { return candidate.same_place(*p.address); });
+                const bool same_candidates = cands == p.candidates;
+                if (!started && (!present || p.name != name || (!same_endpoint && !same_candidates)))
+                    p = Peer{};
+                p.candidates = std::move(cands);
+            }
+            p.present = present;
+            p.ready = ready;
+            p.name = std::move(name);
         }
         for (uint8_t a = 0; a < n; ++a)
             for (uint8_t b = 0; b < n; ++b) {
@@ -390,6 +403,9 @@ struct DirectRoom::Impl {
                 send_raw(d.from, w.out);
             };
             if (b != build || protocol != kDirectProtocol) return refuse("that room is on another version of the game");
+            if (std::any_of(removed_players.begin(), removed_players.end(),
+                    [&](const Address& address) { return address.same_place(d.from); }))
+                return refuse("Removed from this room by the host.");
             bool peer_voice_capable = false;
             if (r.end - r.p >= 4) {
                 uint32_t tag = r.u32();
@@ -413,6 +429,7 @@ struct DirectRoom::Impl {
                 p = Peer{};
                 p.present = true, p.name = name, p.candidates = cands, p.address = d.from, p.heard = Clock::now();
                 p.voice_capable = peer_voice_capable;
+                p.admission = ++next_admission;
                 say("direct: " + name + " joined, seat " + std::to_string(seat + 1));
             }
             Writer w = head(kWelcome);
@@ -447,6 +464,8 @@ struct DirectRoom::Impl {
             return;
         }
         if (sid != session || my_seat == 0xFF) return;
+        if (hosting && std::any_of(removed_players.begin(), removed_players.end(),
+                [&](const Address& address) { return address.same_place(d.from); })) return;
         if (kind == kRoster) {
             if (hosting) return;
             peer[0].heard = Clock::now();
@@ -486,6 +505,15 @@ struct DirectRoom::Impl {
             }
             return;
         }
+        if (kind == kRemoved) {
+            if (!hosting && !started && from == 0 && host_address.same_place(d.from) && r.p == r.end) {
+                ended = "Removed from the room by the host.";
+                stopped = true;
+                my_seat = 0xFF;
+                changed.notify_all();
+            }
+            return;
+        }
         if (kind == kDisplayName) {
             // On a LAN, each side can select a different working address for the
             // same peer (for example, loopback and the host's LAN interface).
@@ -505,6 +533,7 @@ struct DirectRoom::Impl {
             voice_control.push_back({from, d.from, r.rest()});
             return;
         }
+        if (!p.present) return;
         p.heard = Clock::now();
         if (!p.address) p.address = d.from; // (the first place it answered from)
         switch (kind) {
@@ -600,7 +629,7 @@ struct DirectRoom::Impl {
                 if (hosting) {
                     say("direct: " + p.name + " left the room");
                     p = Peer{};
-                } else if (from == 0) {
+                } else if (from == 0 && ended.empty()) {
                     ended = "the host closed the room";
                 }
             } else {
@@ -887,6 +916,7 @@ DirectRoom::View DirectRoom::view() const {
     v.seats = m.seats, v.my_seat = m.my_seat, v.started = m.started, v.ended = m.ended;
     for (uint8_t s = 0; s < m.seats; ++s) {
         v.seat[s].present = m.peer[s].present, v.seat[s].ready = m.peer[s].ready, v.seat[s].name = m.peer[s].name;
+        v.seat[s].admission = m.peer[s].admission;
         v.seat[s].display_name = s == m.my_seat ? m.my_display_name : m.peer[s].display_name;
         if (s == m.my_seat) v.seat[s].name = m.my_name;
     }
@@ -926,6 +956,29 @@ void DirectRoom::send_voice_control(uint8_t seat, std::span<const uint8_t> data)
     w.u8(m.my_seat);
     w.out.insert(w.out.end(), data.begin(), data.end());
     m.send_peer(seat, w);
+}
+
+bool DirectRoom::remove_player(uint8_t seat, uint64_t admission) {
+    auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.hosting || m.started || m.stopped || !m.ended.empty() || seat == 0 || seat >= m.seats) return false;
+    auto& peer = m.peer[seat];
+    if (!admission || !peer.present || peer.admission != admission || !peer.address) return false;
+    if (m.removed_players.size() == 64) m.removed_players.pop_front();
+    m.removed_players.push_back(*peer.address);
+    auto notice = m.head(kRemoved);
+    notice.u8(m.my_seat);
+    auto goodbye = m.head(kBye);
+    goodbye.u8(m.my_seat);
+    for (int i = 0; i < 3; ++i) {
+        m.send_peer(seat, notice);
+        m.send_peer(seat, goodbye);
+    }
+    m.say("direct: " + peer.name + " removed by the host");
+    peer = Impl::Peer{};
+    m.send_roster();
+    m.changed.notify_all();
+    return true;
 }
 
 void DirectRoom::request_live_previews(bool enabled) {

@@ -40,7 +40,7 @@ using Clock = std::chrono::steady_clock;
 // (kUrgent: a drop's messages (kSuspect, kHave, kIdle) as datagrams too, beside the reliable ones: in internet tests a
 // player's goodbye held the others 2-5 s, those waiting behind one-board backups' pieces in the reliable channel,
 // 2026-11-07; each harmless twice)
-enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243 };
+enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243, kRemoved = 244 };
 constexpr uint8_t kNoSeat = 0xFF;
 
 // Control messages, on the reliable channel.
@@ -367,6 +367,8 @@ struct Session::Impl {
     // lowest seat still connected (every machine works it out alike: host
     // migration). Only its welcome, roster and start are taken.
     uint8_t host_seat = 0;
+    bool removed = false;
+    std::deque<std::pair<uint64_t, Address>> removed_players;
     bool room_closed = false; // (a joiner: the host left before the game started)
     uint64_t session = 0;
     std::string game_name, my_name, my_display_name;
@@ -561,6 +563,12 @@ struct Session::Impl {
     // given out once every seat's are in kWatchLag beyond it), and every seat as the host sees it.
     bool watch_mode = false;
     JoinMode join_mode = JoinMode::any;
+    uint64_t bot_replacement_token = 0;
+    struct BotReservation {
+        uint64_t token = 0;
+        Clock::time_point expires{};
+    };
+    std::array<BotReservation, kMaxSeats> bot_reservations{};
     uint8_t my_watch = kNoSeat;
     std::optional<uint64_t> watch_next;
     std::array<Session::SeatView, kMaxSeats> watch_view{};
@@ -692,6 +700,7 @@ struct Session::Impl {
 
     struct Drop {
         bool suspected = false;
+        bool forced = false;
         uint8_t asked_by = kNoSeat;
         std::map<uint8_t, uint64_t> answers;
         std::set<uint8_t> asked; // (asked how far they have its inputs: a player joined since asked at once)
@@ -1892,7 +1901,18 @@ struct Session::Impl {
             else on_bulk(static_cast<uint8_t>(from - kWatcherBase), d, r, type);
             return;
         }
-        if (sess != session || from >= kMaxSeats || from == my_seat) return;
+        if (sess != session || from >= kMaxSeats || from == my_seat || drops[from].forced) return;
+        if (type == kRemoved) {
+            if (my_seat < seats && !is_host && from == host_seat && from < seats &&
+                peers[from].present && peers[from].address.same_place(d.from) &&
+                r.u64() == my_player && r.ok() && r.left() == 0) {
+                removed = true;
+                room_closed = true;
+                leaving = true;
+                log("Removed from the room by the host.");
+            }
+            return;
+        }
         if (type == kDisplayName) {
             Peer& p = peers[from];
             if (!watch_mode && my_seat < seats && from < seats && p.present && p.reached &&
@@ -1974,7 +1994,11 @@ struct Session::Impl {
         const bool watch = mode == 1;
         const bool fresh = mode == static_cast<uint8_t>(JoinMode::fresh_cabinet);
         if (started && mode == static_cast<uint8_t>(JoinMode::waiting_room)) return refuse("the game has already started");
-        if (!started && fresh) return refuse("the game has not started");
+        const bool replacing = mode == static_cast<uint8_t>(JoinMode::replace_bot);
+        if (!started && (fresh || replacing)) return refuse("the game has not started");
+        const uint64_t token = replacing ? r.u64() : 0;
+        if (replacing && (!r.ok() || !token || from.ip != 0x7F000001u || from.relayed))
+            return refuse("no Bot replacement is reserved");
         std::string diy_version;bool voice_capable=false;
         if(r.left()>=4 && r.u32()==kDiyTag){diy_version=r.str();const uint8_t cap=r.u8();
             if(!r.ok()||r.left()!=0||!valid_diy_version(diy_version)||cap>1)return refuse("invalid voice-version metadata");
@@ -1989,12 +2013,23 @@ struct Session::Impl {
         for (uint8_t s = 0; s < seats; ++s)
             if (s != my_seat && peers[s].present && peers[s].player == player) return; // (already in: our welcome is on its way)
         if (their_build != build) return refuse("a different game or build");
+        if (std::any_of(removed_players.begin(), removed_players.end(), [&](const auto& entry) {
+                return entry.first == player || entry.second.same_place(from);
+            })) return refuse("Removed from this room by the host.");
         if (watch) return on_watch_join(from, player, name, std::move(where), country);
         uint8_t seat = kNoSeat; // (a game in progress: a cabinet no player has)
-        for (uint8_t s = 0; s < seats && seat == kNoSeat; ++s) // (the old host's too, once the room has moved on)
+        const auto now = Clock::now();
+        for (uint8_t s = 0; s < seats && seat == kNoSeat; ++s) {
+            const auto& reservation = bot_reservations[s];
+            const uint64_t reserved = reservation.expires > now ? reservation.token : 0;
             if (s != my_seat && !peers[s].present && (!started || (cabinets[s].open && !cabinets[s].until)) &&
-                (!fresh || cabinets[s].from == 0)) seat = s;
-        if (seat == kNoSeat) return refuse(fresh ? "no unused cabinet is available" : "the game is full");
+                (!fresh || cabinets[s].from == 0) && reserved == token) seat = s;
+        }
+        if (seat == kNoSeat) {
+            if (replacing) return refuse("no Bot replacement is reserved");
+            return refuse(fresh ? "no unused cabinet is available" : "the game is full");
+        }
+        bot_reservations[seat] = {};
         Peer& p = peers[seat];
         p = Peer{};
         said_bye[seat] = false, gone_name[seat].clear(), parting_seen[seat] = false, parting_end[seat] = false;
@@ -3185,10 +3220,12 @@ struct Session::Impl {
                 w.u64(build), w.u64(player_id()), w.str(my_name);
                 put_addresses(w, my_candidates());
                 w.u8(watch_mode ? 1 : static_cast<uint8_t>(join_mode));
+                if (join_mode == JoinMode::replace_bot) w.u64(bot_replacement_token);
                 if(!my_diy_version.empty()){w.u32(kDiyTag);w.str(my_diy_version);w.u8(my_voice_capable?1:0);}
                 send(host_address, w);
-                for (const Address& a : host_candidates)
-                    if (!a.same_place(host_address)) send(a, w);
+                if (join_mode != JoinMode::replace_bot)
+                    for (const Address& a : host_candidates)
+                        if (!a.same_place(host_address)) send(a, w);
             }
             // Routers opened to players joining, our address asked of STUN, the relay kept.
             if (!punches.empty() && now - last_punch > std::chrono::milliseconds(200)) {
@@ -3221,6 +3258,7 @@ struct Session::Impl {
                 }
                 continue;
             }
+            if (removed) continue;
             if (is_host && !leaving) serve_watchers(now);
             if (started && !leaving) check_drops();
             pump_diy(now);
@@ -3263,7 +3301,7 @@ struct Session::Impl {
             share_check(now); // (a joiner's chunks not come: asked of the host)
             for (uint8_t s = 0; s < kMaxSeats; ++s) {
                 Peer& p = peers[s];
-                if (s == my_seat || !p.present || p.dropped) continue;
+                if (s == my_seat || !p.present || p.dropped || drops[s].forced) continue;
                 if (leaving) { // (gone: nothing more but the goodbye, Session::leave; a goodbye lost, quiet: dropped in 3 s)
                     continue;
                 }
@@ -3412,6 +3450,11 @@ bool Session::join(const GameInfo& game, const std::string& name, JoinMode mode)
         error_ = "a different game or build";
         return false;
     }
+    if (mode == JoinMode::replace_bot &&
+        (!m.bot_replacement_token || game.host.ip != 0x7F000001u || game.host.relayed)) {
+        error_ = "Bot replacement requires the local host";
+        return false;
+    }
     m.is_host = false;
     m.join_mode = mode;
     m.game_name = game.name;
@@ -3433,6 +3476,32 @@ bool Session::fresh_cabinet(uint8_t seat) const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
     return seat < m.seats && m.cabinets[seat].open && m.cabinets[seat].from == 0 && !m.cabinets[seat].until;
+}
+
+uint64_t Session::reserve_bot_replacement(uint8_t seat, const std::string& previous_name) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.is_host || !m.started || m.leaving || seat >= m.seats || seat == m.my_seat ||
+        m.authority() != m.my_seat || m.peers[seat].present || previous_name.empty() ||
+        m.gone_name[seat] != previous_name || !m.cabinets[seat].open || m.cabinets[seat].until ||
+        m.bot_reservations[seat].expires > Clock::now()) return 0;
+    std::random_device random;
+    const uint64_t token = (static_cast<uint64_t>(random()) << 32 | random()) | 1;
+    m.bot_reservations[seat] = {token, Clock::now() + std::chrono::seconds(30)};
+    return token;
+}
+
+void Session::cancel_bot_replacement(uint64_t token) {
+    if (!token) return;
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    for (auto& reservation : m.bot_reservations)
+        if (reservation.token == token) reservation = {};
+}
+
+void Session::set_bot_replacement_token(uint64_t token) {
+    std::lock_guard guard(impl_->lock);
+    impl_->bot_replacement_token = token;
 }
 
 Address Session::host_address() const {
@@ -4537,6 +4606,42 @@ uint8_t Session::host_seat() const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
     return m.is_host ? m.my_seat : m.host_seat;
+}
+
+bool Session::remove_player(uint8_t seat, uint64_t player) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.is_host || m.leaving || seat >= m.seats || seat == m.my_seat ||
+        (m.started && m.authority() != m.my_seat)) return false;
+    auto& peer = m.peers[seat];
+    if (!peer.present || peer.dropped || !player || peer.player != player ||
+        std::any_of(m.removed_players.begin(), m.removed_players.end(),
+            [player](const auto& entry) { return entry.first == player; })) return false;
+    if (m.removed_players.size() == 64) m.removed_players.pop_front();
+    m.removed_players.emplace_back(player, peer.address);
+    auto notice = header(kRemoved, m.session, m.my_seat);
+    notice.u64(player);
+    for (int i = 0; i < 3; ++i) m.send_peer(peer, notice);
+    m.log(peer.name + " removed by the host");
+    if (m.started) {
+        // Use the existing drop agreement with all remaining clients.
+        auto& drop = m.drops[seat];
+        if (!drop.suspected) drop.since = Clock::now();
+        drop.suspected = true;
+        drop.forced = true;
+    } else {
+        // Before play, legacy clients treat a goodbye from the host as closing their room.
+        for (int i = 0; i < 3; ++i) m.send_peer(peer, header(kGoodbye, m.session, m.my_seat));
+        peer = Impl::Peer{};
+        m.send_all(m.roster_message());
+    }
+    return true;
+}
+
+bool Session::removed_by_host() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    return m.removed;
 }
 
 bool Session::room_closed() const {
