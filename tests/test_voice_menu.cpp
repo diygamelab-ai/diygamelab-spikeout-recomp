@@ -194,6 +194,20 @@ int main() {
                     }
                 }
             }
+            seats[0].name = "測試テスト";
+            seats[1].name = std::string(24, 'W');
+            menu.set_net(seats, "HOST / ROOM TEST");
+            context->Update();
+            if (overlay) {
+                Rml::ElementList names;
+                overlay->GetElementsByClassName(names, "name");
+                CHECK_EQ(names.size(), std::size_t(4));
+                if (names.size() == 4) {
+                    CHECK_EQ(names[0]->GetInnerRML(), "測試テスト");
+                    CHECK(names[1]->GetInnerRML().ends_with("…"));
+                    CHECK(names[1]->GetBox().GetSize().x <= 156.0f * dimensions.y / 720.0f + 1);
+                }
+            }
             seats.clear();
             menu.set_net(seats, "");
             context->Update();
