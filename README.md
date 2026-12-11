@@ -6,9 +6,9 @@
 
 ## 繁體中文
 
-DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
+DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。現行版本是 [DIY Game Lab v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43)，以[原作者 v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1) 為基礎。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
 
-<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.17 暫停選單，包括 Network play、Player account、Friends、Sound、Controls 和 Bot settings" width="440">
+<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.43 暫停選單，包括 Network play、Player account、Friends、Sound、Controls 和 Bot settings" width="440">
 
 ### 1. 下載、安裝與便攜模式
 
@@ -34,14 +34,21 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 <img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link 畫面，提供 Host a room 與 Join by code" width="440">
 
-普通遊戲連接無需 DIY Game Lab 帳戶。加入前請確認雙方的遊戲版本相容。
+普通遊戲連接無需 DIY Game Lab 帳戶。Network Play 使用遊戲協定 16，加入前請確認雙方的遊戲版本相容。
 
 | 設定 | 用途 |
 | --- | --- |
 | **Players** | 設定房間座位數，範圍為 2 至 4。真人與電腦隊友共用這些座位。 |
 | **Where** | **This network** 在區域網路內發現房間。**Internet (listed)** 將房間列在線上大廳。**Internet (private)** 透過房間代碼邀請玩家。 |
 | **Who can join** | 預設的 **All compatible versions** 允許相容版本加入。**Voice-capable versions** 只允許支援當前模式語音功能的版本加入。此設定只檢查客戶端是否支援語音。 |
-| **Network play → Player name** | 設定遊戲內暱稱。好友申請使用註冊時設定的帳戶名稱。 |
+| **Network play → Player name** | 設定與原作者版相容的對局暱稱。好友申請使用註冊時設定的帳戶名稱。 |
+| **Network play → Display name (optional)** | 登入 Player Account 後，可另設中文、日文、法文等對局顯示名，適用於 Network Play 和 Arcade Link。使用 DIY Game Lab 版的訪客也能看到其他玩家的多語言顯示名。原作者版會顯示 **Player name**。留空時使用 **Player name**。 |
+
+<img src="docs/images/diy-menu/network-play.jpg" alt="0.2.43 Network play 選單分開顯示 Player name 和 Display name (optional)" width="520">
+
+#### 房主管理
+
+登入 Player Account 的房主可透過 **Your room → Remove player** 移除真人或 Bot。Network Play 可在局中操作，其他玩家可繼續。移除 Bot 後可在 **Bot settings → Open Bot** 開新 Bot，接手同一機位、原有角色和對局狀態。Arcade Link 支援開局前移除。
 
 ### 4. 電腦隊友（Bot）
 
@@ -114,9 +121,16 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 | **Sound → Sound effects / Music** | 分別調整音效或音樂，最高 200%。隊伍語音使用獨立的 **Voice volume**。 |
 | **DIY Game Lab 標誌與版本** | 應用圖示隨發行包提供。遊戲自動顯示當前版本，無需手動開啟。 |
 
-### 8. 在遊戲內更新
+### 8. 友軍傷害紀錄與 YouTube 直播
 
-1. 若正在使用 0.2.16，請先從 [DIY Game Lab 發行頁面](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases) 手動下載並解壓 0.2.17。
+- 登入後在暫停選單選擇 **Friendly fire**，可查看本機記錄的友軍命中和擊倒，並按玩家查看最近對局。
+- 登入後在 **Live settings** 設定 YouTube 直播、解像度及自訂直播素材。設定完成後用 **Live stream** 開始。多視窗直播控制支援獨立玩家視窗與房間畫面。
+- 右邊玩家 HUD 可完整顯示最多 32 字元的帳戶標籤。角色頭像下方改善了長名及多語言名稱的顯示，咪高峰與語音提示移到 **SUPER ATTACK** 旁。
+- 此版本修正 Network Play 選單的滑鼠和觸控選取，為 **Your room** 補回 **Back**，並在重新準備遊戲時沿用已選 ROM。亦整合了原作者 v0.2.1 的寬螢幕雷達、Arcade Link 離房與按鈕標籤修正，以及單板模式加入和連線報告改善。
+
+### 9. 在遊戲內更新
+
+1. 如果舊版本不支援 DIY Game Lab 遊戲內更新，請手動下載並解壓 [v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43)。
 2. 在 **Game → Check for updates** 開啟啟動時檢查。當有新版本時，暫停選單會顯示 **Version … is out**。
 3. 離開連線房間後，選擇 **Install now**。下載和驗證完成後，選擇 **Restart as version …**。如果需要回到上一版，開啟 **Game → Go back to version …**。
 
@@ -126,9 +140,9 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 ## English
 
-DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
+DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). The current [DIY Game Lab v0.2.43 release](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43) is based on [upstream v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
 
-<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.17 pause menu showing Network play, Player account, Friends, Sound, Controls and Bot settings" width="440">
+<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.43 pause menu showing Network play, Player account, Friends, Sound, Controls and Bot settings" width="440">
 
 ### 1. Download, installation and portable mode
 
@@ -154,14 +168,21 @@ DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / 
 
 <img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link menu with Host a room and Join by code" width="440">
 
-Ordinary game connections work without a DIY Game Lab account. Check that both builds are compatible before joining.
+Ordinary game connections work without a DIY Game Lab account. Network Play uses game protocol 16. Check that both builds are compatible before joining.
 
 | Setting | Purpose |
 | --- | --- |
 | **Players** | Sets the room size from 2 to 4. Human players and Bots share these seats. |
 | **Where** | **This network** advertises the room on the LAN. **Internet (listed)** lists it in the online lobby. **Internet (private)** lets you share the room code with invited players. |
 | **Who can join** | **All compatible versions**, the default, allows compatible builds to join. **Voice-capable versions** requires voice support for the current mode. This setting checks only the client's voice capability. |
-| **Network play → Player name** | Sets your in-game nickname. Friend requests use the account name chosen at registration. |
+| **Network play → Player name** | Sets your match nickname for compatibility with the upstream build. Friend requests use the account name chosen at registration. |
+| **Network play → Display name (optional)** | Sign in to set a separate display name in Chinese, Japanese, French or other languages for Network Play and Arcade Link. Guests using the DIY Game Lab build can see other players’ multilingual names. Upstream builds display **Player name**. An empty display name also uses **Player name**. |
+
+<img src="docs/images/diy-menu/network-play.jpg" alt="0.2.43 Network play menu with separate Player name and optional Display name settings" width="520">
+
+#### Host controls
+
+Signed-in hosts can remove people or Bots under **Your room → Remove player**. In Network Play, hosts can do this mid-match while the remaining players continue. After removing a Bot, use **Bot settings → Open Bot** to let a replacement take over the same cabinet, fighter and match state. In Arcade Link, remove players or Bots before starting.
 
 ### 4. Bot teammates
 
@@ -234,9 +255,16 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 | **Sound → Sound effects / Music** | Adjusts effects or music separately, up to 200%. Team voice has its own **Voice volume** setting. |
 | **DIY Game Lab logo and version** | The app icon comes with the release package. The game shows its current version automatically. |
 
-### 8. In-game updates
+### 8. Friendly-fire history and YouTube streaming
 
-1. If you are on 0.2.16, first download and extract 0.2.17 manually from [DIY Game Lab Releases](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases).
+- After signing in, open **Friendly fire** in the pause menu to view locally recorded friendly hits and knockouts, including recent match results by player.
+- After signing in, use **Live settings** to configure YouTube streaming, resolution and custom broadcast artwork. Start the broadcast with **Live stream**. The multi-window controls support independent player windows and room views.
+- The right-side HUD shows full account labels of up to 32 characters. The name below the fighter portrait fits long and multilingual names more comfortably. The microphone and voice status sit beside **SUPER ATTACK**.
+- This release fixes mouse and touch selection in Network Play, restores **Back** in **Your room**, and reuses the selected ROM when preparing the game again. It also includes upstream v0.2.1 fixes for the widescreen radar, Arcade Link room departures and button labels, one-board joining and connection reports.
+
+### 9. In-game updates
+
+1. If your older build cannot install DIY Game Lab updates, download and extract [v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43) manually.
 2. Turn on **Game → Check for updates** to check at startup. When an update is available, the pause menu shows **Version … is out**.
 3. Leave any online room before selecting **Install now**. After the download and verification finish, choose **Restart as version …**. To return to the previous version, open **Game → Go back to version …**.
 
