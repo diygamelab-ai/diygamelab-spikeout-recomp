@@ -230,6 +230,7 @@
 #include "runtime/widescreen.hpp"
 #include "game_setup.hpp"
 #include "bot_teammate.hpp"
+#include "friendly_fire.hpp"
 #include "input_table.hpp"
 #include "net_frame.hpp"
 #include "netplay.hpp"
@@ -347,6 +348,8 @@ struct TeammateRoom {
 };
 
 struct Options {
+    int friendly_fire_seat = -1;
+    bool friendly_fire_dealt = false;
     const char* dir = nullptr;
     const char* dump_tile = nullptr;
     const char* dump_textures = nullptr;
@@ -658,6 +661,7 @@ private:
 };
 
 struct Machine {
+    tools::FriendlyFireCapture friendly_fire;
     Machine(std::size_t i, const m3::RomSet& roms, std::span<const recomp::FunctionEntry> functions)
         : index(i), bus(roms), c(bus, functions), sound(roms),
           screen(m3::TilegenRenderer::kWidth * m3::TilegenRenderer::kHeight) {
@@ -1996,6 +2000,12 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             if (addr == 0x140210) onepc_p2_word()[b.timing.frames()] = b.bus.read32(0x1A4000);
         }, &m);
     m.timing.on_frame_end = [&m, &o] {
+        if (o.friendly_fire_seat >= 0 && m.index == 0)
+            m.friendly_fire.publish_before(m.timing.frames(), [](uint64_t) { return true; }, [&](const auto& hit) {
+                std::printf("friendly-fire,%llu,P%d,P%d,%d,%d%s\n", static_cast<unsigned long long>(hit.frame),
+                            hit.attacker + 1, hit.victim + 1, hit.hp, static_cast<int>(hit.ko),
+                            o.friendly_fire_dealt ? (hit.thrown_weapon ? ",weapon" : ",enemy") : "");
+            });
         const uint64_t frame = m.timing.frames();
         tools::one_board::Game::end_frame(m.ob); // (--one-board: the other cabinets' frames end with this board's)
         if (!o.dump_3d.empty() && frame == o.dump_3d_frame && m.index == (o.netplay ? o.local_seat : 0)) { // --dump-3d
@@ -4908,6 +4918,12 @@ int gamerun_main(int argc_given, char** argv_given) {
             o.net_rollback_history = n ? std::optional<uint64_t>(n) : std::nullopt;
         }
         else if (arg == "--net-hold-inputs" && i + 1 < argc) o.net_hold_inputs = std::strtoull(argv[++i], nullptr, 0);
+        else if ((arg == "--friendly-fire-seat" || arg == "--friendly-fire-dealt") && i + 1 < argc) {
+            const std::string_view seat = argv[++i];
+            if (seat.size() != 1 || seat[0] < '1' || seat[0] > '4') return 2;
+            o.friendly_fire_seat = seat[0] - '1';
+            o.friendly_fire_dealt = arg == "--friendly-fire-dealt";
+        }
         else if (arg == "--no-frame-hashes") o.no_frame_hashes = true;
         else if (arg == "--no-idle-skip") m3::games::set_idle_skip(false), m3::CommBoard::set_wait_skip(false); // (the vblank wait and the network board's waits spun, as before)
         else if (arg == "--no-net-idle-skip") m3::CommBoard::set_wait_skip(false); // (the network board's only)
@@ -5234,6 +5250,10 @@ int gamerun_main(int argc_given, char** argv_given) {
     // --net-replay: its boards linked, run at once as in network play, from its state (NAME.state unless --load-state
     // says another), each board's inputs the recording's, to its last frame (--frames to stop sooner); each frame's RAM
     // hashes printed, to compare with a machine of the game
+    if (o.friendly_fire_seat >= 0 && (!o.net_replay || static_cast<std::size_t>(o.friendly_fire_seat) >= o.net_replay->boards)) {
+        std::fprintf(stderr, "gamerun: friendly fire stats need a seat in --net-replay\n");
+        return 2;
+    }
     if (o.net_replay) {
         o.boards = o.net_replay->boards, o.parallel = true, o.frame_hashes = true;
         if (std::getenv("GAMERUN_COST_EVERY")) o.parallel = false; // (measuring every board's cost: in turns, one after another)
@@ -6044,6 +6064,9 @@ int gamerun_main(int argc_given, char** argv_given) {
         machines.push_back(std::make_unique<Machine>(i, roms, functions));
         machines.back()->c.set_blocks(blocks);
         m3::games::install_spikeout_hooks(machines.back()->c);
+        if (o.friendly_fire_seat >= 0 && i == 0)
+            machines.back()->friendly_fire.observe(machines.back()->c, machines.back()->timing,
+                o.friendly_fire_seat, static_cast<int>(o.boards), [&](const auto& hit) { return hit.dealt == o.friendly_fire_dealt; });
         if (o.self_spoken >= 0 && static_cast<int>(i) != o.self_spoken) { // --self-spoken N@FROM: the other boards
             static std::vector<std::unique_ptr<SelfSpoken>> spoken;
             spoken.push_back(std::make_unique<SelfSpoken>(

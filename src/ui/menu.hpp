@@ -15,6 +15,7 @@
 #include <functional>
 #include <utility>
 #include <memory>
+#include <optional>
 #include <string>
 #include <span>
 #include <vector>
@@ -87,6 +88,8 @@ struct NetRow {
     std::string mode;     // a tag after the name: how its machine plays ("1 BOARD · RB"; "": none)
     int rollbacks = -1;   // a pill after it: times gone back for its inputs lately, coloured by how many (-1: none)
     int progress = -1;    // a small bar after the status (a player joining: RECEIVING, CATCHING UP), 0-100 (-1: none)
+    struct FriendlyFire { uint64_t hits, ko; };
+    std::optional<FriendlyFire> friendly_fire; // taken on our row, dealt to the player on other rows
 };
 
 // The pills above the seats: the input delay (frames; -1: not shown), chosen by Auto or set.
@@ -134,6 +137,7 @@ struct MenuPage {
     std::string name;
     std::string note; // under the items when the selected one has no help
     std::vector<MenuItem> items;
+    int initial_selection = -1;
     std::shared_ptr<CodeInput> code; // a code page instead of items
     std::shared_ptr<TextInput> text; // a text page instead of items
     std::string qr;                  // shown as a QR code under the items (an address for a phone; "": none)

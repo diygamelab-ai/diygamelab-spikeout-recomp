@@ -5,6 +5,8 @@
 #include "voice_volume_menu.hpp"
 #include "settings.hpp"
 #include <RmlUi/Core.h>
+#include <array>
+#include <string_view>
 
 int main() {
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr,"%s\n",SDL_GetError()); SDL_Quit(); return 77; }
@@ -108,7 +110,7 @@ int main() {
         key(SDL_SCANCODE_RETURN);
         CHECK_EQ(menu.top_name(), std::string("Start live stream?"));
         CHECK_EQ(streams_started, 0);
-        key(SDL_SCANCODE_RETURN); // Cancel is selected on open.
+        key(SDL_SCANCODE_RETURN); // Back is selected on open.
         CHECK_EQ(menu.top_name(), std::string("Live test"));
         CHECK_EQ(streams_started, 0);
         key(SDL_SCANCODE_RETURN);
@@ -116,7 +118,7 @@ int main() {
         CHECK_EQ(menu.top_name(), std::string("Live test"));
         CHECK_EQ(streams_started, 0);
         key(SDL_SCANCODE_RETURN);
-        key(SDL_SCANCODE_DOWN);
+        key(SDL_SCANCODE_UP);
         key(SDL_SCANCODE_RETURN);
         CHECK_EQ(streams_started, 1);
 
@@ -159,7 +161,43 @@ int main() {
                 CHECK(overlay->GetInnerRML().find("ORIGINAL PLAYER")!=std::string::npos);CHECK(overlay->GetInnerRML().find("AUTO 0")!=std::string::npos);
             }
             seats[0].account_name="<private&name>";menu.set_net(seats,"HOST");context->Update();if(overlay)CHECK(overlay->GetInnerRML().find("<private&name>")==std::string::npos);
-            seats.clear();menu.set_net(seats,"");context->Update();
+            seats[0].look = ui::NetRow::Look::you;
+            seats[0].friendly_fire = ui::NetRow::FriendlyFire{3, 0};
+            seats[1].friendly_fire = ui::NetRow::FriendlyFire{0, 0};
+            seats[2].friendly_fire = ui::NetRow::FriendlyFire{2, 0};
+            seats[3].friendly_fire = ui::NetRow::FriendlyFire{1234, 12};
+            menu.set_net(seats, "HOST / ROOM TEST");
+            context->Update();
+            if (overlay) {
+                const float width = static_cast<float>(dimensions.x);
+                Rml::ElementList rows;
+                overlay->GetElementsByClassName(rows, "seat");
+                CHECK_EQ(rows.size(), std::size_t(4));
+                const std::array<std::string_view, 4> hits{"3", "0", "2", "1234"};
+                const std::array<std::string_view, 4> kos{"0", "0", "0", "12"};
+                for (std::size_t i = 0; i < rows.size() && i < hits.size(); ++i) {
+                    auto* row = rows[i];
+                    CHECK(row->GetNumChildren() >= 5);
+                    if (row->GetNumChildren() < 5) continue;
+                    CHECK_EQ(row->GetChild(0)->GetAttribute<Rml::String>("src", ""), "friendly-hit.png");
+                    CHECK_EQ(row->GetChild(1)->GetInnerRML(), hits[i]);
+                    CHECK_EQ(row->GetChild(2)->GetAttribute<Rml::String>("src", ""), "friendly-ko.png");
+                    CHECK_EQ(row->GetChild(3)->GetInnerRML(), kos[i]);
+                    CHECK(row->GetChild(4)->IsClassSet("p"));
+                    CHECK(row->GetAbsoluteOffset().x >= 0);
+                    CHECK(row->GetAbsoluteOffset().x + row->GetBox().GetSize().x <= width + 1);
+                    for (int j = 0; j < 4; ++j) {
+                        auto* field = row->GetChild(j);
+                        CHECK(field->GetBox().GetSize().x > 0);
+                        CHECK(field->GetAbsoluteOffset().x >= 0);
+                        CHECK(field->GetAbsoluteOffset().x + field->GetBox().GetSize().x <= row->GetChild(j+1)->GetAbsoluteOffset().x + 1);
+                    }
+                }
+            }
+            seats.clear();
+            menu.set_net(seats, "");
+            context->Update();
+            if (overlay) CHECK(overlay->GetElementById("net")->GetInnerRML().empty());
         }
         menu.shutdown();
     }

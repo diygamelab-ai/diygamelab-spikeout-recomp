@@ -99,6 +99,8 @@
 #include "runtime/widescreen.hpp"
 #include "runtime/real3d_interp.hpp"
 #include "game_setup.hpp"
+#include "friendly_fire.hpp"
+#include "friendly_fire_history.hpp"
 #include "game_thread.hpp"
 #include "recording.hpp"
 #include "png_write.hpp"
@@ -343,6 +345,10 @@ struct Shared {
     std::atomic<bool> live_single_ready{false};
     std::atomic<unsigned> live_ready_boards{0};
     std::atomic<std::size_t> live_direct_views{0};
+    std::atomic<uint64_t> friendly_fire_account{0};
+    std::mutex friendly_fire_lock;
+    std::vector<tools::FriendlyFireHit> friendly_fire_hits;
+
     std::mutex lock;
     std::array<Screen, kMaxBoards> screens;
     std::size_t boards = 1;
@@ -1151,6 +1157,20 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     m3::games::install_spikeout_hooks(c);
     recomp::FrameTiming timing;
     c.set_scheduler(&timing);
+    const bool track_damage = networked && !shared.spectating && index == shown;
+    tools::FriendlyFireCapture damage;
+    if (track_damage)
+        damage.observe(c, timing, static_cast<int>(index), static_cast<int>(shared.boards), [&](auto& hit) {
+            hit.account_generation = shared.friendly_fire_account.load();
+            if (!hit.account_generation || shared.catching_up || shared.to_seat || shared.watching) return false;
+            const auto& session = shared.netplay->session();
+            if (!session.seated() || session.stepped_aside()) return false;
+            const auto players = session.damage_players();
+            hit.room = session.session_id();
+            hit.from = players[hit.attacker];
+            hit.to = players[hit.victim];
+            return true;
+        });
     const std::function<void(m3::State&)> sound_state =
         shared.sound && index == shown ? std::function<void(m3::State&)>([&](m3::State& s) { shared.sound->state(s, c.cycles()); })
                                    : std::function<void(m3::State&)>();
@@ -1503,6 +1523,13 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto run_started = clock::now(), frame_ended = clock::now();
     double run_ms = 0, input_ms = 0, frame_ms = 0, end_ms = 0;
     timing.on_frame_end = [&] {
+        if (track_damage)
+            damage.publish_before(timing.frames(), [&](uint64_t frame) {
+                return !shared.rollback || shared.rollback->settled(frame);
+            }, [&](tools::FriendlyFireHit hit) {
+                std::lock_guard guard(shared.friendly_fire_lock);
+                shared.friendly_fire_hits.push_back(std::move(hit));
+            });
 #ifdef SPIKEOUT_GPU
         if (index == 0) shared.live_single_ready = live_fighter(bus) != tools::LiveFighter::none;
         if (networked) shared.hud_playing[index] = bus.read32(0x110000) != 0;
@@ -2330,6 +2357,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             c.run(c.cpu.pc, resume); // (Context::run: resumed or called, its loop restarts taken)
             why = "the reset code returned";
         } catch (const tools::rollback::Rewound&) { // (rollback: on from this board's snapshot)
+            if (track_damage) damage.rewind(timing.frames());
             resume = true;
             continue;
         } catch (const tools::one_board::HandedBack& h) { // (--net-one-board: the other cabinet's shadow stopped, made on from there)
@@ -2611,6 +2639,108 @@ public:
         glossy_bar(frame, share);
         line(doing, 0.56f + bh / static_cast<float>(h) + 0.03f, small, kText);
         SDL_RenderPresent(r_);
+    }
+
+    void sync_progress(std::size_t done, std::size_t total, const std::string& detail) {
+        SDL_ShowWindow(window_);
+        const int percent = total ? static_cast<int>(100 * done / total) : 0;
+#ifdef SPIKEOUT_GPU
+        if (presenter_) {
+            if (menu_) menu_->set_loading("SYNCING FRIENDLY FIRE HISTORY", percent, detail);
+            else SDL_SetWindowTitle(window_, detail.c_str());
+            present();
+            return;
+        }
+#endif
+        if (!r_ && !open()) return;
+        clear();
+        int w = 0, h = 0;
+        SDL_GetRenderOutputSize(r_, &w, &h);
+        line("SYNCING FRIENDLY FIRE HISTORY", 0.36f, 2, kTitle);
+        line(detail, 0.49f, 1, kText);
+        const float width = static_cast<float>(w), height = static_cast<float>(h);
+        glossy_bar({width * 0.2f, height * 0.58f, width * 0.6f, 13.0f}, static_cast<float>(percent) / 100.0f);
+        SDL_RenderPresent(r_);
+    }
+
+    // Runs before the ROM screen and before any cabinet starts. The upload
+    // worker never reaches the game or render thread.
+    bool sync_damage(tools::VoiceAccount& account, const std::filesystem::path& folder) {
+        using namespace std::chrono_literals;
+        if (!tools::DamageJournal::has_records(folder)) return true;
+        auto quit_requested = [] {
+            for (SDL_Event e; SDL_PollEvent(&e);)
+                if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
+            return false;
+        };
+        auto identity = account.sign_in();
+        while (!identity.ready) {
+            if (quit_requested()) return false;
+            SDL_Delay(10);
+            identity = account.sign_in();
+        }
+        auto jobs = tools::DamageJournal::pending(folder, identity.name);
+        if (jobs.empty()) return true;
+        std::size_t completed = 0;
+        for (;;) {
+            auto until = std::chrono::steady_clock::now() + 12s;
+            while (identity.token.empty() && account.busy && std::chrono::steady_clock::now() < until) {
+                if (quit_requested()) return false;
+                sync_progress(completed, jobs.size(), "Restoring your Player Account...");
+                SDL_Delay(25);
+                identity = account.sign_in();
+            }
+            std::string problem;
+            if (identity.token.empty()) problem = "Couldn't restore your Player Account. Unsynced matches are still on this device.";
+            else {
+                std::atomic<std::size_t> done{completed};
+                std::atomic<bool> finished{false};
+                bool quit = false;
+                std::jthread worker([&](std::stop_token stop) {
+                    try {
+                        for (std::size_t i = completed; i < jobs.size() && !stop.stop_requested(); ++i) {
+                            if (account.access_token() != identity.token) {
+                                problem = "Your Player Account session changed.";
+                                break;
+                            }
+                            problem = tools::DamageJournal::sync(jobs[i], identity.token);
+                            if (!problem.empty()) break;
+                            done = i + 1;
+                        }
+                    } catch (const std::exception& e) {
+                        problem = e.what();
+                    }
+                    finished = true;
+                });
+                do {
+                    if (quit_requested()) {
+                        quit = true;
+                        worker.request_stop();
+                    }
+                    const auto n = done.load();
+                    sync_progress(n, jobs.size(), "Synced " + std::to_string(n) + " / " + std::to_string(jobs.size()) + " matches");
+                    if (!finished) SDL_Delay(16);
+                } while (!finished);
+                worker.join();
+                if (quit) return false;
+                completed = done;
+                if (completed == jobs.size()) break;
+            }
+            sync_progress(completed, jobs.size(), "Sync incomplete. Unsynced matches are kept locally.");
+            const SDL_MessageBoxButtonData buttons[] = {
+                {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Retry"},
+                {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Skip for now"},
+            };
+            const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window_, "Couldn't sync friendly fire history",
+                                         problem.c_str(), static_cast<int>(std::size(buttons)), buttons, nullptr};
+            int chosen = 0;
+            if (!SDL_ShowMessageBox(&box, &chosen) || chosen != 1) break;
+            account.retry_restore();
+            identity = account.sign_in();
+        }
+        done();
+        SDL_SetWindowTitle(window_, "Spikeout: Final Edition");
+        return true;
     }
 
 private:
@@ -3510,6 +3640,8 @@ int main(int argc, char** argv) {
     (void)use_gpu;
     auto close_gpu = [] {};
 #endif
+    tools::VoiceAccount voice_account(utf8_path(data_folder + "voice-account.ini"), net::kVersion);
+    const auto damage_folder = utf8_path(data_folder + "friendly-fire");
     SDL_Renderer* start_renderer = nullptr; // (without the GPU: the start's 2D renderer, if it made one, the game's)
 
     // The ROM set: the command line's, else the one chosen before (settings.ini), else chosen here (the release
@@ -3524,6 +3656,20 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
         if (on_gpu) screen.use_gpu(presenter.get(), menu_ready ? &menu : nullptr);
 #endif
+        if (!test_run) {
+            watchdog.arm(false);
+            const bool proceed = screen.sync_damage(voice_account, damage_folder);
+            watchdog.arm(true);
+            start_step("checked pending friendly fire history");
+            if (!proceed) {
+                start_went_well();
+                screen.close();
+                close_gpu();
+                SDL_DestroyWindow(window);
+                SDL_Quit();
+                return 0;
+            }
+        }
         if (test_bars >= 0) // (tests: the preparing screen's bar, 2 s)
             for (auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2); std::chrono::steady_clock::now() < until;) {
                 for (SDL_Event e; SDL_PollEvent(&e);) {
@@ -4021,6 +4167,7 @@ int main(int argc, char** argv) {
                 }
             });
     };
+    std::function<void()> drain_damage_on_stop;
     auto stop_games = [&] {
         shared.quit = true;
         if (shared.inputs) shared.inputs->close(); // (a board waiting for another player's inputs)
@@ -4029,6 +4176,7 @@ int main(int argc, char** argv) {
         games.clear();
         shared.live.reset_pictures();
         shared.live.clear_room_voice();
+        if (drain_damage_on_stop) drain_damage_on_stop();
     };
     // The boards' EEPROM and backup RAM from the last run (not for test runs).
     shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
@@ -4247,8 +4395,34 @@ int main(int argc, char** argv) {
         std::printf("spikeout: SPIKEOUT_TEST_NET_STATE: a hosted game starts from %s (%zu KB)\n", test_net_state,
                     test_state_file.size() / 1024);
     }
-    tools::VoiceAccount voice_account(utf8_path(data_folder + "voice-account.ini"), net::kVersion);
+    tools::DamageJournal damage_journal(damage_folder);
     tools::PlayerSocial player_social(voice_account);
+    struct WaitingDamageIdentity {
+        tools::FriendlyFireHit hit;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::map<std::pair<uint64_t, int>, tools::FriendlyFireTotals> damage_dealt;
+    std::vector<WaitingDamageIdentity> damage_pending_identity;
+    tools::FriendlyFireTotals damage_taken;
+    uint64_t damage_room = 0, damage_generation = 0;
+    std::string damage_token, damage_account, damage_record;
+    uint64_t timed_damage_room = 0, damage_started_at = 0;
+    std::chrono::steady_clock::time_point damage_clock{};
+    std::vector<std::string> timed_damage_records;
+    const auto wall_ms = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    };
+    const auto finish_damage_match = [&] {
+        if (!timed_damage_room) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - damage_clock).count();
+        const auto ended = damage_started_at ? damage_started_at + elapsed : wall_ms();
+        for (const auto& record : timed_damage_records)
+            damage_journal.append_match(record, timed_damage_room, {damage_started_at, ended});
+        timed_damage_room = 0;
+        timed_damage_records.clear();
+    };
     std::unique_ptr<NetGame> netgame;
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
     tools::BotProcesses bots;
@@ -4256,6 +4430,85 @@ int main(int argc, char** argv) {
     const char* test_teammates = std::getenv("SPIKEOUT_TEST_TEAMMATES");
     const bool test_late_bot = test_teammates && std::string_view(test_teammates) == "late";
 #endif
+    const auto damage_base_row = [&](const tools::FriendlyFireHit& hit) {
+        auto row = net::Json::object();
+        row.set("account", damage_account);
+        row.set("room", tools::damage_room_hex(hit.room));
+        row.set("frame", static_cast<double>(hit.frame));
+        row.set("index", hit.index);
+        return row;
+    };
+    auto flush_damage = [&](std::chrono::steady_clock::time_point now) {
+        std::vector<tools::FriendlyFireHit> confirmed;
+        {
+            std::lock_guard guard(shared.friendly_fire_lock);
+            confirmed.swap(shared.friendly_fire_hits);
+        }
+        const auto receipt_for = [&](const auto& hit) {
+            return player_social.damage_receipt(hit.room, hit.attacker, hit.to.ticket, hit.from.ticket);
+        };
+        std::optional<std::array<net::Session::DamagePlayer, net::kMaxSeats>> occupants;
+        if (damage_room && netgame && netgame->session().session_id() == damage_room &&
+            (!confirmed.empty() || !damage_pending_identity.empty()))
+            occupants = netgame->session().damage_players();
+        for (auto& hit : confirmed) {
+            if (damage_account.empty() || hit.room != damage_room || hit.account_generation != damage_generation) continue;
+            const int other_seat = hit.dealt ? hit.victim : hit.attacker;
+            const auto& other = hit.dealt ? hit.to : hit.from;
+            if (hit.dealt) damage_dealt[{other.player, other.player ? -1 : other_seat}].add(hit);
+            else damage_taken.add(hit);
+            if (damage_record.empty()) {
+                damage_record = tools::damage_upload_id();
+                if (!damage_record.empty() && hit.room == timed_damage_room) {
+                    timed_damage_records.push_back(damage_record);
+                    if (damage_started_at) damage_journal.append_match(damage_record, hit.room, {damage_started_at, 0});
+                }
+            }
+            auto row = damage_base_row(hit);
+            row.set("type", "hit");
+            row.set("direction", hit.dealt ? "dealt" : "taken");
+            row.set("attackerSeat", hit.attacker + 1);
+            row.set("victimSeat", hit.victim + 1);
+            row.set("attackerName", tools::clean_name(hit.from.name));
+            row.set("victimName", tools::clean_name(hit.to.name));
+            row.set(hit.dealt ? "attackerAccount" : "victimAccount", damage_account);
+            if (occupants && other.player && (*occupants)[other_seat].player == other.player &&
+                !other.ticket.empty() && (*occupants)[other_seat].ticket == other.ticket)
+                row.set(hit.dealt ? "victimAccount" : "attackerAccount", player_social.name(other_seat));
+            row.set("hp", hit.hp);
+            row.set("ko", hit.ko);
+            if (hit.dealt) {
+                // The recipient's client owns the upload for this hit.
+                damage_journal.append(damage_record, row, tools::DamageJournal::Destination::csv);
+                continue;
+            }
+            const auto receipt = receipt_for(hit);
+            if (!receipt.empty()) row.set("receipt", receipt);
+            damage_journal.append(damage_record, row);
+            if (receipt.empty() && hit.from.player && hit.to.player && damage_pending_identity.size() < 256)
+                damage_pending_identity.push_back({std::move(hit), now + std::chrono::seconds(60)});
+        }
+        // Ticket delivery and resolution may follow the first hit. Only fill
+        // a missing ticket from the same occupant who was present for the hit.
+        std::erase_if(damage_pending_identity, [&](auto& pending) {
+            auto& hit = pending.hit;
+            if (now >= pending.deadline) return true;
+            if (occupants) {
+                for (auto [player, seat] : {std::pair{&hit.from, hit.attacker}, std::pair{&hit.to, hit.victim}})
+                    if (player->ticket.empty() && (*occupants)[seat].player == player->player)
+                        player->ticket = (*occupants)[seat].ticket;
+            }
+            const auto receipt = receipt_for(hit);
+            if (receipt.empty()) return false;
+            auto row = damage_base_row(hit);
+            row.set("type", "receipt");
+            row.set("receipt", receipt);
+            damage_journal.append(damage_record, row);
+            return true;
+        });
+    };
+    drain_damage_on_stop = [&] { flush_damage(std::chrono::steady_clock::now()); };
+
     // ---- Direct connect (docs/direct-connect.md): a room of friends, each computer its own cabinet only ----
     std::unique_ptr<net::DirectRoom> direct_room;
     std::unique_ptr<DirectVoice> direct_voice;
@@ -4746,6 +4999,11 @@ int main(int argc, char** argv) {
             focus = shared.local;
         });
         netgame->running = true;
+        finish_damage_match();
+        damage_record.clear();
+        timed_damage_room = spectator ? 0 : netgame->session().session_id();
+        damage_started_at = start.state_frame ? 0 : wall_ms();
+        damage_clock = std::chrono::steady_clock::now();
         // (problems in this game: a bundle each, tools/problem_report.hpp; the hang watchdog on while it runs)
         netgame->play->on_problem([&problems](const std::string& kind, const std::string& what, uint64_t frame) { problems.note(kind, what, frame); });
         netgame->play->on_state_packed = [](uint64_t frame, const std::vector<uint8_t>& packed) { tools::problems::keep_join_state(frame, packed); };
@@ -4863,6 +5121,7 @@ int main(int argc, char** argv) {
                 if (!test_run) load_nvram(data_folder, shared, boards);
                 shared.net_rec.close(), shared.net_record_wanted = false; // (the recording ends with the game)
             });
+        finish_damage_match();
         problems.game_over(); // (a problem's bundle waiting to be saved again: now, the recording complete)
         netgame.reset();
         if (set_up_display) set_up_display();
@@ -5066,6 +5325,69 @@ int main(int argc, char** argv) {
         if (sound) sound->open(speaker_setup());
         changed();
     };
+    std::string local_history_account;
+    const auto damage_numbers = [](const tools::FriendlyFireTotals& totals) {
+        return std::to_string(totals.hits) + " HIT / " + std::to_string(totals.hp) + " HP / " + std::to_string(totals.ko) + " KO";
+    };
+    const auto friendly_fire_counts = [&](const tools::FriendlyFireHistory::Totals& totals) {
+        return "Taken " + damage_numbers(totals.taken) + "   |   Dealt " + damage_numbers(totals.dealt);
+    };
+    const auto match_time_label = [](tools::DamageJournal::MatchTime timing, const std::string& room) {
+        if (!timing.started) return "Room " + room;
+        const auto t = static_cast<std::time_t>(timing.started / 1000);
+        char date[64]{};
+        if (const auto* tm = std::localtime(&t)) std::strftime(date, sizeof(date), "%d %b %Y %H:%M", tm);
+        std::string label(date);
+        if (timing.ended >= timing.started) {
+            auto seconds = (timing.ended - timing.started) / 1000;
+            char elapsed[32]{};
+            std::snprintf(elapsed, sizeof(elapsed), "%llu:%02llu:%02llu",
+                          static_cast<unsigned long long>(seconds / 3600),
+                          static_cast<unsigned long long>(seconds / 60 % 60),
+                          static_cast<unsigned long long>(seconds % 60));
+            label += "   ·   " + std::string(elapsed);
+        }
+        return label;
+    };
+    const std::function<ui::MenuPage(const std::string&)> local_history_page = [&](const std::string& account) {
+        auto history = std::make_shared<tools::FriendlyFireHistory>(tools::FriendlyFireHistory::read(damage_folder, account));
+        ui::MenuPage page{"Friendly fire", "Friendly Fire service provided by DIY Game Lab. Records saved on this device, including guests and bots.", {}};
+        std::vector<const tools::FriendlyFireHistory::Player*> players;
+        for (const auto& [key, player] : history->players) players.push_back(&player);
+        std::stable_sort(players.begin(), players.end(), [](const auto* a, const auto* b) {
+            if (a->registered != b->registered) return a->registered;
+            return a->name < b->name;
+        });
+        for (const auto* player : players) {
+            page.items.push_back({player->name, "View each match with " + player->name + ".",
+                {}, {}, [&, history, player] {
+                    ui::MenuPage matches{"Friendly fire - " + player->name, "Local match results, newest first.", {}};
+                    std::vector<const tools::FriendlyFireHistory::Match*> ordered;
+                    for (const auto& [room, match] : player->matches) ordered.push_back(&match);
+                    std::stable_sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+                        if (a->time.started && b->time.started && a->time.started != b->time.started)
+                            return a->time.started > b->time.started;
+                        if (bool(a->time.started) != bool(b->time.started)) return a->time.started != 0;
+                        return a->last_write > b->last_write;
+                    });
+                    for (const auto* match : ordered) {
+                        matches.items.push_back({match_time_label(match->time, match->room), ""});
+                        matches.items.back().detail = friendly_fire_counts(match->totals);
+                    }
+                    matches.items.push_back(back_item());
+                    menu.push(std::move(matches));
+                }});
+            page.items.back().detail = friendly_fire_counts(player->totals);
+        }
+        if (players.empty()) page.items.push_back({"No records yet", "", {}, {}, {}, true});
+        page.items.push_back({"Refresh", "Read the latest local records.", {}, {}, [&] {
+            const auto identity = voice_account.sign_in();
+            if (!identity.token.empty() && identity.name == local_history_account)
+                menu.replace(local_history_page(identity.name));
+        }});
+        page.items.push_back(back_item());
+        return page;
+    };
     auto player_account_page = [&] {
         ui::MenuPage page{"Player account", "DIY Game Lab player service. Register and verify email for friends and voice; ordinary network play needs no account.", {}};
         const bool working = voice_account.busy;
@@ -5104,6 +5426,7 @@ int main(int argc, char** argv) {
         }});
         page.items.back().disabled = working || !signed_in;
         page.items.push_back({"Sign up", "Create an account in your browser and confirm your email.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/register").c_str()); }});
+        page.items.back().disabled_when = [&] { return !voice_account.access_token().empty(); };
         page.items.push_back({"Resend verification email", "Open the email confirmation page in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/resend-email").c_str()); }});
         page.items.push_back({"Forgot password", "Request a password reset email in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/forgot-password").c_str()); }});
         const auto profile=player_social.snapshot()["profile"];
@@ -5112,6 +5435,9 @@ int main(int argc, char** argv) {
         page.items.back().disabled=!signed_in;
         page.items.push_back({"Show online to friends", "Share game online status. It may take several minutes to update.", [&,profile]{return profile["showOnline"].as_bool()?std::string("On"):std::string("Off");}, [&,profile](int){auto b=net::Json::object();b.set("showOnline",!profile["showOnline"].as_bool());player_social.command("profile",b);}});
         page.items.back().disabled=!signed_in;
+        page.items.push_back({"Friendly Fire HUD", "Show hit and K.O. counts while signed in. Your seat shows what you took. Each teammate shows what you dealt to them.",
+                              [&] { return on_off(settings.show_friendly_fire); },
+                              [&](int) { settings.show_friendly_fire = !settings.show_friendly_fire; changed(); }, {}, !signed_in});
         if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
         page.items.push_back({"Service information", "DIY Game Lab independently operates accounts, friends and voice; not operated by the original game project.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/players#service-information").c_str()); }});
         page.items.push_back(back_item());
@@ -5158,7 +5484,7 @@ int main(int argc, char** argv) {
     };
     std::function<ui::MenuPage()> friends_page;
     friends_page = [&] {
-        ui::MenuPage page{"Friends","DIY Game Lab friends service. Sign in to your player account; mutual acceptance is required. Your email is never shared.",{}};
+        ui::MenuPage page{"Friends","Friends service provided by DIY Game Lab. Sign in to your player account; mutual acceptance is required. Your email is never shared.",{}};
         const auto state=player_social.snapshot();
         if(voice_account.access_token().empty())page.items.push_back({"Sign in under Player account","",{},{},{},true});
         else {
@@ -7160,8 +7486,29 @@ int main(int argc, char** argv) {
             return net::voice_service::live_request("cancel", id, token);
         });
     };
+    const auto clear_live_watching_link = [&] {
+        if (!live_settings.clear_watching_link(live_settings_file)) shared.say("COULD NOT SAVE CLEARED WATCHING LINK", 5);
+    };
+    const auto stop_live_from_menu = [&] {
+        if (!shared.live.running()) return;
+        shared.live.stop();
+        clear_live_watching_link();
+        menu.refresh();
+    };
     auto live_options_page = [&] {
-        ui::MenuPage page{"Live settings", "Push settings and artwork are stored on this device.", {}};
+        ui::MenuPage page{"Live settings", live_settings.needs_reentry
+            ? "Live stream service provided by DIY Game Lab. Re-enter settings from the earlier encrypted format."
+            : "Live stream service provided by DIY Game Lab. YouTube settings are saved to youtube-live.ini on this device.", {}};
+        if (voice_account.access_token().empty()) {
+            page.items.push_back({"Sign in under Player account", "", {}, {}, {}, true});
+            page.items.push_back(back_item());
+            return page;
+        }
+        if (shared.live.running()) {
+            ui::MenuItem stop{"Stop live stream", "Stops the broadcast and clears the saved watching link.", {}, {}, stop_live_from_menu};
+            stop.disabled_when = [&] { return !shared.live.running(); };
+            page.items.push_back(std::move(stop));
+        }
         page.items.push_back({"YouTube", "", {}, {}, {}, true});
         auto field = [&](const char* name, std::string tools::LiveSettings::* member, bool secret) {
             ui::MenuItem item{name, "", [&, member, secret] {
@@ -7175,31 +7522,55 @@ int main(int argc, char** argv) {
                 input.text->max_bytes = secret ? 256 : 2000;
                 if (!secret) input.text->text = live_settings.*member;
                 input.text->done = [&, member](const std::string& value) {
+                    if (voice_account.access_token().empty()) { menu.pop(); return; }
                     auto next = live_settings;
                     next.*member = value;
                     if (next.save(live_settings_file)) live_settings = std::move(next);
-                    else shared.say("COULD NOT SAVE ENCRYPTED LIVE SETTINGS", 5);
+                    else shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
                     menu.pop();
                 };
                 menu.push(std::move(input));
             }};
-            item.disabled_when = [&] { return shared.live.running() || live_request.valid(); };
+            item.disabled_when = [&] { return voice_account.access_token().empty() || shared.live.running() || live_request.valid(); };
             page.items.push_back(std::move(item));
         };
         field("Stream URL", &tools::LiveSettings::url, false);
         field("Stream key", &tools::LiveSettings::key, true);
         field("Watching link", &tools::LiveSettings::watch_url, false);
+        ui::MenuItem resolution{"Stream resolution", "Output resolution for the next broadcast.",
+            [&] { return std::string(tools::kLiveQualities[static_cast<std::size_t>(live_settings.quality)]); },
+            {}, [&] {
+                if (voice_account.access_token().empty() || shared.live.running() || live_request.valid()) return;
+                ui::MenuPage resolutions{"Stream resolution", "Choose the resolution for your next broadcast.", {}};
+                for (std::size_t q = 0; q < tools::kLiveQualities.size(); ++q)
+                    resolutions.items.push_back({tools::kLiveQualities[q], "", {}, {}, [&, q] {
+                        if (voice_account.access_token().empty()) { menu.pop(); return; }
+                        auto next = live_settings;
+                        next.quality = static_cast<tools::LiveQuality>(q);
+                        if (next.save(live_settings_file)) live_settings = std::move(next);
+                        else shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
+                        menu.pop();
+                    }});
+                resolutions.items.push_back(back_item());
+                menu.push(std::move(resolutions));
+            }};
+        resolution.disabled_when = [&] { return voice_account.access_token().empty() || shared.live.running() || live_request.valid(); };
+        page.items.push_back(std::move(resolution));
         for (std::size_t index = 0; index < settings.live_art.size(); ++index) {
             page.items.push_back({tools::kLiveArtLabels[index], "Choose artwork for this position.", {}, {}, [&, index] {
+                if (voice_account.access_token().empty()) return;
                 const auto make_page = [&, index](auto self) -> ui::MenuPage {
                     auto page = tools::live_art_settings_page(settings.live_art[index], changed,
                         [&, self] { menu.replace(self(self)); });
                     page.name = tools::kLiveArtLabels[index];
+                    for (auto& item : page.items)
+                        item.disabled_when = [&] { return voice_account.access_token().empty(); };
                     return page;
                 };
                 menu.push(make_page(make_page));
             }});
         }
+        page.items.push_back(back_item());
         return page;
     };
     auto start_live = [&] {
@@ -7225,8 +7596,8 @@ int main(int argc, char** argv) {
     auto live_confirm_page = [&] {
         auto page = tools::confirm_live_stream(start_live, [&] { menu.pop(); });
         shown_live_reason = live_confirm_reason();
-        if (!shown_live_reason.empty()) page.note = shown_live_reason;
-        page.items.back().disabled_when = [&] { return !live_confirm_reason().empty(); };
+        if (!shown_live_reason.empty()) page.items.front().help = shown_live_reason;
+        page.items.front().disabled_when = [&] { return !live_confirm_reason().empty(); };
         return page;
     };
     auto tick_live = [&](std::chrono::steady_clock::time_point now) {
@@ -7238,10 +7609,7 @@ int main(int argc, char** argv) {
             if (live_check == LiveCheck::reserve) {
                 live_status.clear();
                 if (!result.ok()) {
-                    if (result.http_status == 409) {
-                        live_settings.watch_url.clear();
-                        if (!live_settings.save(live_settings_file)) shared.say("COULD NOT SAVE CLEARED WATCHING LINK", 5);
-                    }
+                    if (result.http_status == 409) clear_live_watching_link();
                     shared.say(result.error, 5);
                 } else {
                     live_id = result.room_id;
@@ -7324,30 +7692,47 @@ int main(int argc, char** argv) {
                            {}, {}, [&] { menu.push(filters_page()); }});
         p.items.push_back({"Player account", "Player account service provided by DIY Game Lab. Sign in, sign up and choose name visibility. Your account name is fixed.", {}, {}, [&] { player_social.command("state");menu.push(player_account_page()); }});
         p.items.push_back({"Friends", "Friends service provided by DIY Game Lab. Add friends by fixed account name, view recently played players and manage online notifications.", {}, {}, [&] { player_social.command("state");menu.push(friends_page()); }});
-        p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
-        if (!voice_account.access_token().empty()) {
-        p.items.push_back({"Live stream", "Broadcast the player views, game sound and enabled room voice via FFmpeg.",
+        p.items.push_back({"Friendly fire", "Friendly Fire service provided by DIY Game Lab. Requires a signed-in Player Account.", {}, {}, [&] {
+            const auto identity = voice_account.sign_in();
+            if (identity.token.empty() || identity.name.empty()) return;
+            local_history_account = identity.name;
+            menu.push(local_history_page(identity.name));
+        }});
+        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
+        p.items.push_back({"Live stream",
+                           "Live stream service provided by DIY Game Lab. Start a broadcast, or stop it and clear its watching link.",
                            [&] {
                                using State = tools::LiveStream::State;
                                if (!live_status.empty()) return live_status;
-                               if (live_settings.destination().empty() || live_settings.watch_url.empty()) return std::string("Open Live settings");
                                switch (shared.live.state()) {
                                case State::connecting: return std::string("Connecting");
                                case State::streaming: return std::string("Live");
                                case State::stopping: return std::string("Stopping");
                                case State::failed: return std::string("Failed");
-                               case State::idle: return std::string("Off");
+                               case State::idle:
+                                   return live_settings.destination().empty() || live_settings.watch_url.empty()
+                                       ? std::string("Open Live settings") : std::string("Off");
                                }
                                return std::string{};
                            }, {}, [&] {
-                               if (shared.live.running()) shared.live.stop();
-                               else if (!live_request.valid() && shared.live.state() != tools::LiveStream::State::stopping) {
+                               if (voice_account.access_token().empty()) return;
+                               if (shared.live.running()) {
+                                   ui::MenuPage page{"Live stream", "Live stream service provided by DIY Game Lab.",
+                                       {{"Stop live stream", "Stop the broadcast and clear the watching link.", {}, {}, [&] {
+                                           if (!voice_account.access_token().empty()) stop_live_from_menu();
+                                           menu.pop();
+                                       }}, back_item()}};
+                                   page.initial_selection = 1;
+                                   menu.push(std::move(page));
+                               } else if (!live_request.valid() && shared.live.state() != tools::LiveStream::State::stopping) {
                                    menu.push(live_confirm_page());
                                }
                            }});
-        p.items.push_back({"Live settings", "Choose still pictures, a slideshow or a looping GIF.", {}, {},
-                           [&] { menu.push(live_options_page()); }});
-        }
+        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
+        p.items.push_back({"Live settings", "Live stream service provided by DIY Game Lab. Set YouTube details, stream resolution and broadcast artwork.", {}, {},
+                           [&] { if (!voice_account.access_token().empty()) menu.push(live_options_page()); }});
+        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
+        p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
             p.items.push_back({"Game", "Reset, the arcade's test menu, a service credit.", {}, {}, [&] { menu.push(game_page()); }});
@@ -7930,6 +8315,13 @@ int main(int argc, char** argv) {
             else if (menu.top_name() == "Voice access") menu.replace(voice_access_page());
             else if (menu.top_name() == "Friends") menu.replace(friends_page());
             else if (menu.top_name() == "Recently played") menu.replace(recent_players_page());
+            else if (menu.top_name().starts_with("Friendly fire")) {
+                const auto identity = voice_account.sign_in();
+                if (identity.token.empty() || identity.name != local_history_account) {
+                    while (menu.top_name().starts_with("Friendly fire")) menu.pop();
+                    local_history_account.clear();
+                }
+            }
             else menu.refresh();
         }
         shared.paused = menu_open || (waiting_for_pad && !shared.netplay);
@@ -8765,6 +9157,22 @@ int main(int argc, char** argv) {
             std::vector<ui::NetRow> net_rows;
             std::string net_header = !netgame && now < net_notice_until ? net_notice : std::string();
             ui::NetPills net_pills;
+            const auto auth = voice_account.sign_in();
+            const uint64_t room = netgame && netgame->running && !shared.spectating ? netgame->session().session_id() : 0;
+            flush_damage(now);
+            if (auth.token != damage_token || room != damage_room) {
+                damage_token = auth.token;
+                damage_account = !room || auth.token.empty() ? std::string() : auth.name;
+                damage_room = room;
+                ++damage_generation;
+                shared.friendly_fire_account = damage_account.empty() ? 0 : damage_generation;
+                damage_dealt.clear();
+                damage_pending_identity.clear();
+                damage_record.clear();
+                damage_taken = {};
+            }
+            const auto damage_players = room && !damage_account.empty() && settings.show_friendly_fire
+                ? std::optional(netgame->session().damage_players()) : std::nullopt;
             using State = net::Session::SeatView::State;
             using Status = net::Session::Status;
             // (each machine's platform and how it plays, for the others' lists: sent only as it changes, and repeated)
@@ -8878,6 +9286,15 @@ int main(int argc, char** argv) {
                     r.seat = std::to_string(s + 1) + "P";
                     r.account_name = player_social.name(static_cast<int>(s)); // verified account names retain case and all 32 characters
                     r.name = tools::clean_name(v.name); // (as ours: what the menu's font has)
+                    if (damage_players && v.state == State::me) {
+                        r.friendly_fire = ui::NetRow::FriendlyFire{damage_taken.hits, damage_taken.ko};
+                    } else if (damage_players && v.state == State::playing) {
+                        const auto& opponent = (*damage_players)[s];
+                        const auto key = std::pair{opponent.player, opponent.player ? -1 : static_cast<int>(s)};
+                        const auto found = damage_dealt.find(key);
+                        r.friendly_fire = found == damage_dealt.end() ? ui::NetRow::FriendlyFire{0, 0}
+                            : ui::NetRow::FriendlyFire{found->second.hits, found->second.ko};
+                    }
                     if (!netgame->spectator && (v.state == State::me || v.state == State::playing || v.state == State::joining)) {
                         const auto activity = v.state == State::me ? local_voice
                             : netgame->voice.peer_activity(s, settings.voice_chat && !mute, now);
@@ -9184,9 +9601,20 @@ int main(int argc, char** argv) {
                     net_pills.speed_pct = shown_pct, net_pills.speed_look = shown_pct >= 80 ? 'y' : 'r';
                 }
             }
-            // (Network status off: the seats left out, the room's line still shown)
-            menu.set_net(settings.show_net ? net_rows : std::vector<ui::NetRow>(), net_header,
-                         settings.show_net ? net_pills : ui::NetPills{});
+            if (!settings.show_net) {
+                net_pills = {};
+                std::erase_if(net_rows, [](const ui::NetRow& row) { return !row.friendly_fire; });
+                for (auto& row : net_rows) {
+                    ui::NetRow compact;
+                    compact.seat = std::move(row.seat);
+                    compact.name = std::move(row.name);
+                    compact.account_name = std::move(row.account_name);
+                    compact.look = row.look;
+                    compact.friendly_fire = row.friendly_fire;
+                    row = std::move(compact);
+                }
+            }
+            menu.set_net(net_rows, net_header, net_pills);
             // (tests: SPIKEOUT_TEST_BARS=PERCENT shows the joining screen's bar at that share with no network game,
             // PERCENT,seat a joining seat's in the seat list: their look checked)
             if (test_bars >= 0 && !netgame) {
@@ -9534,6 +9962,7 @@ int main(int argc, char** argv) {
     shared.live.stop();
     if (netgame) parting(), netgame->session().leave();
     stop_games();
+    finish_damage_match();
     shared.live.join();
 #ifdef SPIKEOUT_GPU
     if (live_request.valid()) {

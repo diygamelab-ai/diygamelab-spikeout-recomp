@@ -99,6 +99,7 @@ struct Settings {
     int window_w = 0, window_h = 0, window_x = kNoPlace, window_y = kNoPlace;
     bool window_maximized = false;
     bool show_fps = false; // the frames shown a second, in a corner
+    bool show_friendly_fire = true; // signed-in, in-game received damage totals
     bool show_net = true;  // a network game's seats (players, their connection) under it
     bool check_updates = true; // at each start, ask GitHub whether a newer version is out (src/net/update.hpp)
     bool detailed_log = false; // the network and timing lines in spikeout.log too (SPIKEOUT_NET_DEBUG), from the next start
@@ -288,6 +289,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("window_maximized", s.window_maximized);
     get_bool("show_fps", s.show_fps);
     get_bool("show_net", s.show_net);
+    get_bool("show_friendly_fire", s.show_friendly_fire);
     get_bool("check_updates", s.check_updates);
     get_bool("detailed_log", s.detailed_log);
     get("send_reports", s.send_reports, -1, 2);
@@ -376,6 +378,7 @@ inline std::string settings_text(const Settings& s) {
     o << "window_maximized = " << (s.window_maximized ? 1 : 0) << "\n";
     o << "show_fps = " << (s.show_fps ? 1 : 0) << "\n";
     o << "show_net = " << (s.show_net ? 1 : 0) << "\n";
+    o << "show_friendly_fire = " << (s.show_friendly_fire ? 1 : 0) << "\n";
     o << "check_updates = " << (s.check_updates ? 1 : 0) << "\n";
     for (std::size_t i = 0; i < s.live_art.size(); ++i) {
         const auto& art = s.live_art[i];

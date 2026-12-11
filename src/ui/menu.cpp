@@ -54,6 +54,8 @@ std::string network_brand(std::string_view version, std::string_view version_lab
 }
 
 int first_selectable(const MenuPage& p) {
+    if (p.initial_selection >= 0 && static_cast<std::size_t>(p.initial_selection) < p.items.size() &&
+        p.items[static_cast<std::size_t>(p.initial_selection)].selectable()) return p.initial_selection;
     for (size_t i = 0; i < p.items.size(); i++)
         if (p.items[i].selectable()) return static_cast<int>(i);
     return 0;
@@ -84,6 +86,8 @@ struct AssetFiles : Rml::FileInterface {
         if (path.size() >= 9 && path.compare(path.size() - 9, 9, "flags.png") == 0) f->asset = &assets::flags_png;
         else if (path.size() >= 13 && path.compare(path.size() - 13, 13, "platforms.png") == 0) f->asset = &assets::platforms_png;
         else if (path.ends_with("mic-speaking.png")) f->asset = &assets::mic_speaking;
+        else if (path.ends_with("friendly-hit.png")) f->asset = &assets::friendly_hit;
+        else if (path.ends_with("friendly-ko.png")) f->asset = &assets::friendly_ko;
         else if (!(f->file = open_utf8(path))) return delete f, 0;
         return reinterpret_cast<Rml::FileHandle>(f);
     }
@@ -282,8 +286,13 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         ".seat { display: flex; justify-content: flex-end; align-items: flex-end; height: 24dp; font-size: 20dp; "
         "color: #ffd34a; font-effect: outline(2dp #000000); } "
         ".seat.player { color: #ffffff; } .seat.fresh { color: #7fe07f; } .seat.dim { color: #9a9a9a; } "
+        ".seat .ff-icon { flex-shrink: 0; width: 16dp; height: 16dp; margin: 0 2dp 3dp 0; } "
+        ".seat .ff-icon.ko { margin-left: 6dp; } "
+        ".seat .ff-count { flex-shrink: 0; min-width: 8dp; text-align: right; white-space: nowrap; "
+        "color: #fff4db; font-size: 16dp; margin-bottom: 2dp; } "
+        ".seat .ff-count.ko { margin-right: 7dp; } "
         ".seat .account-name { font-size: 14dp; color: #a9c9ef; max-width: 360dp; overflow: hidden; white-space: nowrap; margin-right: 6dp; } "
-        ".seat .p { margin-right: 6dp; } .seat .name { white-space: nowrap; } " // (right-aligned, each as wide as it is: a long name the row out to the left)
+        ".seat .p { margin-right: 6dp; } .seat .name { white-space: nowrap; } " // (right-aligned, and grows to the left)
         ".mic { position: relative; width: 19dp; height: 18dp; margin: 0 0 2dp 6dp; } "
         ".mic span { position: absolute; display: block; } "
         ".mic .backdrop { left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; border-radius: 12dp; background-color: #171a20; } "
@@ -439,7 +448,15 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
     for (const NetRow& r : rows) {
         static const char* const kLooks[] = {"you", "player", "fresh", "dim"};
         static const char* const kTints[] = {"#ffd34a", "#ffffff", "#7fe07f", "#9a9a9a"};
-        rml += "<div class=\"seat " + std::string(kLooks[static_cast<int>(r.look)]) + "\"><span class=\"p\">" + escape(r.seat) + "</span>";
+        rml += "<div class=\"seat " + std::string(kLooks[static_cast<int>(r.look)]) + "\">";
+        if (r.friendly_fire) {
+            const auto& [hits, ko] = *r.friendly_fire;
+            rml += "<img class=\"ff-icon hit\" src=\"friendly-hit.png\"/>"
+                   "<span class=\"ff-count hit\">" + std::to_string(hits) + "</span>"
+                   "<img class=\"ff-icon ko\" src=\"friendly-ko.png\"/>"
+                   "<span class=\"ff-count ko\">" + std::to_string(ko) + "</span>";
+        }
+        rml += "<span class=\"p\">" + escape(r.seat) + "</span>";
         if (!r.platform.empty())
             rml += "<img class=\"plat\" sprite=\"platform-" + escape(r.platform) + "\" style=\"image-color: " +
                    kTints[static_cast<int>(r.look)] + ";\"/>";

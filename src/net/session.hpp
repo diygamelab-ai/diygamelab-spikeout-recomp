@@ -331,6 +331,11 @@ public:
     // Supply the seats and control link for a voice-only Session owned by Arcade Link.
     using VoiceControlSend = std::function<void(uint8_t, std::span<const uint8_t>)>;
     void update_voice_link(const VoiceRoomLink& link, const VoiceControlSend& send);
+    struct DamagePlayer {
+        uint64_t player = 0;
+        std::string name, ticket;
+    };
+    std::array<DamagePlayer, kMaxSeats> damage_players() const;
     bool set_voice_enabled(bool enabled);
     // Voice media uses a separate socket and a TURN allocation supplied by
     // DIY Game Lab. Without one, voice remains unavailable.

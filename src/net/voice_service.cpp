@@ -108,7 +108,8 @@ Result live_request(const std::string& action, const std::string& value, const s
 
 Result player_request(const std::string& action, const std::string& body, const std::string& token) {
     Result r;
-    if (action != "state" && action != "profile" && action != "friends" && action != "ticket" && action != "resolve") { r.error = "Invalid player action"; return r; }
+    if (action != "state" && action != "profile" && action != "friends" && action != "ticket" && action != "resolve" &&
+        action != "friendly-fire-history" && action != "friendly-fire-sync") { r.error = "Invalid player action"; return r; }
     const auto input = Json::parse(body);
     if (!input || !input->is_object()) { r.error = "Invalid player request"; return r; }
     const auto response = request("/v1/social/" + action, *input, token, r.error, &r.http_status);

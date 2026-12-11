@@ -18,7 +18,7 @@
 #include "ui/test_hud.hpp"
 #include "live_controller_hud.hpp"
 #include "live_art.hpp"
-#include "live_secrets.hpp"
+#include "live_settings.hpp"
 #include <numeric>
 #include <span>
 #include <string>
@@ -32,69 +32,6 @@
 #include <vector>
 
 namespace tools {
-
-enum class LiveQuality { p720, p1080, p1440, p2160 };
-
-struct LiveSettings {
-    std::string url, key, watch_url;
-    LiveQuality quality = LiveQuality::p720;
-
-    static LiveSettings read(const std::filesystem::path& file) {
-        const auto loaded = live_secrets::load(file);
-        if (!loaded) return {};
-        std::string_view rest = *loaded;
-        if (rest.starts_with("\xef\xbb\xbf")) rest.remove_prefix(3);
-        LiveSettings result;
-        while (!rest.empty()) {
-            const auto end = rest.find('\n');
-            const auto line = trim(rest.substr(0, end));
-            if (end == rest.npos) rest = {}; else rest.remove_prefix(end + 1);
-            const auto equals = line.find('=');
-            if (equals == line.npos || line.starts_with('#') || line.starts_with(';')) continue;
-            const auto name = trim(line.substr(0, equals)), value = trim(line.substr(equals + 1));
-            if (name == "stream_url") result.url = value;
-            if (name == "stream_key") result.key = value;
-            if (name == "watch_url") result.watch_url = value;
-            if (name == "stream_quality") {
-                result.quality = LiveQuality::p720;
-                if (value == "1080p") result.quality = LiveQuality::p1080;
-                if (value == "1440p") result.quality = LiveQuality::p1440;
-                if (value == "2160p") result.quality = LiveQuality::p2160;
-            }
-        }
-        return result;
-    }
-
-    bool save(const std::filesystem::path& path) const {
-        constexpr std::array qualities{"720p", "1080p", "1440p", "2160p"};
-        for (const auto* field : {&url, &key, &watch_url})
-            if (field->find_first_of("\r\n") != std::string::npos) return false;
-        return live_secrets::save(path, "stream_url = " + url + "\nstream_key = " + key +
-            "\nwatch_url = " + watch_url + "\nstream_quality = " + qualities[static_cast<std::size_t>(quality)] + "\n");
-    }
-
-    std::string destination() const {
-        if (!url.starts_with("rtmps://") || url.size() <= 8 || key.empty() || key.size() > 256 ||
-            !std::all_of(url.begin(), url.end(), [](unsigned char c) { return c >= 33 && c <= 126 && c != '#'; }) ||
-            !std::all_of(key.begin(), key.end(), [](unsigned char c) {
-                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-            })) return {};
-        const auto query = url.find('?');
-        std::string path = url.substr(0, query);
-        if (path.size() <= 8 || path[8] == '/') return {};
-        if (path.back() != '/') path += '/';
-        path += key;
-        if (query != url.npos) path += url.substr(query);
-        return path;
-    }
-
-private:
-    static std::string_view trim(std::string_view value) {
-        const auto left = value.find_first_not_of(" \t\r");
-        if (left == value.npos) return {};
-        return value.substr(left, value.find_last_not_of(" \t\r") - left + 1);
-    }
-};
 
 class LiveStream {
 public:

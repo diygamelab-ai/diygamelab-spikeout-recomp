@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.26
+    VERSION 0.2.32
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -533,7 +533,8 @@ if(SPIKEOUT_GPU)
     foreach(entry menu_rml:ui/menu.rml menu_rcss:ui/menu.rcss font_medium:fonts/BarlowCondensed-Medium.ttf
                   font_semibold:fonts/BarlowCondensed-SemiBold.ttf font_bold_italic:fonts/BarlowCondensed-BoldItalic.ttf
                   flags_png:ui/flags.png flags_rcss:ui/flags.rcss platforms_png:ui/platforms.png platforms_rcss:ui/platforms.rcss
-                  controller_db:controllers/gamecontrollerdb.txt mic_speaking:ui/mic-speaking.png)
+                  controller_db:controllers/gamecontrollerdb.txt mic_speaking:ui/mic-speaking.png
+                  friendly_hit:ui/friendly-hit.png friendly_ko:ui/friendly-ko.png)
         string(REPLACE ":" ";" parts ${entry})
         list(GET parts 0 name)
         list(GET parts 1 file)
@@ -650,11 +651,6 @@ if(SPIKEOUT_ROM_DIR)
     if(SPIKEOUT_FRONTEND)
         add_executable(spikeout tools/spikeout.cpp)
         target_link_libraries(spikeout PRIVATE game_ram boot_rom m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
-        if(APPLE)
-            target_link_libraries(spikeout PRIVATE "-framework Security")
-        elseif(WIN32)
-            target_link_libraries(spikeout PRIVATE crypt32)
-        endif()
         spikeout_window_app(spikeout)
         if(SPIKEOUT_GPU)
             target_link_libraries(spikeout PRIVATE m3gpu m3ui)
@@ -738,11 +734,6 @@ if(SPIKEOUT_LLVM_JIT)
     if(SPIKEOUT_FRONTEND)
         add_executable(spikeout-jit tools/spikeout.cpp)
         target_link_libraries(spikeout-jit PRIVATE spikeout_jit m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
-        if(APPLE)
-            target_link_libraries(spikeout-jit PRIVATE "-framework Security")
-        elseif(WIN32)
-            target_link_libraries(spikeout-jit PRIVATE crypt32)
-        endif()
         spikeout_window_app(spikeout-jit)
         target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_JIT)
         if(SPIKEOUT_GPU)
@@ -762,6 +753,10 @@ if(SPIKEOUT_BUILD_TESTS)
     target_include_directories(spikeout_live_controller_tests PRIVATE tools)
     target_link_libraries(spikeout_live_controller_tests PRIVATE spikeout_warnings)
     add_test(NAME live_controller COMMAND spikeout_live_controller_tests)
+    add_executable(spikeout_live_settings_tests tests/test_live_settings.cpp)
+    target_include_directories(spikeout_live_settings_tests PRIVATE tools)
+    target_link_libraries(spikeout_live_settings_tests PRIVATE spikeout_warnings)
+    add_test(NAME live_settings COMMAND spikeout_live_settings_tests)
     if(TARGET SDL3_image::SDL3_image-static)
         add_executable(spikeout_live_art_tests tests/test_live_art.cpp)
         target_include_directories(spikeout_live_art_tests PRIVATE tools)

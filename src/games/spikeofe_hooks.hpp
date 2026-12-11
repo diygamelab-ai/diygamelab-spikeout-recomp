@@ -11,6 +11,8 @@ class Context;
 
 namespace m3::games {
 
+inline constexpr uint32_t kSpikeoutDamageStore = 0x227B8;
+
 // Calls the hooks at the blocks kHooks names (games/spikeofe.cpp).
 void install_spikeout_hooks(recomp::Context& c);
 // The hooks themselves, for a tool's own hook to pass the others on to.

@@ -4,6 +4,7 @@
 // layout follows Supermodel's Games.xml. Only checksums live here — the ROM
 // data itself has to come from the user's own dump.
 #include "games/games.hpp"
+#include "games/spikeofe_hooks.hpp"
 
 #include <array>
 
@@ -162,7 +163,7 @@ constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795C
                                0x00036EF8u, 0x00036F44u, 0x000118ACu, 0x0006F434u, 0x0006F504u, 0x0006DCB0u, 0x00008954u,
                                0x00007A68u, 0x0001A804u, 0x0001ADE8u, 0x0001B67Cu, 0x0001BCE8u, 0x0002A4ACu,
                                0x0006252Cu, 0x0001DC48u, 0x000137DCu, 0x00013804u, 0x0001381Cu,
-                               0x00013828u, 0x00013834u, 0x00011D8Cu};
+                               0x00013828u, 0x00013834u, 0x00011D8Cu, kSpikeoutDamageStore};
 
 } // namespace
 

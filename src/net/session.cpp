@@ -3953,6 +3953,21 @@ void Session::update_voice_link(const VoiceRoomLink& link, const VoiceControlSen
     m.pump_voice(Clock::now(), send_control);
 }
 
+std::array<Session::DamagePlayer, kMaxSeats> Session::damage_players() const {
+    const auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    std::array<DamagePlayer, kMaxSeats> result;
+    for (uint8_t s = 0; s < m.seats && s < kMaxSeats; ++s) {
+        const auto& p = m.peers[s];
+        if (s == m.my_seat) result[s] = {m.my_player, m.my_name, m.player_ticket};
+        else if (p.present && !p.dropped && m.voice_peer(s))
+            result[s] = {p.player, p.name, m.peer_player_tickets[s]};
+        else if (p.present && !p.dropped) result[s] = {p.player, p.name, {}};
+        else if (!m.gone_name[s].empty()) result[s].name = m.gone_name[s];
+    }
+    return result;
+}
+
 bool Session::set_voice_enabled(bool enabled) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);

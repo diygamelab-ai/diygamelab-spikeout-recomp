@@ -94,8 +94,8 @@ struct RoomTiming {
     // none fitting so near: searched whole.
     static Plan solve(const Room& r, const Plan* was = nullptr, int reach = 0) {
         if (was && reach > 0) {
-            const Plan near = solve_in(r, was, reach);
-            if (near.ok()) return near;
+            const Plan nearby = solve_in(r, was, reach);
+            if (nearby.ok()) return nearby;
         }
         return solve_in(r, was, 0);
     }
@@ -119,10 +119,10 @@ struct RoomTiming {
                 if (k > 0) x /= 2 * kSpan + 1;
             }
             if (reach > 0) { // (each within `reach` of where it is, the first player's place the zero)
-                bool near = true;
-                for (std::size_t k = 1; k < n && near; ++k)
-                    near = std::abs(o[k] - (was->offset[players[k]] - was->offset[players[0]])) <= reach;
-                if (!near) continue;
+                bool within_reach = true;
+                for (std::size_t k = 1; k < n && within_reach; ++k)
+                    within_reach = std::abs(o[k] - (was->offset[players[k]] - was->offset[players[0]])) <= reach;
+                if (!within_reach) continue;
             }
             p = Plan{};
             for (std::size_t k = 0; k < n; ++k) p.offset[players[k]] = o[k];

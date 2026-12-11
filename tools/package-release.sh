@@ -112,6 +112,10 @@ esac
         echo 'These services require registration and email verification. Ordinary compatible network play needs no service account.'
         echo 'Not operated by the original Spikeout Recomp project. Original game/client attribution and licenses are retained.'
         echo 'Service support: support@diygamelab.com'
+        echo 'Friendly Fire HUD shows received hits, HP and K.O. while signed in.'
+        echo 'App startup syncs pending account match totals; Retry or Skip for now if offline.'
+        echo 'Player account > Friendly Fire History shows saved totals. This needs DIY VPS 0.4.8.'
+        echo 'Local CSVs and sync journals are stored in the friendly-fire folder in your game data.'
         echo 'Game networking: protocol 15, using the original public lobby. Voice-only rooms require compatible voice support, not sign-in or an open mic.'
         echo
     fi
@@ -152,7 +156,10 @@ EOF
 
 Live stream: install FFmpeg and sign in under Player account. Fill in the
 YouTube push address, stream key, and an unused watching link in Live settings.
-The game saves protected settings to youtube-live.ini on macOS or Windows.
+Choose 720p, 1080p, 1440p or 2160p in Live settings. The menu creates and
+saves youtube-live.ini as plain text on macOS and Windows, including the stream key.
+Stopping a broadcast from the menu clears the watching link. If an older build
+encrypted the file, re-enter the settings once. The old file is kept as a backup.
 The broadcast includes the shown game's sound and any enabled room voice.
 
 Put optional transparent PNG or animated GIF files in live-art alongside

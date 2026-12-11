@@ -67,6 +67,16 @@ public:
         logout_command_ = true; busy = true; signing_out = true; changed = true; wake_.notify_all();
     }
     std::string access_token() const { std::lock_guard guard(lock_); return token_; }
+    struct SignIn { std::string name, token; bool ready; };
+    SignIn sign_in() const { std::lock_guard guard(lock_); return {username_, token_, initial_ready_}; }
+    void retry_restore() {
+        std::lock_guard guard(lock_);
+        if (!device_.empty() && token_.empty()) {
+            retry_restore_ = true;
+            busy = true;
+            wake_.notify_all();
+        }
+    }
     std::string display() const {
         std::lock_guard guard(lock_);
         if (busy) return signing_out ? "Signing out..." : "Signing in...";
@@ -95,6 +105,7 @@ private:
     std::chrono::milliseconds interval_;
     mutable std::mutex lock_;
     std::condition_variable_any wake_;
+    bool initial_ready_ = false, retry_restore_ = false;
     std::string username_, token_, device_, status_, room_, room_grant_, name_command_, password_command_;
     bool logout_command_ = false, room_changed_ = false, reset_command_ = false;
     std::optional<net::voice_service::Result> update_;
@@ -143,7 +154,7 @@ private:
         }
     }
     void run(std::stop_token stop) {
-        { std::lock_guard guard(lock_); load(); busy = !device_.empty(); signing_out = logout_command_; changed = true; }
+        { std::lock_guard guard(lock_); load(); initial_ready_ = true; busy = !device_.empty(); signing_out = logout_command_; changed = true; }
         const auto never = Clock::time_point::max();
         auto next_presence = Clock::now(), next_login = Clock::now(), next_voice = never;
         while (!stop.stop_requested()) {
@@ -153,6 +164,7 @@ private:
                 std::unique_lock guard(lock_);
                 const auto due = std::min({next_presence,next_login,next_voice});
                 wake_.wait_until(guard, stop, due, [&] { return logout_command_ || reset_command_ || !name_command_.empty() || room_changed_; });
+                if (std::exchange(retry_restore_, false)) next_login = Clock::now();
                 if (stop.stop_requested()) break;
                 name=std::exchange(name_command_,{}); password=std::exchange(password_command_,{});
                 logout=logout_command_; reset=std::exchange(reset_command_,false);room_changed=std::exchange(room_changed_,false);

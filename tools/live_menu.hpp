@@ -8,10 +8,12 @@
 namespace tools {
 
 inline ui::MenuPage confirm_live_stream(std::function<void()> start, std::function<void()> cancel) {
-    return {"Start live stream?",
-            "The broadcast includes game sound and any enabled room voice.",
-            {{"Cancel", "Return without starting a broadcast.", {}, {}, std::move(cancel)},
-             {"Start stream", "Connect to the configured streaming service.", {}, {}, std::move(start)}}};
+    ui::MenuPage page{"Start live stream?",
+        "Live stream service provided by DIY Game Lab. The broadcast includes game sound and any enabled room voice.",
+        {{"Start stream", "Connect to the configured streaming service.", {}, {}, std::move(start)},
+         {"Back", "Return without starting a broadcast.", {}, {}, std::move(cancel)}}};
+    page.initial_selection = 1;
+    return page;
 }
 
 
