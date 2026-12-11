@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.34
+    VERSION 0.2.35
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -542,7 +542,7 @@ if(SPIKEOUT_GPU)
     foreach(entry menu_rml:ui/menu.rml menu_rcss:ui/menu.rcss font_medium:fonts/BarlowCondensed-Medium.ttf
                   font_semibold:fonts/BarlowCondensed-SemiBold.ttf font_bold_italic:fonts/BarlowCondensed-BoldItalic.ttf
                   flags_png:ui/flags.png flags_rcss:ui/flags.rcss platforms_png:ui/platforms.png platforms_rcss:ui/platforms.rcss
-                  controller_db:controllers/gamecontrollerdb.txt mic_speaking:ui/mic-speaking.png
+                  controller_db:controllers/gamecontrollerdb.txt mic_speaking:ui/mic-speaking.png mic_off:ui/mic-off.png
                   friendly_hit:ui/friendly-hit.png friendly_ko:ui/friendly-ko.png)
         string(REPLACE ":" ";" parts ${entry})
         list(GET parts 0 name)

@@ -88,6 +88,7 @@ struct AssetFiles : Rml::FileInterface {
         if (path.size() >= 9 && path.compare(path.size() - 9, 9, "flags.png") == 0) f->asset = &assets::flags_png;
         else if (path.size() >= 13 && path.compare(path.size() - 13, 13, "platforms.png") == 0) f->asset = &assets::platforms_png;
         else if (path.ends_with("mic-speaking.png")) f->asset = &assets::mic_speaking;
+        else if (path.ends_with("mic-off.png")) f->asset = &assets::mic_off;
         else if (path.ends_with("friendly-hit.png")) f->asset = &assets::friendly_hit;
         else if (path.ends_with("friendly-ko.png")) f->asset = &assets::friendly_ko;
         else if (!(f->file = open_utf8(path))) return delete f, 0;
@@ -328,11 +329,9 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "border-top-width: 0; border-radius: 0 0 6dp 6dp; } "
         ".mic .stem { left: 9dp; top: 13dp; width: 2dp; height: 3dp; background-color: #aab1bc; } "
         ".mic .base { left: 6dp; top: 16dp; width: 8dp; height: 1dp; background-color: #aab1bc; } "
-        ".mic .slash { left: 9dp; top: 0; width: 2dp; height: 18dp; background-color: #aab1bc; "
-        "transform: rotate(-43deg); box-shadow: 1dp 0 #11151a; } "
         ".mic.listening .stem, .mic.listening .base { background-color: #ffd34a; } "
         ".mic.listening .capsule, .mic.listening .yoke { border-color: #ffd34a; } "
-        ".mic .speaking { position: absolute; left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; } "
+        ".mic .icon { position: absolute; left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; } "
         ".seat .st { margin-left: 8dp; white-space: nowrap; } "
         // (the progress bars, glossy (the owner's choice, 2026-11-17): a sunken track, the fill two halves, a light top
         // and a darker bottom (RmlUi's gradients here have two colours); yellow, the seat list's green)
@@ -490,14 +489,13 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
         if (has_flag(r)) rml += "<img class=\"flag\" sprite=\"flag-" + r.country + "\"/>";
         if (!r.account_name.empty()) rml += "<span class=\"account-name\">[" + escape(r.account_name.substr(0,32)) + "]</span>";
         rml += "<span class=\"name\">" + escape(r.name) + "</span>";
-        if (r.voice != NetRow::Voice::hidden) {
-            const bool speaking = r.voice == NetRow::Voice::speaking;
-            if (speaking) rml += "<div class=\"mic\"><img class=\"speaking\" src=\"mic-speaking.png\"/>";
-            else if (r.voice == NetRow::Voice::listening) rml += "<div class=\"mic listening\">";
-            else rml += "<div class=\"mic\">";
-            if (!speaking) rml += "<span class=\"backdrop\"/><span class=\"capsule\"/><span class=\"yoke\"/><span class=\"stem\"/><span class=\"base\"/>";
-            if (r.voice == NetRow::Voice::off) rml += "<span class=\"slash\"/>";
-            rml += "</div>";
+        if (r.voice == NetRow::Voice::off) {
+            rml += "<div class=\"mic\"><img class=\"icon\" src=\"mic-off.png\"/></div>";
+        } else if (r.voice == NetRow::Voice::speaking) {
+            rml += "<div class=\"mic\"><img class=\"icon\" src=\"mic-speaking.png\"/></div>";
+        } else if (r.voice != NetRow::Voice::hidden) {
+            rml += r.voice == NetRow::Voice::listening ? "<div class=\"mic listening\">" : "<div class=\"mic\">";
+            rml += "<span class=\"backdrop\"/><span class=\"capsule\"/><span class=\"yoke\"/><span class=\"stem\"/><span class=\"base\"/></div>";
         }
         if (!r.status.empty()) { // (our own row: none, its name at the right edge as the others' bars)
             rml += "<span class=\"st\">" + escape(r.status) + "</span>";
