@@ -334,6 +334,14 @@ void Presenter::pass_into(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pi
     vp.y = (static_cast<float>(sh) - vp.h) / 2;
     vp.max_depth = 1;
     SDL_SetGPUViewport(pass, &vp);
+    // Keep the fullscreen triangle inside the picture when its viewport is letterboxed.
+    const auto pixel_edge = [](float edge, int limit) {
+        return std::clamp(static_cast<int>(std::ceil(edge - 0.5f)), 0, limit);
+    };
+    const int left = pixel_edge(vp.x, static_cast<int>(sw)), right = pixel_edge(vp.x + vp.w, static_cast<int>(sw));
+    const int top = pixel_edge(vp.y, static_cast<int>(sh)), bottom = pixel_edge(vp.y + vp.h, static_cast<int>(sh));
+    const SDL_Rect picture{left, top, right - left, bottom - top};
+    SDL_SetGPUScissor(pass, &picture);
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
     SDL_GPUTextureSamplerBinding bindings[3]{};
     Uint32 n = 0;

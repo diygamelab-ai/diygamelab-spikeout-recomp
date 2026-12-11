@@ -8646,7 +8646,8 @@ int main(int argc, char** argv) {
                     if (direct_voice) show_voice(player, view.my_seat);
                 }
             }
-            menu.set_play_hud(network_playing || direct_running, shared.gpu_3d ? shared.extend.load() : 0, players[shown_seat]);
+            const int hud_extend = shared.gpu_3d ? shared.extend.load() : 0;
+            menu.set_play_hud(network_playing || direct_running, hud_extend, shared.hud_by.load(), players[shown_seat]);
             if (shared.live.running() && !network_playing && !direct_running) {
                 players[0].name = player_name(settings);
                 players[0].local = true;

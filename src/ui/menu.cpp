@@ -189,6 +189,7 @@ struct Menu::Impl {
     HudPlayer hud_player;
     bool hud_visible = false;
     int hud_extend = 0;
+    int hud_left_shift = 0;
     std::unique_ptr<RenderInterface_SDL_GPU> gfx;
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
@@ -1299,9 +1300,10 @@ bool Menu::handle_event(const SDL_Event& e) {
     }
 }
 
-void Menu::set_play_hud(bool visible, int extend, const HudPlayer& player) {
+void Menu::set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player) {
     impl_->hud_visible = visible;
     impl_->hud_extend = extend;
+    impl_->hud_left_shift = std::clamp(hud_shift, 0, extend);
     impl_->hud_player = player;
 }
 
@@ -1476,7 +1478,8 @@ void Menu::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t
     if (impl_->hud_visible) {
         const float full_width = static_cast<float>(496 + 2 * impl_->hud_extend);
         const float scale = std::min(static_cast<float>(width) / full_width, static_cast<float>(height) / 384);
-        const HudViewport view{static_cast<int>(std::lround((width - 496 * scale) / 2)),
+        const HudViewport view{static_cast<int>(std::lround((width - full_width * scale) / 2 +
+                                                              (impl_->hud_extend - impl_->hud_left_shift) * scale)),
                                static_cast<int>(std::lround((height - 384 * scale) / 2)),
                                static_cast<int>(std::lround(496 * scale)), static_cast<int>(std::lround(384 * scale)),
                                impl_->hud_player};
