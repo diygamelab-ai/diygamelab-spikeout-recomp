@@ -196,6 +196,7 @@ int main() {
             }
             seats[0].name = "測試テスト";
             seats[1].name = std::string(24, 'W');
+            seats[2].name = "abcdefghijklmnopqrstuvwx";
             menu.set_net(seats, "HOST / ROOM TEST");
             context->Update();
             if (overlay) {
@@ -204,8 +205,11 @@ int main() {
                 CHECK_EQ(names.size(), std::size_t(4));
                 if (names.size() == 4) {
                     CHECK_EQ(names[0]->GetInnerRML(), "測試テスト");
-                    CHECK(names[1]->GetInnerRML().ends_with("…"));
-                    CHECK(names[1]->GetBox().GetSize().x <= 156.0f * dimensions.y / 720.0f + 1);
+                    CHECK_EQ(names[1]->GetInnerRML(), std::string(24, 'W'));
+                    CHECK_EQ(names[2]->GetInnerRML(), "abcdefghijklmnopqrstuvwx");
+                    const auto width = static_cast<float>(dimensions.x);
+                    const auto height = static_cast<float>(dimensions.y);
+                    CHECK(names[1]->GetBox().GetSize().x <= std::min(312.0f * height / 720.0f, width * 0.28f) + 1);
                 }
             }
             seats.clear();

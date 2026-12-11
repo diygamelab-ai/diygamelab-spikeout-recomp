@@ -48,6 +48,16 @@ Rml::FontFaceHandle hud_name_font(int pixels) {
         Rml::Style::FontWeight(600), std::max(1, pixels));
 }
 
+int hud_name_size(const std::string& name, int preferred, int limit) {
+    auto* fonts = Rml::GetFontEngineInterface();
+    const Rml::TextShapingContext shaping{std::string{}};
+    for (int size = preferred; size > 1; --size) {
+        const auto font = hud_name_font(size);
+        if (!font || fonts->GetStringWidth(font, name, shaping) <= limit) return size;
+    }
+    return 1;
+}
+
 std::string fit_hud_name(const std::string& name, Rml::FontFaceHandle font, int limit) {
     if (!font) return name;
     auto* fonts = Rml::GetFontEngineInterface();
@@ -504,11 +514,11 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
     // row right-aligned, its parts as wide as they are)
     const auto viewport = impl_->ctx->GetDimensions();
     const float scale = static_cast<float>(viewport.y) / 720.0f;
-    const auto name_font = hud_name_font(static_cast<int>(20 * scale));
+    const int name_size = std::max(1, static_cast<int>(20 * scale));
     const auto account_font = hud_name_font(static_cast<int>(14 * scale));
     const int brackets = account_font ? Rml::GetFontEngineInterface()->GetStringWidth(account_font, "[]", {std::string{}}) : 0;
     const int account_limit = static_cast<int>(std::floor(104 * scale)) - brackets - 2;
-    const int name_limit = static_cast<int>(std::lround(std::min(156 * scale, static_cast<float>(viewport.x) * 0.21f)));
+    const int name_limit = static_cast<int>(std::lround(std::min(312 * scale, static_cast<float>(viewport.x) * 0.28f)));
     auto has_flag = [&](const NetRow& r) { return impl_->flags.count(r.country) != 0; };
     for (const NetRow& r : rows) {
         static const char* const kLooks[] = {"you", "player", "fresh", "dim"};
@@ -530,7 +540,9 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             const auto account = fit_hud_name(r.account_name.substr(0, 32), account_font, account_limit);
             rml += "<span class=\"account-name\">[" + escape(account) + "]</span>";
         }
-        rml += "<span class=\"name\">" + escape(fit_hud_name(r.name, name_font, name_limit)) + "</span>";
+        const int size = hud_name_size(r.name, name_size, name_limit);
+        rml += "<span class=\"name\"" + (size < name_size ? " style=\"font-size:" + std::to_string(size) + "px;\"" : "") +
+               ">" + escape(r.name) + "</span>";
         if (r.voice == NetRow::Voice::off) {
             rml += "<div class=\"mic\"><img class=\"icon\" src=\"mic-off.png\"/></div>";
         } else if (r.voice == NetRow::Voice::speaking) {
@@ -1403,24 +1415,27 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
         const std::string name = view.player.name.empty() && view.seat >= 0
             ? std::to_string(view.seat + 1) + "P" : view.player.name;
         if (!name.empty()) {
-            const std::string column = "width:" + px(46 * sx) + ";text-align:center;overflow:hidden;text-overflow:ellipsis;";
-            // In the game, the wider line sits below the arcade's Super Attack icons.
-            // Keep the compact portrait layout in the broadcast tiles.
+            // The in-game voice group sits to the right of the arcade's Super Attack icons.
             const bool in_game = view.seat < 0;
-            const float voice_offset = in_game ? 34.0f : 0.0f;
+            const float voice_x = in_game ? 139.0f : 2.0f;
+            const float voice_width = in_game ? 52.0f : 46.0f;
+            const float mic_x = voice_x + (voice_width - 18) / 2;
+            const float mic_y = in_game ? 46.0f : 73.0f;
+            const float status_y = in_game ? 67.0f : 94.0f;
+            const float line_height = in_game ? 8.0f : 9.0f;
+            const std::string column = "width:" + px(voice_width * sx) + ";text-align:center;overflow:hidden;text-overflow:ellipsis;";
             if (in_game) {
-                const float size = 12 * sy;
-                const auto font = hud_name_font(static_cast<int>(std::lround(size)));
-                const int limit = static_cast<int>(std::lround(114 * sx));
-                label(fit_hud_name(name, font, limit), 4, 90, 12, view.player.local);
+                const int preferred = static_cast<int>(std::lround(12 * sy));
+                const int size = hud_name_size(name, preferred, static_cast<int>(std::lround(288 * sx)));
+                label(name, 4, 92, static_cast<float>(size) / sy, view.player.local);
             } else {
                 const float size = fit_name(name, 12.0f * sy, 46 * sx);
                 label(name, 2, 56, std::max(7.0f, size / sy), view.player.local, column);
             }
-            if (view.player.speaking) image("mic-speaking.png", 16, 73 + voice_offset, 18);
+            if (view.player.speaking) image("mic-speaking.png", mic_x, mic_y, 18);
             else if (view.player.voice_visible) {
                 const std::string colour = view.player.voice_armed ? "#ffd34a" : "#aab1bc";
-                markup += "<div style='position:absolute;" + position(16, 73 + voice_offset) + "'>";
+                markup += "<div style='position:absolute;" + position(mic_x, mic_y) + "'>";
                 const auto part = [&](float x, float y, float w, float h, std::string style) {
                     markup += "<span style='position:absolute;left:" + px(x * sx) + ";top:" + px(y * sy) +
                               ";width:" + px(w * sx) + ";height:" + px(h * sy) + ";" + style + "'/>";
@@ -1440,7 +1455,7 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
                 const auto end = remaining.find('\n');
                 const auto text = remaining.substr(0, end);
                 if (!text.empty())
-                    label(text, 2, 94 + voice_offset + static_cast<float>(line) * 9, std::min(8.0f, 86.0f / static_cast<float>(text.size())), true, column);
+                    label(text, voice_x, status_y + static_cast<float>(line) * line_height, std::min(8.0f, 86.0f / static_cast<float>(text.size())), true, column);
                 remaining = end == remaining.npos ? std::string_view{} : remaining.substr(end + 1);
             }
         }
