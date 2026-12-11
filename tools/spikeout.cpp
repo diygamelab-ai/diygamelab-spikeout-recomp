@@ -8648,8 +8648,9 @@ int main(int argc, char** argv) {
             if (shared.live.running() && direct_running && direct_room) {
                 const auto room = direct_room->view();
                 for (std::size_t s = 0; s < room.seats; ++s) {
+                    const auto& seat = room.seat[s];
                     players[s].local = s == room.my_seat;
-                    players[s].name = players[s].local ? player_name(settings) : tools::clean_name(room.seat[s].name);
+                    players[s].name = seat.display_name.empty() ? tools::clean_name(seat.name) : seat.display_name;
                     show_voice(players[s], s);
                 }
             }
