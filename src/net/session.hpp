@@ -195,12 +195,18 @@ public:
     std::string diy_version() const;
     bool voice_only() const;
     std::string join_refusal() const;
+    // The host's selected occupant must still own this seat when confirmed.
+    bool remove_player(uint8_t seat, uint64_t player);
+    bool removed_by_host() const;
     std::vector<RoomPlayer> room_players() const;
     // Join a game discovery (or the lobby) found, as `name`.
-    // A Bot joining during play needs a cabinet that has never been used.
-    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3 };
+    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3, replace_bot = 4 };
     bool join(const GameInfo& game, const std::string& name, JoinMode mode = JoinMode::any);
     bool fresh_cabinet(uint8_t seat) const;
+    // A host's local Bot can take over a vacated cabinet without resetting it.
+    uint64_t reserve_bot_replacement(uint8_t seat, const std::string& previous_name);
+    void cancel_bot_replacement(uint64_t token);
+    void set_bot_replacement_token(uint64_t token);
     Address host_address() const;
     // Watch it instead (a spectator: docs/netplay.md, "Spectators"): every board's inputs from the room's host, each
     // frame's given out kWatchLag frames after they're all in; no seat, nothing sent the players wait for. The start

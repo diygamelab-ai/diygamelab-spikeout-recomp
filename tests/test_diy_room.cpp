@@ -82,5 +82,78 @@ int main(){
   host.request_live_previews(false);
   CHECK(until([&] { return !guest.live_preview_wanted(); }));
  }
+ {
+  Session host({}, 42), removed({}, 42), remaining({}, 42);
+  CHECK(host.host("host", 3));
+  CHECK(removed.join(info(host), "Bot"));
+  CHECK(until([&] { return removed.greeted(); }));
+  CHECK(remaining.join(info(host), "remaining"));
+  CHECK(until([&] { return host.ready_players() == 3; }));
+  host.start(StartInfo{});
+  CHECK(until([&] { return removed.running() && remaining.running(); }));
+  for (uint64_t frame = 0; frame < 25; ++frame) {
+    host.local_input(frame, {});
+    removed.local_input(frame, {});
+    remaining.local_input(frame, {});
+  }
+  CHECK(until([&] { return host.inputs_known(1) == 25 && remaining.inputs_known(1) == 25; }));
+  const auto player = host.damage_players()[1].player;
+  CHECK(!host.remove_player(1, player ^ 1));
+  CHECK(!remaining.remove_player(1, player));
+  CHECK(host.remove_player(1, player));
+  CHECK(until([&] { return removed.removed_by_host() &&
+                           host.seats()[1].state == Session::SeatView::State::gone &&
+                           remaining.seats()[1].state == Session::SeatView::State::gone; }));
+  for (uint64_t frame = 25; frame < 55; ++frame) {
+    host.local_input(frame, {});
+    remaining.local_input(frame, {});
+  }
+  CHECK(until([&] { return remaining.inputs_known(0) == 55 && remaining.inputs_known(1) >= 55 &&
+                           host.inputs_known(2) == 55; }));
+  CHECK(!host.fresh_cabinet(1));
+  CHECK(!host.reserve_bot_replacement(1, "wrong Bot"));
+  const uint64_t token = host.reserve_bot_replacement(1, "Bot");
+  CHECK(token);
+  CHECK(!host.reserve_bot_replacement(1, "Bot"));
+
+  Session ordinary({}, 42), wrong({}, 42), replacement({}, 42);
+  CHECK(ordinary.join(info(host), "ordinary"));
+  wrong.set_bot_replacement_token(token ^ 2);
+  CHECK(wrong.join(info(host), "wrong token", Session::JoinMode::replace_bot));
+  CHECK(until([&] { return !ordinary.join_refusal().empty() && !wrong.join_refusal().empty(); }));
+  CHECK(host.seats()[1].state == Session::SeatView::State::gone);
+
+  replacement.set_diy_version("0.2.37");
+  replacement.set_bot_replacement_token(token);
+  CHECK(replacement.join(info(host), "new Bot", Session::JoinMode::replace_bot));
+  CHECK(until([&] { return host.state_wanted(); }));
+  host.send_state(40, std::vector<uint8_t>(5000, 0x51));
+  CHECK(until([&] { return replacement.running() && remaining.seats()[1].name == "new Bot"; }));
+  CHECK_EQ(replacement.session_id(), host.session_id());
+  CHECK_EQ(replacement.seats()[1].state, Session::SeatView::State::me);
+  CHECK_EQ(host.seats()[1].diy_version, std::string("0.2.37"));
+  CHECK_EQ(host.seats()[2].name, std::string("remaining"));
+ }
+ {
+  DirectRoom host(42), removed(42), remaining(42), replacement(42);
+  CHECK(host.host("host", 3));
+  CHECK(removed.join(host.view().host, "Bot"));
+  CHECK(until([&] { return removed.view().my_seat == 1; }));
+  CHECK(remaining.join(host.view().host, "remaining"));
+  CHECK(until([&] { return remaining.view().my_seat == 2; }));
+  const auto original_admission = host.view().seat[1].admission;
+  CHECK(host.remove_player(1, original_admission));
+  CHECK(until([&] { return !removed.view().ended.empty() && !remaining.view().seat[1].present; }));
+  CHECK(replacement.join(host.view().host, "replacement"));
+  CHECK(until([&] { return replacement.view().my_seat == 1; }));
+  CHECK(!host.remove_player(1, original_admission));
+  replacement.set_ready(true);
+  remaining.set_ready(true);
+  host.set_ready(true);
+  CHECK(until([&] { return host.can_start(); }));
+  CHECK(host.start());
+  CHECK(until([&] { return remaining.started() && replacement.started(); }));
+  CHECK(!host.remove_player(1, host.view().seat[1].admission));
+ }
  return test::failures()?1:0;
 }

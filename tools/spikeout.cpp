@@ -4896,6 +4896,7 @@ int main(int argc, char** argv) {
     };
     auto tick_bots = [&] {
         bots.poll();
+        if (netgame) bots.release_failed_replacements(netgame->session());
         if (!bot_program || (!bots.has_waiting() && !bots.has_joining())) return;
         std::vector<std::string> extra;
 #ifdef SPIKEOUT_JIT
@@ -4934,6 +4935,18 @@ int main(int argc, char** argv) {
         bots.launch(path_utf8(bot_program->program), rom_in_use, id, owner, address, count,
                     code, net::kLobbyUrl, rollback, in_progress, extra);
         bots.update_seats(seats);
+    };
+    auto replace_bot = [&](uint8_t seat, const tools::BotProcesses::Replacement& previous) {
+        if (!bot_program || !netgame || !netgame->running) return false;
+        auto& session = netgame->session();
+        const uint64_t token = session.reserve_bot_replacement(seat, previous.previous_name);
+        if (!token) return false;
+        if (!bots.open(previous.fighter, true, seat, token)) {
+            session.cancel_bot_replacement(token);
+            return false;
+        }
+        tick_bots();
+        return true;
     };
 #endif
     std::function<void()> set_up_display; // (the 3D renderer for what the window shows: below, with the GPU)
@@ -5123,7 +5136,7 @@ int main(int argc, char** argv) {
         watchdog.arm(false); // (the boards stopped and set up again below: no frames meanwhile)
         netgame->play->on_problem(nullptr);
         if (netgame->running && settings.send_reports >= 1 && (!test_run || report_test)) tools::problems::keep_stats(report_folder, game_stats());
-        parting();
+        if (!netgame->session().removed_by_host()) parting();
         netgame->session().leave();
         net::events::record_to(""); // (the game's timeline file finished: NAME.events beside its recording)
         if (netgame->running)
@@ -6699,6 +6712,48 @@ int main(int argc, char** argv) {
     };
     // Network play: a game offered or joined, as it gathers its players.
     std::function<ui::MenuPage()> make_root; // (the main menu: root_page, below)
+    auto confirm_remove = [&](const std::string& name, uint8_t seat, const std::string& player_name,
+                              std::function<bool()> remove) {
+        ui::MenuPage confirm{"Remove player", "Remove " + std::to_string(seat + 1) + "P " + name + " from this room?", {}};
+        confirm.items.push_back({"Cancel", "", {}, {}, [&] { menu.pop(); }});
+        confirm.items.push_back({"Remove from room", "", {}, {}, [&, seat, name, player_name, remove] {
+            if (remove()) {
+#if defined(SPIKEOUT_TEAMMATES)
+                bots.remove(seat, player_name, netgame && netgame->running && !direct_room);
+#endif
+                shared.say(name + " removed from the room", 3);
+            } else {
+                shared.say("Player could not be removed. Check the room list.", 3);
+            }
+            menu.pop();
+            menu.pop();
+        }});
+        menu.push(std::move(confirm));
+    };
+
+    auto network_remove_page = [&] {
+        ui::MenuPage p{"Remove player", "Choose a player or Bot to remove from this room.", {}};
+        if (netgame && netgame->session().hosting()) {
+            const auto room = netgame->session().session_id();
+            const auto host = netgame->session().host_seat();
+            const auto players = netgame->session().damage_players();
+            const auto seats = netgame->session().seats();
+            for (uint8_t s = 0; s < players.size(); ++s) {
+                const auto& player = players[s];
+                if (s == host || !player.player) continue;
+                const auto name = seats[s].display_name.empty() ? tools::clean_name(player.name) : seats[s].display_name;
+                p.items.push_back({std::to_string(s + 1) + "P  " + name, "", {}, {},
+                    [&, room, s, name, player] {
+                        confirm_remove(name, s, player.name, [&, room, s, id = player.player] {
+                            return netgame && netgame->session().session_id() == room && netgame->session().remove_player(s, id);
+                        });
+                    }});
+            }
+        }
+        p.items.push_back(back_item());
+        return p;
+    };
+
     auto lobby_page = [&] {
         ui::MenuPage p{"Network game", "", {}};
         p.items.push_back({"Status", "", [&] { return netgame ? netgame->get_status() : std::string("Left"); }, {}, {}, true});
@@ -6718,6 +6773,7 @@ int main(int argc, char** argv) {
                                    net_leave();
                                    menu.open(make_root());
                                }});
+            p.items.push_back(back_item());
             return p;
         }
         if (netgame && netgame->internet)
@@ -6739,6 +6795,9 @@ int main(int argc, char** argv) {
                                },
                                {}, {}, true});
         const bool started = netgame && netgame->running;
+        if (netgame && netgame->session().hosting() && (!started || netgame->session().authority_here()))
+            p.items.push_back({"Remove player", "Remove a player or Bot. Other players stay in the game.",
+                               {}, {}, [&] { menu.push(network_remove_page()); }});
         if (netgame && netgame->host && !started) // (once it has started, nothing to start)
             p.items.push_back({"Start game",
                                "Every cabinet from power-on, each player's from their own cabinet (the host's country). "
@@ -6761,6 +6820,7 @@ int main(int argc, char** argv) {
                                net_leave();
                                menu.open(make_root()); // (out of the room: the main menu as it is now)
                            }});
+        p.items.push_back(back_item());
         return p;
     };
     // Into a room (hosted or joined): its page straight over the main menu, so
@@ -7100,6 +7160,27 @@ int main(int argc, char** argv) {
                            }});
         return p;
     };
+    auto direct_remove_page = [&] {
+        ui::MenuPage p{"Remove player", "Choose a player or Bot to remove before starting Arcade Link. If an older client loses its link to a new player, ask it to rejoin.", {}};
+        if (direct_room) {
+            const auto room = direct_room->view();
+            if (room.my_seat == 0 && !room.started)
+                for (uint8_t s = 1; s < room.seats; ++s) {
+                    const auto& seat = room.seat[s];
+                    if (!seat.present || !seat.admission) continue;
+                    const auto name = seat.display_name.empty() ? tools::clean_name(seat.name) : seat.display_name;
+                    p.items.push_back({std::to_string(s + 1) + "P  " + name, "", {}, {},
+                        [&, id = room.id, s, name, seat] {
+                            confirm_remove(name, s, seat.name, [&, id, s, admission = seat.admission] {
+                                return direct_room && direct_room->view().id == id && direct_room->remove_player(s, admission);
+                            });
+                        }});
+                }
+        }
+        p.items.push_back(back_item());
+        return p;
+    };
+
     direct_room_page = [&] {
         ui::MenuPage p{"Arcade link room", "", {}};
         if (!direct_room) return p;
@@ -7240,6 +7321,9 @@ int main(int argc, char** argv) {
                 waiting.button = true, waiting.dim = true, waiting.info = true;
                 p.items.push_back(std::move(waiting));
             }
+            if (host)
+                p.items.push_back({"Remove player", "Remove a player or Bot before starting the game.",
+                                   {}, {}, [&] { menu.push(direct_remove_page()); }});
             p.items.push_back({host ? "Close room" : "Leave room", host ? "Close the room." : "Leave the room.", {}, {}, [&] {
                                    direct_end("");
                                    menu.open(make_root());
@@ -7248,6 +7332,7 @@ int main(int argc, char** argv) {
             p.items.push_back({"Leave game", "Leaving ends the game for everyone in the room.", {}, {},
                                [&] { menu.push(direct_leave_page()); }});
         }
+        p.items.push_back(back_item());
         return p;
     };
     auto direct_host_page = [&] {
@@ -7410,8 +7495,26 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_TEAMMATES
     auto bot_page = [&] {
         ui::MenuPage p{"Bot settings", "Bots use room seats. Open them before starting Arcade Link. Delete or Y clears a shortcut.", {}};
-        p.items.push_back({"Open Bot", "Choose a fighter for one teammate.", {}, {}, [&] {
-            ui::MenuPage fighters{"Choose a Bot fighter", "", {}};
+        p.items.push_back({"Open Bot", "Choose a fighter or resume a removed Bot's seat.", {}, {}, [&] {
+            ui::MenuPage fighters{"Open Bot", "", {}};
+            if (netgame && netgame->running && netgame->session().hosting()) {
+                const auto room = netgame->session().session_id();
+                const auto seats = netgame->session().seats();
+                for (uint8_t seat = 0; seat < net::kMaxSeats; ++seat) {
+                    const auto& previous = bots.replacements()[seat];
+                    if (!previous || seats[seat].state != net::Session::SeatView::State::gone ||
+                        seats[seat].name != previous->previous_name) continue;
+                    fighters.items.push_back({"Resume " + std::to_string(seat + 1) + "P Bot",
+                        "Open a new Bot in this seat with its current fighter and game state.", {}, {},
+                        [&, room, seat, previous = *previous] {
+                            if (!netgame || netgame->session().session_id() != room || !replace_bot(seat, previous)) {
+                                shared.say("BOT SEAT IS NOT AVAILABLE YET");
+                                return;
+                            }
+                            menu.pop();
+                        }});
+                }
+            }
             for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
                 fighters.items.push_back({tools::spikebot::kFighterNames[i], "", {}, {}, [&, i] {
                     if (direct_room && direct_room->started()) {
@@ -7443,6 +7546,7 @@ int main(int argc, char** argv) {
                     tick_bots();
                 }});
             }
+            fighters.items.push_back(back_item());
             menu.push(std::move(fighters));
         }});
         for (std::size_t i = 0; i < tools::BotProcesses::kCount; ++i)
@@ -8808,11 +8912,14 @@ int main(int argc, char** argv) {
         }
         // The host closed the room before the game started: out of it, and told.
         // A spectator's game ended (its host gone, no new one): out of it too.
-        if (netgame && (!netgame->running || shared.spectating) && !netgame->host && netgame->session().room_closed()) {
+        if (netgame && !netgame->host && netgame->session().room_closed() &&
+            (!netgame->running || shared.spectating || netgame->session().removed_by_host())) {
+            const bool removed = netgame->session().removed_by_host();
             const bool watched = shared.spectating;
             const bool watch_waiting = !watched && netgame->spectator; // (let in, the game not here yet: issue #9)
             net_leave();
-            net_notice = watched ? "THE GAME YOU WATCHED ENDED"
+            net_notice = removed ? "REMOVED FROM THE ROOM BY THE HOST"
+                         : watched ? "THE GAME YOU WATCHED ENDED"
                          : watch_waiting ? "COULDN'T WATCH: THE HOST STOPPED ANSWERING"
                                          : "THE HOST CLOSED THE ROOM";
             net_notice_until = now + std::chrono::seconds(6);
