@@ -3,9 +3,7 @@
 #include "net/ca_file.hpp"
 #include "net/json.hpp"
 
-#include <atomic>
 #include <cstdlib>
-#include <string_view>
 #include <curl/curl.h>
 
 namespace net::report {
@@ -22,13 +20,8 @@ std::size_t keep(char* data, std::size_t size, std::size_t n, void* user) {
     return size * n;
 }
 
-std::atomic<bool> g_cancel{false}; // (cancel_uploads: the window closing)
-int cancelled(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) { return g_cancel.load() ? 1 : 0; } // (curl, often)
-
-// One request: `body` sent if not empty (`type` its Content-Type), `token` as GitHub's Bearer if not empty; `max_send`
-// bytes a second at most for the body (0: as fast as it goes), the time allowed grown to fit.
 Http request(const std::string& method, const std::string& url, const std::string& body, const std::string& type,
-               const std::string& token, long max_send = 0) {
+             const std::string& token) {
     static const bool ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     (void)ready;
     Http a;
@@ -47,12 +40,7 @@ Http request(const std::string& method, const std::string& url, const std::strin
     curl_easy_setopt(c, CURLOPT_USERAGENT, "spikeout-recomp");
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, max_send > 0 ? 60L + static_cast<long>(body.size()) / max_send : 60L);
-    if (max_send > 0) { // (an upload: also stopped at once by cancel_uploads)
-        curl_easy_setopt(c, CURLOPT_MAX_SEND_SPEED_LARGE, static_cast<curl_off_t>(max_send));
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelled);
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    }
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT | CURLSSLOPT_NATIVE_CA));
     set_ca_file(c);
     if (!body.empty()) {
@@ -68,12 +56,18 @@ Http request(const std::string& method, const std::string& url, const std::strin
     return a;
 }
 
-std::string env_or(const char* name, const char* otherwise) { // (tests: a GitHub of their own)
-    const char* e = std::getenv(name);
-    return e && *e ? e : otherwise;
+constexpr char kRepository[] = "diygamelab-ai/diygamelab-spikeout-recomp";
+#ifdef SPIKEOUT_REPORT_TESTING
+std::string github_endpoint(const char* variable, const char* fallback) {
+    const std::string endpoint = std::getenv(variable) ? std::getenv(variable) : "";
+    return endpoint.starts_with("http://127.0.0.1:") ? endpoint : fallback;
 }
-std::string api() { return env_or("SPIKEOUT_GITHUB_API", "https://api.github.com"); }
-std::string web() { return env_or("SPIKEOUT_GITHUB_WEB", "https://github.com"); }
+std::string api() { return github_endpoint("SPIKEOUT_GITHUB_API", "https://api.github.com"); }
+std::string web() { return github_endpoint("SPIKEOUT_GITHUB_WEB", "https://github.com"); }
+#else
+std::string api() { return "https://api.github.com"; }
+std::string web() { return "https://github.com"; }
+#endif
 
 std::string answer_error(const Http& a, const char* who) {
     if (!a.error.empty()) return "no connection to " + std::string(who) + " (" + a.error + ")";
@@ -85,13 +79,13 @@ std::string answer_error(const Http& a, const char* who) {
 
 } // namespace
 
-bool available() { return std::string_view(SPIKEOUT_REPORT_UPLOAD_URL).starts_with("https://"); }
-bool can_log_in() { return SPIKEOUT_GITHUB_CLIENT_ID[0] != '\0' && SPIKEOUT_REPORT_REPO[0] != '\0'; }
+bool available() { return false; }
+bool can_log_in() { return SPIKEOUT_DIY_REPORT_CLIENT_ID[0] != '\0'; }
 
 DeviceCode login_start() {
     if (!can_log_in()) return {{}, {}, {}, "GitHub reporting is disabled"};
     DeviceCode d;
-    const std::string id = SPIKEOUT_GITHUB_CLIENT_ID;
+    const std::string id = SPIKEOUT_DIY_REPORT_CLIENT_ID;
     const Http a = request("POST", web() + "/login/device/code", "client_id=" + id, "application/x-www-form-urlencoded", {});
     const auto j = Json::parse(a.text);
     if (a.error.empty() && a.status == 200 && j && !(*j)["device_code"].as_string().empty()) {
@@ -109,7 +103,7 @@ DeviceCode login_start() {
 Poll login_poll(const std::string& device_code) {
     if (!can_log_in()) return {};
     Poll p;
-    const std::string id = SPIKEOUT_GITHUB_CLIENT_ID;
+    const std::string id = SPIKEOUT_DIY_REPORT_CLIENT_ID;
     const Http a = request("POST", web() + "/login/oauth/access_token",
                              "client_id=" + id + "&device_code=" + device_code +
                                  "&grant_type=urn:ietf:params:oauth:grant-type:device_code",
@@ -151,7 +145,7 @@ Sent send_as_user(const Report& r, const std::string& token) {
     Json issue = Json::object();
     issue.set("title", r.title);
     issue.set("body", r.body);
-    const Http a = request("POST", api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues", issue.dump(),
+    const Http a = request("POST", api() + "/repos/" + kRepository + "/issues", issue.dump(),
                              "application/json", token);
     const auto j = Json::parse(a.text);
     if (!a.error.empty() || a.status != 201 || !j || (*j)["number"].as_number() <= 0) {
@@ -164,7 +158,7 @@ Sent send_as_user(const Report& r, const std::string& token) {
     for (const std::string& c : r.comments) { // (the logs; a failed one leaves the issue, said in the error)
         Json comment = Json::object();
         comment.set("body", c);
-        const Http ca = request("POST", api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues/" +
+        const Http ca = request("POST", api() + "/repos/" + kRepository + "/issues/" +
                                               std::to_string(s.number) + "/comments",
                                   comment.dump(), "application/json", token);
         if (!ca.error.empty() || ca.status != 201) s.error = "the issue was opened, but a log couldn't be added: " + answer_error(ca, "GitHub");
@@ -178,7 +172,7 @@ Issue fetch_issue(int number, const std::string& token) {
         issue.error = "GitHub reporting is disabled";
         return issue;
     }
-    const std::string base = api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues/" + std::to_string(number);
+    const std::string base = api() + "/repos/" + kRepository + "/issues/" + std::to_string(number);
     const Http a = request("GET", base, {}, {}, token);
     const auto j = Json::parse(a.text);
     if (!a.error.empty() || a.status != 200 || !j || !j->is_object()) {
@@ -206,19 +200,10 @@ Issue fetch_issue(int number, const std::string& token) {
     return issue;
 }
 
-Sent upload(const std::string& what, const std::string& body, const std::string& type, const std::string& version) {
-    if (g_cancel.load()) return {false, 0, {}, "stopped: the game is closing"};
-    if (!available()) return {false, 0, {}, "automatic reports are disabled"};
-    const std::string base = SPIKEOUT_REPORT_UPLOAD_URL;
-    Sent s;
-    // (256 KB a second at most: never filling a home line, a network game started meanwhile left room)
-    const Http a = request("POST", base + "/" + what + "?version=" + version, body, type, {}, 256 * 1024);
-    if (!a.error.empty()) s.error = "no connection to the report service (" + a.error + ")";
-    else if (a.status != 200) s.error = "the report service answered " + std::to_string(a.status) + (a.text.empty() ? "" : ": " + a.text.substr(0, 200));
-    else s.ok = true;
-    return s;
+Sent upload(const std::string&, const std::string&, const std::string&, const std::string&) {
+    return {false, 0, {}, "automatic reports are disabled"};
 }
 
-void cancel_uploads() { g_cancel = true; }
+void cancel_uploads() {}
 
 } // namespace net::report

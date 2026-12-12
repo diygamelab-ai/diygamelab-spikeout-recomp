@@ -6182,11 +6182,8 @@ int main(int argc, char** argv) {
         p.items.push_back(back_item());
         return p;
     };
-    // Report a problem (src/net/report.hpp, tools/player_report.hpp; the owner's design, 2026-11-09): a GitHub issue on
-    // the project's repository, the player's words and the computer's details in it, the logs in its comments. Logged in
-    // to GitHub from here: the player's own issue; else the lobby's bot opens it ("Reported by @name" if they gave
-    // one). Or the old way: a zip, attached by hand. Sending and logging in run on threads of their own; the menu is
-    // brought up to date when they say something (`changed`).
+    // The player's report is posted to the DIY Game Lab GitHub repository.
+    // Login, sending and viewing each run outside the window thread.
     struct ReportState {
         std::mutex lock;
         std::string words;              // what the player wrote
@@ -6201,7 +6198,7 @@ int main(int argc, char** argv) {
         std::atomic<bool> busy{false}, logging_in{false}, changed{false};
     };
     auto report_state = std::make_shared<ReportState>();
-    const std::string login_file = report_folder + "github-login.txt"; // (the login's GitHub name, then its token)
+    const std::string login_file = report_folder + "diygamelab-report-github-login.txt"; // (the login's GitHub name, then its token)
     if (std::FILE* f = net::report::can_log_in() ? tools::report::detail::open(login_file, "rb") : nullptr) {
         auto trimmed = [](std::string s) {
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
@@ -6263,8 +6260,8 @@ int main(int argc, char** argv) {
     auto login_page = [&] {
         ui::MenuPage p{"Log in to GitHub",
                        "On your phone: scan the code below, or go to the address, then type the code and say yes. GitHub's "
-                       "own page asks you: the game never sees your password, and may only open issues on this project's "
-                       "page, as you.",
+                       "own page asks you: the game never sees your password, and publishes issues as you on the "
+                       "DIY Game Lab repository.",
                        {}};
         {
             std::lock_guard guard(report_state->lock);
@@ -6421,7 +6418,9 @@ int main(int argc, char** argv) {
     std::function<ui::MenuPage()> report_page;
     report_page = [&] {
         ui::MenuPage p{"Report a problem",
-                       "Describe what happened and save a ZIP on this device. You can email it to support@diygamelab.com.",
+                       net::report::can_log_in()
+                           ? "Send your description and diagnostic text as a public issue on DIY Game Lab's GitHub, or save a local ZIP."
+                           : "Describe what happened and save a local ZIP. You can email it to support@diygamelab.com.",
                        {}};
         std::string login, status, sent_url, words;
         {
@@ -6474,7 +6473,7 @@ int main(int argc, char** argv) {
                 const std::string why = login.empty() ? "log in first" : "as @" + login + ": write what happened first";
                 p.items.push_back({"Send to GitHub", "", [why] { return why; }, {}, {}, true});
             } else {
-                p.items.push_back({"Send to GitHub", "Opens the report as your issue on the project's page: you get the answers there.",
+                p.items.push_back({"Send to GitHub", "Publishes your description and diagnostic text on DIY Game Lab's public GitHub Issues.",
                                    [st = report_state] {
                                        std::lock_guard guard(st->lock);
                                        return st->busy ? std::string("Sending...") : "as @" + st->login;
@@ -6745,7 +6744,7 @@ int main(int argc, char** argv) {
                                        running = false;
                                    }});
         p.items.push_back({"Report a problem",
-                           "Save a ZIP with your description, game logs, settings and computer details.",
+                           "Describe a problem, send it to DIY Game Lab's GitHub, or save a local ZIP.",
                            {}, {}, [&] { menu.push(report_page()); }});
         // (where everything is kept, said in the game itself (the owner, 2026-11-12): the data folder, opened in the
         // system's file manager)

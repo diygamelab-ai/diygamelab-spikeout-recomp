@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.45
+    VERSION 0.2.46
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -226,16 +226,11 @@ else()
     message(STATUS "No libcurl: the internet lobby is left out (LAN play only)")
 endif()
 
-# Online diagnostics are independent of the multiplayer lobby.
-option(SPIKEOUT_ONLINE_REPORTS "Build online diagnostics and GitHub issue reporting" OFF)
-if(SPIKEOUT_ONLINE_REPORTS AND SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
-    set(SPIKEOUT_REPORT_REPO "" CACHE STRING "The GitHub repository for player reports (owner/name)")
-    set(SPIKEOUT_GITHUB_CLIENT_ID "" CACHE STRING "The GitHub App client ID for player reports")
-    set(SPIKEOUT_REPORT_UPLOAD_URL "" CACHE STRING "The HTTPS base URL for automatic reports")
+# Public client ID of the DIY Game Lab GitHub App installed on the fork.
+set(SPIKEOUT_DIY_REPORT_CLIENT_ID "" CACHE STRING "Client ID of the DIY Game Lab issue reporting GitHub App")
+if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl AND SPIKEOUT_DIY_REPORT_CLIENT_ID)
     target_sources(m3net PRIVATE src/net/report.cpp)
-    target_compile_definitions(m3net PRIVATE SPIKEOUT_REPORT_REPO="${SPIKEOUT_REPORT_REPO}"
-                               SPIKEOUT_GITHUB_CLIENT_ID="${SPIKEOUT_GITHUB_CLIENT_ID}"
-                               SPIKEOUT_REPORT_UPLOAD_URL="${SPIKEOUT_REPORT_UPLOAD_URL}")
+    target_compile_definitions(m3net PRIVATE SPIKEOUT_DIY_REPORT_CLIENT_ID="${SPIKEOUT_DIY_REPORT_CLIENT_ID}")
 else()
     target_sources(m3net PRIVATE src/net/report_none.cpp)
 endif()

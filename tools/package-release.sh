@@ -136,10 +136,12 @@ To keep them next to the program instead, put an empty file called portable.txt
 beside it. Save states (F9) go in its saves folder, screenshots (F12) in its
 screenshots folder.
 
-Something wrong? Open Esc > Game > Report a problem, describe what happened and
-choose Save as a zip. The ZIP stays on your computer. Review it and send it to
-support@diygamelab.com if you want to share it. For network or speed problems, turn
-on Detailed logging there first, start the game again and reproduce the problem.
+Something wrong? Open Esc > Game > Report a problem. Describe what happened and
+choose Send to GitHub after signing in. Your description and diagnostic text
+will be public on DIY Game Lab's GitHub Issues:
+https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/issues
+Use Save as a zip to keep the full diagnostics on your computer. For network or
+speed problems, turn on Detailed logging first, restart and reproduce the problem.
 
 New versions: at start the game asks GitHub whether a newer one is out, and the menu
 says so (Esc > Game > Check for updates turns that off). Choose it there to install

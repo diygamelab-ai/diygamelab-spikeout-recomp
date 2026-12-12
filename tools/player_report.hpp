@@ -836,10 +836,8 @@ inline std::filesystem::path make_report(const std::string& folder, const std::s
     return detail::write_zip(zip, files) ? zip : fs::path();
 }
 
-// The same report as a GitHub issue (src/net/report.hpp; sent by the player, or by the lobby's bot): the player's
-// words, the version, the computer and its controllers, the newest crash's first lines in the issue; the logs, the
-// crash report and the settings in its comments, each its last kCommentLimit characters. Everything scrubbed as the
-// zip's. `about`: the version and what the window knows (its pads).
+// A public GitHub issue with the player's description, version, system information, and crash summary.
+// Text logs and the crash report go in comments. Settings and binary diagnostics stay in the local ZIP.
 inline net::report::Report github_report(const std::string& folder, const std::string& about, const std::string& words,
                                          const std::string& version) {
     namespace fs = std::filesystem;
@@ -856,9 +854,13 @@ inline net::report::Report github_report(const std::string& folder, const std::s
         return "(the start left out: too long for GitHub)\n" + text;
     };
     net::report::Report r;
-    std::string first = words.substr(0, words.find('\n'));
+    std::string first = detail::scrubbed(words.substr(0, words.find('\n')));
     while (!first.empty() && (first.back() == ' ' || first.back() == '\r')) first.pop_back();
-    if (first.size() > 70) first = first.substr(0, 67) + "...";
+    if (first.size() > 70) {
+        std::size_t cut = 67;
+        while ((static_cast<unsigned char>(first[cut]) & 0xC0) == 0x80) --cut;
+        first = first.substr(0, cut) + "...";
+    }
     std::string platform = os_name();
     platform = platform.substr(0, platform.find(" ("));
     r.title = (first.empty() ? std::string("A report from the game") : first) + " (" + version + ", " + platform + ")";
@@ -915,7 +917,6 @@ inline net::report::Report github_report(const std::string& folder, const std::s
     add(detail::log().name + " (this run)", detail::utf8(folder + detail::log().name));
     add("spikeout-prev.log (the run before)", detail::utf8(folder + "spikeout-prev.log"));
     if (!crash.empty()) add(crash.filename().string(), crash);
-    add("settings.ini", detail::utf8(folder + "settings.ini"));
     // (the earlier runs' too, while comments are left: a problem a few starts back, issue 16)
     for (int i = 2; i <= kOldLogs; ++i) add(old_log_name(i) + " (" + std::to_string(i) + " runs before)", detail::utf8(folder + old_log_name(i)));
     return r;

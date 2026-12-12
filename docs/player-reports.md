@@ -21,46 +21,34 @@ How a player tells us about a problem, and what the owner sets up once for it.
     opens this computer's browser only if chosen. GitHub's own page asks for the password (GitHub allows no other
     way); the game never sees it. Back to the report by itself once logged in.
   - **Send to GitHub**: chosen only logged in and with something written (else shown greyed: "log in first",
-    "write what happened first"). A public issue on tastyrepublic/spikeout-recomp as the player: their words, the
-    version, the computer and its controllers, the newest crash's first lines; the logs, the crash report and the
-    settings as comments (each its last 60,000 characters). Internet addresses and the user name (in folder paths)
-    are taken out; an `@` the player typed mentions nobody. A send that fails says why at the bottom.
+    "write what happened first"). A public issue on diygamelab-ai/diygamelab-spikeout-recomp as the player: their words, the
+    version, the computer and its controllers, the newest crash's first lines; the logs and text crash report as comments.
+    The game scrubs common IP address and user-folder patterns. The Settings file stays in the local ZIP.
+    A send that fails says why at the bottom.
   - **Save as a zip**: the same files, the words (what-happened.txt) and the minidump, in the data folder; a page of
     the game's own says its name and folder, **Copy its path**, and on a computer **Open its folder** (no window of
     the system's: the same on every device; a phone's or tablet's share sheet can come there later).
   - **Last report** (only once one was sent): its number; Enter: a page of the game's own (no browser): open or
     closed, its title, each answer (who, its first words; selected: up to 700 characters of it below), Refresh.
-  - **Log out of GitHub** (logged in): the login (github-login.txt in the data folder) forgotten.
+  - **Log out of GitHub** (logged in): the login (diygamelab-report-github-login.txt in the data folder) forgotten.
 
 Code: tools/player_report.hpp (log, crash reports, zip, the issue's text), src/net/report.{hpp,cpp} (logging in,
 sending), src/ui/menu.cpp (the text page, Menu::replace), tools/spikeout.cpp (the pages).
 
-## What the owner sets up once: a GitHub App (only for the login)
+## GitHub App setup
 
-1. GitHub > Settings > Developer settings > GitHub Apps > **New GitHub App** (https://github.com/settings/apps/new):
-   - Name: e.g. `Spikeout reports`. Homepage URL: https://github.com/tastyrepublic/spikeout-recomp
-   - Callback URL: empty. **Expire user authorization tokens: off** (a player's login stays). **Enable Device
-     Flow: on**. Webhook: **Active off**.
-   - Permissions > Repository permissions > **Issues: Read and write** (nothing else).
-   - Where can this GitHub App be installed: **Only on this account**. Create.
-2. Copy the **Client ID** (Iv23...: public, not a secret). No private key is needed.
-3. Install App (left menu) > your account > **Only select repositories: spikeout-recomp** (a player's login can
-   open issues only where the app is installed).
-4. The Client ID is in CMakeLists.txt as SPIKEOUT_GITHUB_CLIENT_ID's default (public, as the lobby's address is):
-   the owner's app "Spikeout reports", App ID 5678845, Client ID Iv23lix0ed2ATx6BOHJC (made 2026-11-09). Empty: the
-   game offers no login, a zip only.
+1. Enable Issues on `diygamelab-ai/diygamelab-spikeout-recomp`.
+2. Create a GitHub App under the `diygamelab-ai` GitHub account. Enable Device Flow and grant
+   repository Issues **Read and write**. Turn off the webhook if it is unused.
+3. Install the app on `diygamelab-spikeout-recomp` only.
+4. Configure CMake with `-DSPIKEOUT_DIY_REPORT_CLIENT_ID=<public client ID>`. The app ID
+   and client secret are unnecessary for device authorization. A build with an empty
+   client ID offers local ZIP export.
 
-The lobby is not involved.
-
-## Tests (no real GitHub)
-
-- The window against a fake GitHub (2026-11-09): `node fake-github.mjs` (port 8791: users, issues, comments, the
-  device flow, approving by itself on its second ask), then the window with `SPIKEOUT_GITHUB_CLIENT_ID=test-id
-  SPIKEOUT_GITHUB_WEB=http://127.0.0.1:8791 SPIKEOUT_GITHUB_API=http://127.0.0.1:8791`: logged in by the device flow,
-  the issue and its comments sent with the player's token; Save as a zip: the zip and the game's own page.
-  Env switches: SPIKEOUT_LOG=0 (no log file), SPIKEOUT_REPORT_REPO.
-- Measured (Windows, 3,600 frames each, twice): no log / log / log + detailed logging: CPU 25-27 / 24 / 24-25 s, every
-  second at full speed with detailed logging, every recording 60 of 60 hashes in gamerun.
+The game posts the issue and text comments as the GitHub user. Automatic uploads are
+disabled in the DIY Game Lab client. Test builds of the report transport can use a
+loopback fixture by compiling with `SPIKEOUT_REPORT_TESTING` and setting
+`SPIKEOUT_GITHUB_API` and `SPIKEOUT_GITHUB_WEB` to the fixture URL.
 
 ## Problems the game notices itself, and sending them (2026-11-11, branch claude/problem-reports)
 
