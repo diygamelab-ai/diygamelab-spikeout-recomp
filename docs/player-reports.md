@@ -39,7 +39,8 @@ sending), src/ui/menu.cpp (the text page, Menu::replace), tools/spikeout.cpp (th
 
 1. Enable Issues on `diygamelab-ai/diygamelab-spikeout-recomp`.
 2. Create a GitHub App under the `diygamelab-ai` GitHub account. Enable Device Flow and grant
-   repository Issues **Read and write**. Turn off the webhook if it is unused.
+   repository Issues **Read and write**. Make the registration public so players
+   outside the owner account can authorize it. Turn off the webhook if it is unused.
 3. Install the app on `diygamelab-spikeout-recomp` only.
 4. Configure CMake with `-DSPIKEOUT_DIY_REPORT_CLIENT_ID=<public client ID>`. The app ID
    and client secret are unnecessary for device authorization. A build with an empty
