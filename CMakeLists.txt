@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.43
+    VERSION 0.2.45
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -217,20 +217,27 @@ if(SPIKEOUT_LOBBY)
 endif()
 if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
     target_sources(m3net PRIVATE src/net/voice_service.cpp)
-    target_sources(m3net PRIVATE src/net/lobby.cpp src/net/update.cpp src/net/report.cpp)
+    target_sources(m3net PRIVATE src/net/lobby.cpp src/net/update.cpp)
     target_link_libraries(m3net PUBLIC CURL::libcurl)
     target_compile_definitions(m3net PUBLIC SPIKEOUT_LOBBY SPIKEOUT_LOBBY_URL="${SPIKEOUT_LOBBY_URL}"
                                SPIKEOUT_RELEASES_URL="${SPIKEOUT_RELEASES_URL}")
-    # Bug reports to GitHub (src/net/report.hpp): the repository's issues, opened by the player logged in to GitHub
-    # from the game: the project's GitHub App's client ID (public; empty: no login offered, a zip only).
-    set(SPIKEOUT_REPORT_REPO "tastyrepublic/spikeout-recomp" CACHE STRING "The GitHub repository the reports become issues on")
-    set(SPIKEOUT_GITHUB_CLIENT_ID "Iv23lix0ed2ATx6BOHJC" CACHE STRING "The project's GitHub App's client ID (public; the owner's app \"Spikeout reports\"; empty: no login)")
-    target_compile_definitions(m3net PUBLIC SPIKEOUT_REPORT_REPO="${SPIKEOUT_REPORT_REPO}"
-                               SPIKEOUT_GITHUB_CLIENT_ID="${SPIKEOUT_GITHUB_CLIENT_ID}")
 else()
-    target_sources(m3net PRIVATE src/net/voice_service_none.cpp)
-    target_sources(m3net PRIVATE src/net/lobby_none.cpp src/net/report_none.cpp)
+    target_sources(m3net PRIVATE src/net/voice_service_none.cpp src/net/lobby_none.cpp)
     message(STATUS "No libcurl: the internet lobby is left out (LAN play only)")
+endif()
+
+# Online diagnostics are independent of the multiplayer lobby.
+option(SPIKEOUT_ONLINE_REPORTS "Build online diagnostics and GitHub issue reporting" OFF)
+if(SPIKEOUT_ONLINE_REPORTS AND SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
+    set(SPIKEOUT_REPORT_REPO "" CACHE STRING "The GitHub repository for player reports (owner/name)")
+    set(SPIKEOUT_GITHUB_CLIENT_ID "" CACHE STRING "The GitHub App client ID for player reports")
+    set(SPIKEOUT_REPORT_UPLOAD_URL "" CACHE STRING "The HTTPS base URL for automatic reports")
+    target_sources(m3net PRIVATE src/net/report.cpp)
+    target_compile_definitions(m3net PRIVATE SPIKEOUT_REPORT_REPO="${SPIKEOUT_REPORT_REPO}"
+                               SPIKEOUT_GITHUB_CLIENT_ID="${SPIKEOUT_GITHUB_CLIENT_ID}"
+                               SPIKEOUT_REPORT_UPLOAD_URL="${SPIKEOUT_REPORT_UPLOAD_URL}")
+else()
+    target_sources(m3net PRIVATE src/net/report_none.cpp)
 endif()
 
 # The in-game update (src/net/install.hpp, docs/updating.md): a newer release downloaded, checked against the

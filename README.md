@@ -122,6 +122,9 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 ### 建置與授權
 
+
+如要回報問題，請到 **Esc > Game > Report a problem**，描述情況後選 **Save as a zip**。檔案會儲存在本機，檢查後可電郵至 `support@diygamelab.com`。
+
 [Mac 建置指引](docs/building-macos.md) · [Windows x64 建置及打包](docs/windows-release.md) · [原始項目與鳴謝](https://github.com/tastyrepublic/spikeout-recomp) · [GPL-3.0-only 許可證](LICENSE) · [參考資料](docs/REFERENCES.md)
 
 ## English
@@ -241,5 +244,8 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 3. Leave any online room before selecting **Install now**. After the download and verification finish, choose **Restart as version …**. To return to the previous version, open **Game → Go back to version …**.
 
 ### Building and licence
+
+
+To report a problem, open **Esc > Game > Report a problem**, describe what happened, and choose **Save as a zip**. Review the local file before emailing it to `support@diygamelab.com`.
 
 [Mac build guide](docs/building-macos.md) · [Windows x64 build and packaging guide](docs/windows-release.md) · [Upstream project and credits](https://github.com/tastyrepublic/spikeout-recomp) · [GPL-3.0-only licence](LICENSE) · [References](docs/REFERENCES.md)

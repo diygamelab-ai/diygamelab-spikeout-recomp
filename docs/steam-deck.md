@@ -7,7 +7,7 @@ need Proton.
 > **Nobody has tried this on a real Steam Deck yet.** The Linux download is built with Valve's own Steam Runtime SDK
 > (what Steam games for Linux are built with), so it should run, but these steps are written from how SteamOS
 > works, not from a Deck in hand. If something here is wrong or doesn't work, please tell us: Esc > Game > Report a
-> problem in the game, or [open an issue](https://github.com/tastyrepublic/spikeout-recomp/issues).
+> problem in the game, save a ZIP, then email DIY Game Lab at `support@diygamelab.com`.
 
 ## What you need
 
@@ -129,6 +129,5 @@ version translates the game again, once.
   off for it (step 5).
 - **The pad doesn't work:** see the Controls part above (a Gamepad layout in Steam).
 - **Anything else:** in the game, **menu > Game > Report a problem**. It collects the game's log and settings (never
-  the ROM files). Log in to GitHub there to send it directly, or save it as a zip and attach it to
-  [an issue](https://github.com/tastyrepublic/spikeout-recomp/issues). The log is also at
+  the ROM files). Save a ZIP, review it, and email it to `support@diygamelab.com`. The log is also at
   `~/.local/share/spikeout-recomp/Spikeout/spikeout.log`.

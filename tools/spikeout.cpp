@@ -3563,7 +3563,7 @@ int main(int argc, char** argv) {
     if (cli_sound >= 0) settings.sound_volume = cli_sound;
     if (cli_music >= 0) settings.music_volume = cli_music;
     const bool test_run = max_frames != 0; // (writes no settings)
-    const bool report_test = std::getenv("SPIKEOUT_TEST_REPORTS") != nullptr; // (tests: reports sent in a --frames run too)
+    const bool report_test = net::report::available() && std::getenv("SPIKEOUT_TEST_REPORTS") != nullptr; // (tests: reports sent in a --frames run too)
 
     start_step("making the window");
     if (test_start_hang > 0) std::this_thread::sleep_for(std::chrono::seconds(test_start_hang));
@@ -4937,7 +4937,6 @@ int main(int argc, char** argv) {
             netgame->listed_taken = taken;
             net::Json m = net::Json::object();
             m.set("t", "update"), m.set("taken", static_cast<int>(taken)), m.set("started", true);
-            tools::diy_room_metadata(m,netgame->session());
             netgame->lobby.send(m);
         }
     };
@@ -5206,7 +5205,8 @@ int main(int argc, char** argv) {
         if (netgame->running) tools::history::History::get().game_ended(why);
         watchdog.arm(false); // (the boards stopped and set up again below: no frames meanwhile)
         netgame->play->on_problem(nullptr);
-        if (netgame->running && settings.send_reports >= 1 && (!test_run || report_test)) keep_game_reports();
+        if (netgame->running && net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
+            keep_game_reports();
         if (!netgame->session().removed_by_host()) parting();
         netgame->session().leave();
         net::events::record_to(""); // (the game's timeline file finished: NAME.events beside its recording)
@@ -5233,7 +5233,7 @@ int main(int argc, char** argv) {
                 std::lock_guard guard(shared.recordings_lock);
                 recordings = std::exchange(shared.game_recordings, {});
             }
-            if (settings.send_reports >= 1 && (!test_run || report_test))
+            if (net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
                 for (const std::string& r : recordings) tools::problems::keep_inputs(report_folder, r);
         }
         net_game_on = false;
@@ -6202,7 +6202,7 @@ int main(int argc, char** argv) {
     };
     auto report_state = std::make_shared<ReportState>();
     const std::string login_file = report_folder + "github-login.txt"; // (the login's GitHub name, then its token)
-    if (std::FILE* f = tools::report::detail::open(login_file, "rb")) {
+    if (std::FILE* f = net::report::can_log_in() ? tools::report::detail::open(login_file, "rb") : nullptr) {
         auto trimmed = [](std::string s) {
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
             return s;
@@ -6226,8 +6226,7 @@ int main(int argc, char** argv) {
     // name and folder; the path can be copied, and on a computer the folder opened.
     auto saved_page = [&](const std::filesystem::path& zip) {
         ui::MenuPage p{"Report saved",
-                       "Attach the zip to a bug report on the project's GitHub page (Issues > New issue), and say what "
-                       "happened. Your last network game's recording, if any, is in it locked: only the project's owner can open it.",
+                       "Review the ZIP first, then email it to support@diygamelab.com if you want to share it.",
                        {}};
         const std::string name = path_utf8(zip.filename()), folder = path_utf8(zip.parent_path());
         p.items.push_back({"File", "", [name] { return name; }, {}, {}, true});
@@ -6422,8 +6421,7 @@ int main(int argc, char** argv) {
     std::function<ui::MenuPage()> report_page;
     report_page = [&] {
         ui::MenuPage p{"Report a problem",
-                       "Logged in to GitHub, the report becomes a public issue on the project's page (internet addresses, "
-                       "your user name and game files left out). Or save it as a zip and attach it yourself.",
+                       "Describe what happened and save a ZIP on this device. You can email it to support@diygamelab.com.",
                        {}};
         std::string login, status, sent_url, words;
         {
@@ -6466,7 +6464,7 @@ int main(int argc, char** argv) {
                                settings.detailed_log = !settings.detailed_log;
                                changed();
                            }});
-        if (net::report::available() && net::report::can_log_in()) {
+        if (net::report::can_log_in()) {
             if (login.empty())
                 p.items.push_back({"Log in to GitHub", "To send the report from here (a GitHub account, free).", {}, {},
                                    [&] { menu.push(login_page()); }});
@@ -6511,7 +6509,7 @@ int main(int argc, char** argv) {
                                    }});
             }
         }
-        p.items.push_back({"Save as a zip", "The same files, and a crash's full record, in one zip in the game's data folder.",
+        p.items.push_back({"Save as a zip", "Save logs, settings and any crash reports in the game's data folder.",
                            {}, {}, [&] { save_report_zip(); }});
         if (!sent_url.empty()) // (only once one was sent)
             p.items.push_back({"Last report", "Enter: it and its answers, as GitHub has them now.", [status] { return status; }, {},
@@ -6747,8 +6745,7 @@ int main(int argc, char** argv) {
                                        running = false;
                                    }});
         p.items.push_back({"Report a problem",
-                           "A bug report: what happened, the game's log and settings, this computer's details. Sent to the "
-                           "project's GitHub page, or saved as a zip.",
+                           "Save a ZIP with your description, game logs, settings and computer details.",
                            {}, {}, [&] { menu.push(report_page()); }});
         // (where everything is kept, said in the game itself (the owner, 2026-11-12): the data folder, opened in the
         // system's file manager)
@@ -8651,7 +8648,7 @@ int main(int argc, char** argv) {
                 settings_changed = false;
                 // (each player's pad set by hand: its layout kept to send, once per new choice, if the player said yes;
                 // sent with the reports at the next start or network game's end: pad_layout_json)
-                if (settings.send_reports >= 1)
+                if (net::report::available() && settings.send_reports >= 1)
                     for (std::size_t p = 0; p < 2; ++p)
                         for (SDL_Gamepad* pad : gamepads)
                             if (tools::pads::guid_text(SDL_GetJoystickGUID(SDL_GetGamepadJoystick(pad))) == settings.pads[p])
@@ -9375,7 +9372,6 @@ int main(int argc, char** argv) {
                     net::Json m = net::Json::object();
                     m.set("t", "update"), m.set("taken", static_cast<int>(taken)), m.set("started", netgame->running);
                     m.set("stage", stage), m.set("area", area), m.set("difficulty", difficulty);
-                    tools::diy_room_metadata(m,netgame->session());
                     netgame->lobby.send(m);
                 }
             }
@@ -10275,7 +10271,8 @@ int main(int argc, char** argv) {
     // Tests sending at the end, SPIKEOUT_TEST_REPORTS: let finish)
     if (!report_test) net::report::cancel_uploads();
     // (closed in a network game: its numbers and inputs kept to send at the next start, if the player said yes)
-    const bool keep_reports = netgame && netgame->running && settings.send_reports >= 1 && (!test_run || report_test);
+    const bool keep_reports = netgame && netgame->running && net::report::available() && settings.send_reports >= 1 &&
+                              (!test_run || report_test);
     if (netgame && netgame->running) tools::history::History::get().game_ended("closed the game");
     if (keep_reports) keep_game_reports();
     shared.live.stop();

@@ -10,17 +10,6 @@
 
 namespace net::report {
 
-#ifdef SPIKEOUT_GITHUB_CLIENT_ID
-constexpr const char* kClientId = SPIKEOUT_GITHUB_CLIENT_ID; // (the GitHub App's: public, no secret with the device flow)
-#else
-constexpr const char* kClientId = "";
-#endif
-#ifdef SPIKEOUT_REPORT_REPO
-constexpr const char* kRepo = SPIKEOUT_REPORT_REPO; // owner/name
-#else
-constexpr const char* kRepo = "tastyrepublic/spikeout-recomp";
-#endif
-
 struct Report {
     std::string title, body;           // the issue (Markdown)
     std::vector<std::string> comments; // the logs, each a comment (GitHub takes 65,536 characters a comment)
@@ -35,7 +24,7 @@ struct Sent {
     std::string error; // why not, in plain words
 };
 
-bool available(); // built with libcurl (the internet)
+bool available(); // automatic reports have an explicit upload endpoint
 bool can_log_in(); // a GitHub App's client ID built in
 
 // GitHub's device flow: the code the player types on the page given, then asked for every `interval` seconds until
@@ -68,9 +57,7 @@ struct Issue {
 };
 Issue fetch_issue(int number, const std::string& token);
 
-// Sent to the project's lobby by the game itself, when the player allows it (tools/problem_report.hpp, part 2): `what`
-// "stats" (a game's numbers, JSON) or "problem" (a problem bundle, locked to the owner's key). The lobby's address is the
-// build's (SPIKEOUT_LOBBY_URL, its https form; SPIKEOUT_UPLOAD_URL for tests). Blocks: a thread of its own.
+// Sends diagnostics to the configured report endpoint when the player allows it.
 Sent upload(const std::string& what, const std::string& body, const std::string& type, const std::string& version);
 // Any upload going on stops at once (the window closing: it never waits for one), and none starts after.
 void cancel_uploads();

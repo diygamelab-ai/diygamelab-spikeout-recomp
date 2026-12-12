@@ -2,10 +2,10 @@
 #include "net/report.hpp"
 #include "net/ca_file.hpp"
 #include "net/json.hpp"
-#include "net/lobby.hpp" // (kLobbyUrl: uploads go to the lobby)
 
 #include <atomic>
 #include <cstdlib>
+#include <string_view>
 #include <curl/curl.h>
 
 namespace net::report {
@@ -85,12 +85,13 @@ std::string answer_error(const Http& a, const char* who) {
 
 } // namespace
 
-bool available() { return true; }
-bool can_log_in() { return kClientId[0] != '\0' || std::getenv("SPIKEOUT_GITHUB_CLIENT_ID"); }
+bool available() { return std::string_view(SPIKEOUT_REPORT_UPLOAD_URL).starts_with("https://"); }
+bool can_log_in() { return SPIKEOUT_GITHUB_CLIENT_ID[0] != '\0' && SPIKEOUT_REPORT_REPO[0] != '\0'; }
 
 DeviceCode login_start() {
+    if (!can_log_in()) return {{}, {}, {}, "GitHub reporting is disabled"};
     DeviceCode d;
-    const std::string id = env_or("SPIKEOUT_GITHUB_CLIENT_ID", kClientId);
+    const std::string id = SPIKEOUT_GITHUB_CLIENT_ID;
     const Http a = request("POST", web() + "/login/device/code", "client_id=" + id, "application/x-www-form-urlencoded", {});
     const auto j = Json::parse(a.text);
     if (a.error.empty() && a.status == 200 && j && !(*j)["device_code"].as_string().empty()) {
@@ -106,8 +107,9 @@ DeviceCode login_start() {
 }
 
 Poll login_poll(const std::string& device_code) {
+    if (!can_log_in()) return {};
     Poll p;
-    const std::string id = env_or("SPIKEOUT_GITHUB_CLIENT_ID", kClientId);
+    const std::string id = SPIKEOUT_GITHUB_CLIENT_ID;
     const Http a = request("POST", web() + "/login/oauth/access_token",
                              "client_id=" + id + "&device_code=" + device_code +
                                  "&grant_type=urn:ietf:params:oauth:grant-type:device_code",
@@ -132,6 +134,10 @@ Poll login_poll(const std::string& device_code) {
 }
 
 std::string login_name(const std::string& token, std::string* error) {
+    if (!can_log_in()) {
+        if (error) *error = "GitHub reporting is disabled";
+        return {};
+    }
     const Http a = request("GET", api() + "/user", {}, {}, token);
     const auto j = Json::parse(a.text);
     if (a.error.empty() && a.status == 200 && j) return (*j)["login"].as_string();
@@ -140,11 +146,12 @@ std::string login_name(const std::string& token, std::string* error) {
 }
 
 Sent send_as_user(const Report& r, const std::string& token) {
+    if (!can_log_in()) return {false, 0, {}, "GitHub reporting is disabled"};
     Sent s;
     Json issue = Json::object();
     issue.set("title", r.title);
     issue.set("body", r.body);
-    const Http a = request("POST", api() + "/repos/" + env_or("SPIKEOUT_REPORT_REPO", kRepo) + "/issues", issue.dump(),
+    const Http a = request("POST", api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues", issue.dump(),
                              "application/json", token);
     const auto j = Json::parse(a.text);
     if (!a.error.empty() || a.status != 201 || !j || (*j)["number"].as_number() <= 0) {
@@ -157,7 +164,7 @@ Sent send_as_user(const Report& r, const std::string& token) {
     for (const std::string& c : r.comments) { // (the logs; a failed one leaves the issue, said in the error)
         Json comment = Json::object();
         comment.set("body", c);
-        const Http ca = request("POST", api() + "/repos/" + env_or("SPIKEOUT_REPORT_REPO", kRepo) + "/issues/" +
+        const Http ca = request("POST", api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues/" +
                                               std::to_string(s.number) + "/comments",
                                   comment.dump(), "application/json", token);
         if (!ca.error.empty() || ca.status != 201) s.error = "the issue was opened, but a log couldn't be added: " + answer_error(ca, "GitHub");
@@ -167,7 +174,11 @@ Sent send_as_user(const Report& r, const std::string& token) {
 
 Issue fetch_issue(int number, const std::string& token) {
     Issue issue;
-    const std::string base = api() + "/repos/" + env_or("SPIKEOUT_REPORT_REPO", kRepo) + "/issues/" + std::to_string(number);
+    if (!can_log_in()) {
+        issue.error = "GitHub reporting is disabled";
+        return issue;
+    }
+    const std::string base = api() + "/repos/" + SPIKEOUT_REPORT_REPO + "/issues/" + std::to_string(number);
     const Http a = request("GET", base, {}, {}, token);
     const auto j = Json::parse(a.text);
     if (!a.error.empty() || a.status != 200 || !j || !j->is_object()) {
@@ -197,19 +208,13 @@ Issue fetch_issue(int number, const std::string& token) {
 
 Sent upload(const std::string& what, const std::string& body, const std::string& type, const std::string& version) {
     if (g_cancel.load()) return {false, 0, {}, "stopped: the game is closing"};
-    // (the lobby's address, wss://HOST/v1/lobby, as https://HOST/v1/WHAT)
-    std::string base = env_or("SPIKEOUT_UPLOAD_URL", "");
-    if (base.empty()) {
-        base = kLobbyUrl;
-        if (base.rfind("wss://", 0) == 0) base = "https://" + base.substr(6);
-        else if (base.rfind("ws://", 0) == 0) base = "http://" + base.substr(5);
-        if (const auto at = base.rfind("/lobby"); at != std::string::npos) base.erase(at);
-    }
+    if (!available()) return {false, 0, {}, "automatic reports are disabled"};
+    const std::string base = SPIKEOUT_REPORT_UPLOAD_URL;
     Sent s;
     // (256 KB a second at most: never filling a home line, a network game started meanwhile left room)
     const Http a = request("POST", base + "/" + what + "?version=" + version, body, type, {}, 256 * 1024);
-    if (!a.error.empty()) s.error = "no connection to the lobby (" + a.error + ")";
-    else if (a.status != 200) s.error = "the lobby answered " + std::to_string(a.status) + (a.text.empty() ? "" : ": " + a.text.substr(0, 200));
+    if (!a.error.empty()) s.error = "no connection to the report service (" + a.error + ")";
+    else if (a.status != 200) s.error = "the report service answered " + std::to_string(a.status) + (a.text.empty() ? "" : ": " + a.text.substr(0, 200));
     else s.ok = true;
     return s;
 }

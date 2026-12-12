@@ -136,15 +136,10 @@ To keep them next to the program instead, put an empty file called portable.txt
 beside it. Save states (F9) go in its saves folder, screenshots (F12) in its
 screenshots folder.
 
-Something wrong? Esc > Game > Report a problem: write what happened, then log in to
-GitHub (a code and a QR code for your phone; GitHub's own page asks your password)
-and send it as an issue on the project's page, where you see the answers (also in
-the game: Last report). Or save it as a zip and attach it to a new issue yourself:
-https://github.com/tastyrepublic/spikeout-recomp/issues
-A report holds the game's log, the settings, your computer's details and any crash
-report (no game files; internet addresses and your user name taken out). For network
-or speed problems, turn on Detailed logging there first, start the game again and
-make the problem happen.
+Something wrong? Open Esc > Game > Report a problem, describe what happened and
+choose Save as a zip. The ZIP stays on your computer. Review it and send it to
+support@diygamelab.com if you want to share it. For network or speed problems, turn
+on Detailed logging there first, start the game again and reproduce the problem.
 
 New versions: at start the game asks GitHub whether a newer one is out, and the menu
 says so (Esc > Game > Check for updates turns that off). Choose it there to install
@@ -185,7 +180,7 @@ EOF
         echo "your file manager doesn't."
         echo "The icon is spikeout.png (for Steam's artwork, as a non-Steam game). ./add-to-menu.sh adds"
         echo "Spikeout to your desktop's applications menu, with the icon (again if you move the folder)."
-        echo "The Steam Deck, step by step: https://github.com/tastyrepublic/spikeout-recomp/blob/main/docs/steam-deck.md" ;;
+        echo "The Steam Deck, step by step: https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/blob/main/docs/steam-deck.md" ;;
     macos-*)
         echo
         [ "$platform" = macos-arm64 ] && kind="Apple silicon: M1 and later" || kind="Intel processors"

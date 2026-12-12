@@ -1084,16 +1084,6 @@ inline void find_addresses(net::LobbyClient& lobby, net::Session& session, bool 
                  (session.relay_address() ? ", relay " + session.relay_address()->str() : ""));
 }
 
-// Optional display metadata only; the original lobby can ignore these fields.
-inline void diy_room_metadata(net::Json& m, const net::Session& session) {
-    if(!session.diy_version().empty()){
-        m.set("diyVersion",session.diy_version());m.set("voiceOnly",session.voice_only());
-        auto roster=net::Json::array();for(const auto& player:session.room_players()){
-            auto row=net::Json::object();row.set("seat",player.seat);row.set("name",player.name);row.set("diyVersion",player.diy_version);roster.push(std::move(row));
-        }m.set("roster",roster);
-    }
-}
-
 // Offers the session's game on the lobby (public: in its list; either way
 // by the code returned). `takeover`: the code of the room this machine hosts
 // now (its host left the game in progress): the lobby lists it under that
@@ -1105,7 +1095,6 @@ inline std::optional<std::string> lobby_offer(net::LobbyClient& lobby, net::Sess
     m.set("session", hex64(session.session_id())), m.set("port", static_cast<int>(session.port()));
     m.set("candidates", address_list(session.candidates()));
     if (!takeover.empty()) m.set("takeover", takeover);
-    diy_room_metadata(m,session);
     lobby.send(m);
     const auto hosted = lobby.wait_for("hosted", 10000);
     if (!hosted || (*hosted)["t"].as_string() != "hosted") return std::nullopt;
