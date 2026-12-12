@@ -1670,6 +1670,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
+            m3::games::paint_mikhail_labels(c, live_pixels, kWidth);
             const auto fighter = live_fighter(bus);
             if (preview_picture && fighter != tools::LiveFighter::none) {
                 std::vector<uint8_t> preview{static_cast<uint8_t>(fighter), live_controls.bits, live_controls.released};
