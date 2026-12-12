@@ -215,6 +215,23 @@ public:
     // hook(pc) at the start of each such block, after its tick, before its
     // instructions. They read the guest's state and never change it, so the
     // game runs the same with or without them.
+    struct MikhailControls {
+        uint8_t tick = 0, held = 0, charge = 0, beat_buffer = 0, combo = 0, combo_age = 0;
+        uint8_t charge_move = 0, sword_retry = 0;
+        bool hit = false;
+        bool sword_button = false, sword_sheathed = false;
+        uint16_t parked_sword = 0;
+        uint32_t parked_sword_flags = 0;
+    };
+    std::array<MikhailControls, 4> mikhail_controls{};
+    bool mikhail_enabled = false, mikhail_linked = false;
+    bool mikhail_cursor = false;
+    uint8_t mikhail_fighters = 0;
+    // Presentation cache derived from the loaded ROM, outside save/rollback state.
+    std::array<std::vector<uint32_t>, 4> mikhail_portraits;
+    // Positions drawn by the native HUD on this cabinet, keyed by fighter seat.
+    std::array<uint16_t, 4> mikhail_teammate_name_tiles{};
+
     using Hook = void (*)(Context& c, uint32_t pc, void* user);
     void set_hook(Hook fn, void* user) {
         hook_ = fn;

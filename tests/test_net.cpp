@@ -2,6 +2,7 @@
 
 #include "net/direct.hpp"
 #include "net/digest.hpp"
+#include "net/room_access.hpp"
 #include "net/session.hpp"
 #include "net/stun.hpp"
 #include "net/update.hpp"
@@ -721,4 +722,41 @@ TEST_CASE("Arcade Link: independent room voice shares credentials and carries au
     CHECK(cabinet_packet == reply);
     guest.leave();
     CHECK(wait([&] { return !host.view().ended.empty(); }));
+}
+
+TEST_CASE("net rooms: DIY editions must match fighter rules before joining") {
+    const auto wait_for = [](auto ready) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < until) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    constexpr uint64_t arcade_rules = 42, extra_fighter_rules = 43;
+    Session host({}, extra_fighter_rules), old_guest({}, arcade_rules), guest({}, arcade_rules);
+    host.set_diy_version("0.1.58");
+    old_guest.set_diy_version("0.2.43");
+    guest.set_diy_version("0.1.58");
+    CHECK(host.host("Host", 2, true));
+    CHECK(!host.set_build_before_join(arcade_rules));
+
+    GameInfo room;
+    room.session = host.session_id();
+    room.host = {0x7F000001u, host.port()};
+    room.seats = 2;
+    room.build = extra_fighter_rules;
+    CHECK(!old_guest.join(room, "Older DIY"));
+    room.build = arcade_rules; // An older client's own build sent directly to the host.
+    CHECK(old_guest.join(room, "Older DIY"));
+    CHECK(wait_for([&] { return old_guest.join_refusal() == kDiyRulesUpdate; }));
+    CHECK(!old_guest.greeted());
+
+    CHECK(guest.listen());
+    CHECK(guest.set_build_before_join(extra_fighter_rules));
+    room.build = extra_fighter_rules;
+    CHECK(guest.join(room, "Compatible DIY"));
+    CHECK(wait_for([&] { return guest.greeted(); }));
+    CHECK(host.voice_only());
+    CHECK(!guest.set_build_before_join(arcade_rules));
 }

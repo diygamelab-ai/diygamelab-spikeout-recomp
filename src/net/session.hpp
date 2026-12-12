@@ -192,6 +192,7 @@ public:
 
     // Offer a game of `seats` cabinets (2-4) as `name`; the host is seat 0.
     bool host(const std::string& name, uint8_t seats, bool voice_only = false);
+    bool set_build_before_join(uint64_t build);
     void set_diy_version(const std::string& version, bool voice_capable = true);
     std::string diy_version() const;
     bool voice_only() const;

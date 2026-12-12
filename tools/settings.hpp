@@ -27,12 +27,12 @@
 namespace tools {
 
 // What a player's keys and pad buttons do, in the I/O board's terms.
-enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Count };
+enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Sword, Count };
 constexpr std::size_t kActions = static_cast<std::size_t>(Action::Count);
 constexpr std::array<const char*, kActions> kActionNames = {"Coin", "Start", "Up", "Down", "Left",
-                                                            "Right", "Beat", "Charge", "Jump", "Shift"};
+                                                            "Right", "Beat", "Charge", "Jump", "Shift", "Sheathe / Draw sword"};
 constexpr std::array<const char*, kActions> kActionKeys = {"coin", "start", "up", "down", "left",
-                                                           "right", "beat", "charge", "jump", "shift"};
+                                                           "right", "beat", "charge", "jump", "shift", "sword"};
 
 // The window's own keys (not the arcade's), the same for every player: a key each and a pad button each (issue 44).
 // The menu's are Esc (always: never lost) and Settings::pad_menu_button.
@@ -58,7 +58,8 @@ constexpr std::array<int, kActions> kDefaultPad = {
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_UP),   pad_button(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_LEFT), pad_button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
     pad_button(SDL_GAMEPAD_BUTTON_SOUTH),     pad_button(SDL_GAMEPAD_BUTTON_WEST),
-    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH)};
+    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH),
+    pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)};
 constexpr bool valid_pad_input(int code) {
     return (code >= 0 && code <= SDL_GAMEPAD_BUTTON_COUNT) || (code >= kPadAxis && code < kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2);
 }

@@ -319,19 +319,19 @@ struct Screen {
     std::vector<uint32_t> frame = std::vector<uint32_t>(kWidth * kHeight, 0xFF000000u); // last finished frame
     uint64_t frame_number = 0;
     std::string stopped; // why the game stopped, once it has
-    // Inputs, active low, as the I/O board shows them: the three bytes in one word, written and read whole (the window's
+    // Inputs, active low, as the I/O board shows them: the four bytes in one word, written and read whole (the window's
     // thread reads the keys and pads, the game's thread takes them at its frame's start: one moment's buttons, never
     // half of one read and half of the next; issue 7).
     struct InputBytes {
-        uint8_t bank0 = 0xFF, bank1 = 0xFF, controls = 0xFF;
+        uint8_t bank0 = 0xFF, bank1 = 0xFF, controls = 0xFF, controls2 = 0xFF;
     };
-    std::atomic<uint32_t> input_word{0xFFFFFFu};
+    std::atomic<uint32_t> input_word{0xFFFFFFFFu};
     void set_input(const InputBytes& b) {
-        input_word.store(uint32_t{b.bank0} | uint32_t{b.bank1} << 8 | uint32_t{b.controls} << 16, std::memory_order_release);
+        input_word.store(uint32_t{b.bank0} | uint32_t{b.bank1} << 8 | uint32_t{b.controls} << 16 | uint32_t{b.controls2} << 24, std::memory_order_release);
     }
     InputBytes input() const {
         const uint32_t w = input_word.load(std::memory_order_acquire);
-        return {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16)};
+        return {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 24)};
     }
     // The board's memory that a cabinet keeps switched off: the settings
     // EEPROM (64 words) and the backup RAM (rankings). The game takes them as
@@ -397,6 +397,7 @@ struct Shared {
     std::jthread save_writer;
     bool net_save_key = false; // --net-save-key: F9 in network play saves every cabinet (spikeout-net-<frame>.state), for gamerun
     bool real_netboard = true;
+    bool room_mikhail = false;
     bool old_link = false; // --net-old-link: the link before the ring model (docs/fidelity.md)
     bool fog_over_nothing = false; // --fog-over-nothing: scroll fog with no 3D too, as Supermodel (docs/fidelity.md)
     std::atomic<bool> quads{false}; // draw quads whole
@@ -586,7 +587,7 @@ struct InputBit {
     bool bank0;
     int bit;
 };
-constexpr std::array<InputBit, tools::kActions> kActionBits = {{
+constexpr std::array<InputBit, static_cast<std::size_t>(tools::Action::Sword)> kActionBits = {{
     {true, 0}, {true, 4}, {false, 5}, {false, 4}, {false, 7}, {false, 6}, {false, 0}, {false, 1}, {false, 3}, {false, 2},
 }};
 
@@ -811,12 +812,15 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
     std::array<Bytes, kMaxBoards> bytes{};
     auto apply = [&](Bytes& s, std::size_t player) {
         const auto held = pad_actions(pads[player], settings.pad_buttons[player]);
-        for (std::size_t a = 0; a < tools::kActions; ++a) {
+        for (std::size_t a = 0; a < kActionBits.size(); ++a) {
             const int key = settings.keys[player][a];
             if (!(held[a] || (key > 0 && k[key]))) continue;
             if (kActionBits[a].bank0) s.bank0 = static_cast<uint8_t>(s.bank0 & ~(1u << kActionBits[a].bit));
             else s.controls = static_cast<uint8_t>(s.controls & ~(1u << kActionBits[a].bit));
         }
+        constexpr auto sword = static_cast<std::size_t>(tools::Action::Sword);
+        const int key = settings.keys[player][sword];
+        if (held[sword] || (key > 0 && k[key])) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
     };
     if (!pairing_pending && shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
     Bytes& p1 = bytes[focus];
@@ -1052,6 +1056,7 @@ struct TestPress {
     bool bank0 = false; // (else the controls byte)
     int bit = 0;
     uint64_t frame = 0, frames = 6;
+    bool sword = false;
 };
 std::vector<TestPress> parse_test_presses(const char* list) {
     static const struct {
@@ -1060,7 +1065,7 @@ std::vector<TestPress> parse_test_presses(const char* list) {
         int bit;
     } kButtons[] = {{"coin", true, 0},   {"start", true, 4},  {"beat", false, 0}, {"charge", false, 1},
                     {"shift", false, 2}, {"jump", false, 3},  {"down", false, 4}, {"up", false, 5},
-                    {"right", false, 6}, {"left", false, 7}};
+                    {"right", false, 6}, {"left", false, 7}, {"sword", false, 0}};
     std::vector<TestPress> out;
     if (!list) return out;
     const std::string text = list;
@@ -1075,6 +1080,7 @@ std::vector<TestPress> parse_test_presses(const char* list) {
         const auto button = std::find_if(std::begin(kButtons), std::end(kButtons), [&](const auto& b) { return name == b.name; });
         if (button == std::end(kButtons)) continue;
         p.bank0 = button->bank0, p.bit = button->bit;
+        p.sword = name == "sword";
         char* end = nullptr;
         p.frame = std::strtoull(one.c_str() + sign + 1, &end, 0);
         if (end && *end == ':') p.frames = std::strtoull(end + 1, nullptr, 0);
@@ -1158,6 +1164,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     const std::vector<recomp::FunctionEntry> blocks = tools::game_blocks();
     c.set_blocks(blocks);
     m3::games::install_spikeout_hooks(c);
+    c.mikhail_enabled = (!networked && !shared.direct) || shared.room_mikhail;
+    c.mikhail_linked = linked;
     recomp::FrameTiming timing;
     c.set_scheduler(&timing);
     const bool track_damage = networked && !shared.spectating && index == shown;
@@ -1505,7 +1513,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                            gpu_frame.top_wide, true, drawn ? tilegen.top_own() : std::span<const uint32_t>(),
                            drawn ? tilegen.top_real() : std::span<const uint8_t>());
             if (drawn) m3::WideLayer::put_hud(gpu_frame.top_wide, tilegen.hud()); // (Widescreen HUD)
+            m3::games::paint_mikhail_labels(c, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
+                                           gpu_frame.extend, drawn ? tilegen.hud_shift() : 0);
         }
+        m3::games::paint_mikhail_labels(c, gpu_frame.top, m3::TilegenRenderer::kWidth);
         tilegen.set_extend(gpu_frame.extend);
         tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
         {
@@ -1712,6 +1723,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 real3d.render(bus.real3d());
             }
             tilegen.composite(screen, real3d.image());
+            m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth);
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)
             if (early_inputs) pace(); else paced_after = true;
@@ -2135,7 +2147,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             }
             if (index == shown) {
                 const Screen::InputBytes now = out.input();
-                tools::InputTable::Inputs in{now.bank0, now.bank1, now.controls, 0xFF};
+                tools::InputTable::Inputs in{now.bank0, now.bank1, now.controls, c.mikhail_enabled ? now.controls2 : uint8_t{0xFF}};
                 // Tests: SPIKEOUT_TEST_PRESS=NAME@FRAME[:N],... (gamerun --press's names) holds this player's
                 // NAME for N frames (6) from FRAME instead of the keys and pads: a run gamerun can repeat.
                 // (tests: SPIKEOUT_TEST_BOT=SEED[@FROM], this window played by a bot instead: tools/bot_presses.hpp)
@@ -2154,10 +2166,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     return presses;
                 }();
                 if (!test_presses.empty()) {
-                    in.bank0 = in.controls = 0xFF;
+                    in.bank0 = in.controls = in.controls2 = 0xFF;
                     for (const TestPress& p : test_presses)
                         if (frame >= p.frame && frame < p.frame + p.frames)
-                            (p.bank0 ? in.bank0 : in.controls) &= static_cast<uint8_t>(~(1u << p.bit));
+                            (p.sword ? in.controls2 : p.bank0 ? in.bank0 : in.controls) &= static_cast<uint8_t>(~(1u << p.bit));
                 }
                 if (shared.input_delay && !inputs_started) shared.netplay->local(index, frame, {});
                 inputs_started = true;
@@ -2259,6 +2271,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             bus.inputs.bank0 = now.bank0;
             bus.inputs.bank1 = now.bank1;
             bus.inputs.controls = now.controls;
+            bus.inputs.controls2 = c.mikhail_enabled ? now.controls2 : uint8_t{0xFF};
         }
         if (index == 0 && !networked && shared.save_request.exchange(false))
             c.request_snapshot([&](uint32_t) {
@@ -3099,6 +3112,7 @@ struct NetGame : RoomVoice {
     std::unique_ptr<tools::NetPlay> play;
     net::LobbyClient lobby;
     std::thread worker;
+    std::atomic<bool> mikhail{false};
     bool host = false, internet = false, running = false;
     bool spectator = false; // (watching it: Session::watch)
     std::size_t listed_taken = 1; // (the host, on the internet: the players the lobby last heard of)
@@ -3276,6 +3290,7 @@ int main(int argc, char** argv) {
     const char* dir = nullptr;
     uint32_t instance_id = 0;
     bool auto_instance = false;
+    bool cli_mikhail = false;
     std::string record_path, load_state;
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
@@ -3307,6 +3322,7 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--mikhail") cli_mikhail = true;
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
@@ -4170,7 +4186,7 @@ int main(int argc, char** argv) {
         shared.auto_board = std::make_unique<tools::net_frame::AutoBoard>(); // (Auto: measured anew, this start)
         shared.one_board_parts = {}, shared.one_board_wanted = false, shared.one_board_back = false, shared.one_board_frame = ~0ull;
         shared.backup_bases.clear(); // (every machine sent its whole first again)
-        if (shared.netplay && shared.one_board != Shared::OneBoard::never && boards >= 2) { // (a spectator's too: by its power)
+        if (shared.netplay && !shared.room_mikhail && shared.one_board != Shared::OneBoard::never && boards >= 2) { // (a spectator's too: by its power)
             shared.one_board_game = std::make_unique<tools::one_board::Game>();
             shared.one_board_game->set_turns(turns.get()); // (a shadow's hand-back waited for at the meetings)
             shared.one_board_wanted = shared.one_board == Shared::OneBoard::always;
@@ -4560,12 +4576,13 @@ int main(int argc, char** argv) {
     std::mutex direct_failed_lock;
     std::string direct_failed;
     int direct_where = 0; // (hosting: 0 this network, 1 the internet listed, 2 the internet by its code only)
-    std::unique_ptr<net::LobbyClient> direct_browser;
-    std::vector<net::Json> direct_listed;
-    bool direct_list_asked = false;
+    std::array<std::unique_ptr<net::LobbyClient>, 2> direct_browsers;
+    std::array<std::vector<net::Json>, 2> direct_listed;
     std::chrono::steady_clock::time_point direct_list_at{};
     const uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
-    bool direct_voice_only = false;
+    const uint64_t direct_extra_build = tools::mikhail_room_build(direct_build);
+    bool direct_diy_only = false;
+    bool direct_room_mikhail = false;
     const auto player_signed_in = [&] { return !voice_account.access_token().empty(); };
     const auto active_display_name = [&] {
         return player_signed_in() ? settings.player_display_name : std::string{};
@@ -4580,8 +4597,9 @@ int main(int argc, char** argv) {
         shared.say("SIGN IN UNDER PLAYER ACCOUNT");
         return false;
     };
-    auto make_direct_room = [&] {
-        auto room = std::make_unique<net::DirectRoom>(direct_build, [](const std::string& message) {
+    auto make_direct_room = [&](bool use_mikhail = false) {
+        direct_room_mikhail = use_mikhail;
+        auto room = std::make_unique<net::DirectRoom>(use_mikhail ? direct_extra_build : direct_build, [](const std::string& message) {
             std::printf("spikeout: %s\n", message.c_str());
         }, true);
         room->set_display_name(active_display_name());
@@ -4778,7 +4796,7 @@ int main(int argc, char** argv) {
         return out;
     };
     int net_seats = 2;      // a game offered: its players
-    bool net_voice_only = false; // optional capability restriction; ordinary compatible clients allowed by default
+    bool net_diy_only = false;
     bool net_listed = true; // on the internet: in the lobby's list, or by its code only
     int net_where = 0;      // a game offered: 0 this network, 1 the internet (listed), 2 the internet (private)
     int net_delay = cli_net_delay; // input delay in frames (-1: Auto, the default: from the furthest player, kept up in play)
@@ -4797,21 +4815,36 @@ int main(int argc, char** argv) {
     auto auto_delay = [](int one_way, bool rollback) -> uint64_t { return tools::DelayTuner::base(one_way, rollback); };
     tools::net_frame::RoomPlanner room_planner; // (the room timing plan: docs/room-timing.md; the starting delay until a plan comes)
     std::unique_ptr<net::Discovery> discovery; // games on this network, while looked for
-    std::unique_ptr<net::LobbyClient> browser; // the lobby's list, while looked at
-    std::vector<net::Json> internet_games;
+    struct InternetRoomList {
+        std::unique_ptr<net::LobbyClient> browser;
+        std::vector<net::Json> games;
+        int total = 0, other_builds = 0;
+    };
+    std::array<InternetRoomList, 2> internet_rooms; // standard and DIY fighter rules
+    const uint64_t diy_fighter_build = tools::mikhail_room_build(build);
+    auto take_internet_room_page = [](InternetRoomList& room, int wait_ms) {
+        auto answer = room.browser->wait_for("games", wait_ms);
+        if (!answer || (*answer)["t"].as_string() != "games") return false;
+        room.games = (*answer)["games"].items();
+        room.total = static_cast<int>((*answer)["total"].as_number());
+        room.other_builds = static_cast<int>((*answer)["others"].as_number(0));
+        return true;
+    };
     // (the Join list open: made again every few seconds, the games' players, stage and area as they are now; the lobby
     // asked again every 10 s without waiting for it, its answer taken when it comes)
     bool join_refreshing = false, join_list_asked = false;
     auto join_refreshed = std::chrono::steady_clock::now(), join_asked_at = join_refreshed;
     int internet_from = 0, internet_total = 0; // the lobby's list: the page shown (from this game), and how many there are
-    int internet_others = 0;                   // and how many public games are on other versions
     std::vector<net::GameInfo> nearby_games;
     // This computer's cabinet (its first: board 0's settings and backup RAM,
     // as the board has them now), what it brings to a network game; its
     // country, put back when the game's version of it is kept.
     int own_country = 0;
-    auto new_netgame = [&] {
-        netgame = std::make_unique<NetGame>(build);
+    const char* test_lobby_url = std::getenv("SPIKEOUT_TEST_LOBBY");
+    const std::string lobby_url = test_lobby_url ? test_lobby_url : net::kLobbyUrl;
+    auto new_netgame = [&](bool use_mikhail) {
+        netgame = std::make_unique<NetGame>(use_mikhail ? diy_fighter_build : build);
+        netgame->mikhail = use_mikhail;
         netgame->session().set_display_name(active_display_name());
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
@@ -4852,12 +4885,13 @@ int main(int argc, char** argv) {
         std::printf("spikeout: seat %zu's board kept as this computer's cabinet\n", shared.local + 1);
     };
     auto net_host = [&](bool internet) {
-        new_netgame();
+        new_netgame(net_diy_only);
+        const uint64_t room_build = net_diy_only ? diy_fighter_build : build;
         netgame->host = true;
         netgame->internet = internet;
         const std::string name = player_name(settings);
         if (!internet) {
-            if (netgame->session().host(name, static_cast<uint8_t>(net_seats), net_voice_only)) {
+            if (netgame->session().host(name, static_cast<uint8_t>(net_seats), net_diy_only)) {
                 netgame->set_status("Offered on this network: waiting for players");
                 netgame->ready = true;
             } else {
@@ -4867,11 +4901,11 @@ int main(int argc, char** argv) {
         }
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, voice_only = net_voice_only, build] {
-            const auto welcome = tools::lobby_hello(g->lobby, build, name, net::kLobbyUrl);
+        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, diy_only = net_diy_only, room_build, lobby_url] {
+            const auto welcome = tools::lobby_hello(g->lobby, room_build, name, lobby_url);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string()); // (each player's flag in the seat list)
-            if (!g->session().host(name, static_cast<uint8_t>(seats), voice_only)) return g->fail("Can't offer a game: " + g->session().error());
+            if (!g->session().host(name, static_cast<uint8_t>(seats), diy_only)) return g->fail("Can't offer a game: " + g->session().error());
             g->set_status("Finding our address on the internet...");
             tools::find_addresses(g->lobby, g->session(), (*welcome)["turn"].as_bool(), {});
             const auto code = tools::lobby_offer(g->lobby, g->session(), name, static_cast<uint8_t>(seats), listed);
@@ -4885,42 +4919,64 @@ int main(int argc, char** argv) {
         });
     };
     auto net_join_nearby = [&](const net::GameInfo& game) {
-        new_netgame();
+        new_netgame(game.build == diy_fighter_build);
         if (netgame->session().join(game, player_name(settings))) netgame->set_status("Joining " + game.name + "...");
         else netgame->fail("Can't join: " + netgame->session().error());
         netgame->ready = true;
     };
     // Watching (a spectator: docs/netplay.md, "Spectators"): as joining, but no seat.
     auto net_watch_nearby = [&](const net::GameInfo& game) {
-        new_netgame();
+        new_netgame(game.build == diy_fighter_build);
         netgame->spectator = true;
         if (netgame->session().watch(game, player_name(settings))) netgame->set_status("Watching " + game.name + "...");
         else netgame->fail("Can't watch: " + netgame->session().error());
         netgame->ready = true;
     };
-    auto net_by_code = [&](const std::string& code, bool watch) {
-        new_netgame();
+    auto net_by_code = [&](const std::string& code, bool watch, std::optional<bool> listed_diy_rules = std::nullopt) {
+        const bool diy_rules = listed_diy_rules.value_or(false);
+        new_netgame(diy_rules);
+        const uint64_t room_build = diy_rules ? diy_fighter_build : build;
         netgame->internet = true;
         netgame->spectator = watch;
         netgame->code = code;
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, code, watch, name = player_name(settings), build] {
-            const auto welcome = tools::lobby_hello(g->lobby, build, name, net::kLobbyUrl);
+        g->worker = std::thread([g, code, watch, name = player_name(settings), room_build, diy_fighter_build,
+                                 listed_diy_rules, lobby_url] {
+            const auto welcome = tools::lobby_hello(g->lobby, room_build, name, lobby_url);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string());
             if (!g->session().listen()) return g->fail(g->session().error());
-            g->set_status("Finding our address on the internet...");
             tools::find_addresses(g->lobby, g->session(), (*welcome)["turn"].as_bool(), {});
             std::string error;
-            if (!tools::lobby_join(g->lobby, g->session(), build, code, name, error, watch))
+            bool other_build = false;
+            auto join = [&](uint64_t id) {
+                return tools::lobby_join(g->lobby, g->session(), id, code, name, error, watch, 0,
+                                         net::Session::JoinMode::any, {}, &other_build);
+            };
+            bool joined = join(room_build);
+            if (!joined && other_build && !listed_diy_rules.has_value()) {
+                // Room codes are shared across build IDs. The existing lobby
+                // accepts a new hello on this connection before the retry.
+                net::Json hello = net::Json::object();
+                hello.set("t", "hello"), hello.set("build", tools::hex64(diy_fighter_build));
+                hello.set("name", name), hello.set("version", net::kVersion);
+                g->lobby.send(hello);
+                const auto retry = g->lobby.wait_for("welcome", 10000);
+                if (!retry || (*retry)["t"].as_string() != "welcome" ||
+                    !g->session().set_build_before_join(diy_fighter_build))
+                    return g->fail("Couldn't check the room's DIY Game Lab fighter rules.");
+                g->mikhail = true;
+                joined = join(diy_fighter_build);
+            }
+            if (!joined) {
+                if (other_build) error += ". " + std::string(net::kDiyRulesUpdate);
                 return g->fail(std::string(watch ? "Can't watch " : "Can't join ") + code + ": " + error);
+            }
             g->set_status(std::string(watch ? "Watching " : "Joining ") + code + "...");
             g->ready = true;
         });
     };
-    auto net_join_code = [&](const std::string& code) { net_by_code(code, false); };
-    auto net_watch_code = [&](const std::string& code) { net_by_code(code, true); };
     // The host's start: every board from power-on, each from its player's cabinet.
     auto net_start = [&] {
         if (!netgame || !netgame->host || !netgame->ready) return;
@@ -4962,7 +5018,7 @@ int main(int argc, char** argv) {
             const std::string code = direct_lobby ? direct_lobby->code : std::string{};
             if (room.my_seat == 0 && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", room.host.str()});
             bots.launch(path_utf8(bot_program->program), rom_in_use, room.id, room.my_seat, room.host, room.seats,
-                        code, net::kLobbyUrl, 0, false, extra, true);
+                        code, lobby_url, 0, false, extra, true, direct_room_mikhail);
             bots.update_arcade_seats(arcade_seat_names(room));
             return;
         }
@@ -4986,7 +5042,7 @@ int main(int argc, char** argv) {
         if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
         if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
         bots.launch(path_utf8(bot_program->program), rom_in_use, id, owner, address, count,
-                    code, net::kLobbyUrl, rollback, in_progress, extra);
+                    code, lobby_url, rollback, in_progress, extra, false, netgame->mikhail);
         bots.update_seats(seats);
     };
     auto replace_bot = [&](uint8_t seat, const tools::BotProcesses::Replacement& previous) {
@@ -5059,6 +5115,7 @@ int main(int argc, char** argv) {
         }
         reset_game([&] {
             shared.netplay = netgame->play.get();
+            shared.room_mikhail = netgame->mikhail;
             // (tests: SPIKEOUT_TEST_HOLD_INPUTS=N, this machine's inputs sent N frames' time late, as gamerun
             // --net-hold-inputs: the others go on on guesses meanwhile, with rollback)
             if (const char* hold = std::getenv("SPIKEOUT_TEST_HOLD_INPUTS"))
@@ -6926,8 +6983,7 @@ int main(int argc, char** argv) {
         p.code->length = 6;
         if (watch) p.code->done_label = "WATCH";
         p.code->done = [&, watch](const std::string& code) {
-            if (watch) net_watch_code(code);
-            else net_join_code(code);
+            net_by_code(code, watch);
             to_room();
         };
         return p;
@@ -6964,8 +7020,8 @@ int main(int argc, char** argv) {
         };
         for (const net::GameInfo& g : nearby_games) {
             const std::string text = label(g.name, g.taken, g.seats, "nearby", g.started, g.stage, g.area, g.difficulty);
-            if (g.build != build) {
-                p.items.push_back({text, "Another version of the game, or another ROM set: players need the same ones to play together.", [] { return std::string(); }, {}, {}, true});
+            if (g.build != build && g.build != diy_fighter_build) {
+                p.items.push_back({text, g.voice_only ? net::kDiyRulesUpdate : "Another version or ROM set: players need compatible builds and ROMs.", [] { return std::string(); }, {}, {}, true});
             } else {
                 ui::MenuItem it{text, g.taken >= g.seats ? "Full: watch it." : g.started ? kInProgress : "Join or watch this game (on this network).",
                                 {}, {}, [&, g] {
@@ -6973,7 +7029,7 @@ int main(int argc, char** argv) {
                                                 [&, g] { net_join_nearby(g), to_room(); },
                                                 [&, g] { net_watch_nearby(g), to_room(); });
                                 }};
-                if(!g.diy_version.empty())it.detail="DIY Game Lab "+g.diy_version+(g.voice_only?" · Voice-capable versions":" · All compatible versions");
+                if(!g.diy_version.empty())it.detail="DIY Game Lab "+g.diy_version+(g.build == diy_fighter_build ? " · DIY Game Lab only" : " · All compatible versions");
                 for(const auto& player:g.roster)it.detail+=(it.detail.empty()?"":"  ·  ")+player.name+(player.diy_version.empty()?"":" (DIY "+player.diy_version+")");
                 it.watchers = g.watchers; // (an eye and the count)
                 p.items.push_back(std::move(it));
@@ -6981,58 +7037,61 @@ int main(int argc, char** argv) {
         }
         std::string lobby_note;
         if (net::LobbyClient::available()) {
-            if (!browser) {
-                browser = std::make_unique<net::LobbyClient>();
-                browser->connect(tools::hex64(build), player_name(settings), net::kLobbyUrl);
-            }
-            // A page of the lobby's list (it sends 50 at a time: waiting games
-            // first, then those in progress, the newest first in each).
-            // (made again while open, join_refreshing: the list as the lobby last sent it, asked for apart: the main loop)
             net::Json list = net::Json::object();
             list.set("t", "list"), list.set("from", internet_from);
-            if (!join_refreshing) browser->send(list);
-            if (auto answer = join_refreshing ? std::nullopt : browser->wait_for("games", 3000); answer && (*answer)["t"].as_string() == "games") {
-                internet_games = (*answer)["games"].items();
-                internet_total = static_cast<int>((*answer)["total"].as_number()); // (0 from an older lobby: no pages)
-                internet_others = static_cast<int>((*answer)["others"].as_number(0));
-            }
-            if (browser->failed()) lobby_note = "No internet lobby: " + browser->error();
-            for (const net::Json& g : internet_games) {
-                const std::string name = g["name"].as_string();
-                const std::string session = g["session"].as_string(); // (hex; none from an older lobby)
-                if (!session.empty() && std::any_of(nearby_games.begin(), nearby_games.end(), [&](const net::GameInfo& n) {
-                        return tools::hex64(n.session) == session;
-                    }))
-                    continue; // (shown nearby)
-                const std::string code = g["code"].as_string();
-                const bool playing = g["started"].as_bool();
-                std::string country = g["country"].as_string(); // (the host's, as Cloudflare sees it: its flag)
-                for (char& c : country) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                const int taken = static_cast<int>(g["taken"].as_number()), seats = static_cast<int>(g["seats"].as_number());
-                const int watchers = static_cast<int>(g["watchers"].as_number(0));
-                ui::MenuItem it{label(name, taken, seats, "internet", playing, static_cast<int>(g["stage"].as_number(0)),
-                                      static_cast<int>(g["area"].as_number(0)), static_cast<int>(g["difficulty"].as_number(0))),
-                                std::string(taken >= seats ? "Full: watch it." : playing ? kInProgress : "Join or watch this game (through the internet).") +
-                                    " The speed (~) is an estimate, from how far away its host is; the real one shows in the game.",
-                                {}, {}, [&, code, name, taken, seats, watchers] {
-                                    game_choice(name, taken < seats, watchers < static_cast<int>(net::kMaxWatchers),
-                                                [&, code] { net_join_code(code), to_room(); },
-                                                [&, code] { net_watch_code(code), to_room(); });
-                                }};
-                // Only use metadata actually returned by the author's lobby; absence remains unknown.
-                const std::string diy_version=g["diyVersion"].as_string();
-                if(!diy_version.empty())it.detail="DIY Game Lab "+diy_version+(g["voiceOnly"].as_bool()?" · Voice-capable versions":"");
-                for(const auto& player:g["roster"].items()){
-                    const std::string player_name=player["name"].as_string(),version=player["diyVersion"].as_string();
-                    if(!player_name.empty())it.detail+=(it.detail.empty()?"":"  ·  ")+player_name+(version.empty()?"":" (DIY "+version+")");
+            for (std::size_t i = 0; i < internet_rooms.size(); ++i) {
+                auto& room = internet_rooms[i];
+                if (!room.browser) {
+                    room.browser = std::make_unique<net::LobbyClient>();
+                    room.browser->connect(tools::hex64(i ? diy_fighter_build : build), player_name(settings), lobby_url);
                 }
-                it.country = country;
-                it.watchers = watchers;
-                it.estimate_ms = static_cast<int>(g["ms"].as_number(-1)); // (-1: the lobby doesn't know where one of you is)
-                p.items.push_back(std::move(it));
+                if (!join_refreshing) room.browser->send(list);
+            }
+            if (!join_refreshing)
+                for (auto& room : internet_rooms) take_internet_room_page(room, 3000);
+            internet_total = std::max(internet_rooms[0].total, internet_rooms[1].total);
+            for (std::size_t i = 0; i < internet_rooms.size(); ++i) {
+                const auto& room = internet_rooms[i];
+                if (room.browser->failed()) lobby_note = "No internet lobby: " + room.browser->error();
+                const bool diy_rules = i != 0;
+                for (const net::Json& g : room.games) {
+                    const std::string name = g["name"].as_string();
+                    const std::string session = g["session"].as_string(); // (hex; none from an older lobby)
+                    if (!session.empty() && std::any_of(nearby_games.begin(), nearby_games.end(), [&](const net::GameInfo& n) {
+                            return tools::hex64(n.session) == session;
+                        }))
+                        continue; // (shown nearby)
+                    const std::string code = g["code"].as_string();
+                    const bool playing = g["started"].as_bool();
+                    std::string country = g["country"].as_string(); // (the host's, as Cloudflare sees it: its flag)
+                    for (char& c : country) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    const int taken = static_cast<int>(g["taken"].as_number()), seats = static_cast<int>(g["seats"].as_number());
+                    const int watchers = static_cast<int>(g["watchers"].as_number(0));
+                    ui::MenuItem it{label(name, taken, seats, "internet", playing, static_cast<int>(g["stage"].as_number(0)),
+                                          static_cast<int>(g["area"].as_number(0)), static_cast<int>(g["difficulty"].as_number(0))),
+                                    std::string(taken >= seats ? "Full: watch it." : playing ? kInProgress : "Join or watch this game (through the internet).") +
+                                        " The speed (~) is an estimate, from how far away its host is; the real one shows in the game.",
+                                    {}, {}, [&, code, name, taken, seats, watchers, diy_rules] {
+                                        game_choice(name, taken < seats, watchers < static_cast<int>(net::kMaxWatchers),
+                                                    [&, code, diy_rules] { net_by_code(code, false, diy_rules), to_room(); },
+                                                    [&, code, diy_rules] { net_by_code(code, true, diy_rules), to_room(); });
+                                    }};
+                    // Only use metadata actually returned by the author's lobby; absence remains unknown.
+                    const std::string diy_version=g["diyVersion"].as_string();
+                    if(!diy_version.empty())it.detail="DIY Game Lab "+diy_version+(diy_rules ? " · DIY Game Lab only" : "");
+                    for(const auto& player:g["roster"].items()){
+                        const std::string player_name=player["name"].as_string(),version=player["diyVersion"].as_string();
+                        if(!player_name.empty())it.detail+=(it.detail.empty()?"":"  ·  ")+player_name+(version.empty()?"":" (DIY "+version+")");
+                    }
+                    it.country = country;
+                    it.watchers = watchers;
+                    it.estimate_ms = static_cast<int>(g["ms"].as_number(-1)); // (-1: the lobby doesn't know where one of you is)
+                    p.items.push_back(std::move(it));
+                }
             }
         }
         if (p.items.empty()) p.items.push_back({"No games found yet", "", {}, {}, {}, true});
+        const int internet_others = std::max(0, internet_rooms[0].other_builds - internet_rooms[1].total);
         if (internet_others > 0) {
             // Games the lobby has on other versions: not listed, but said, so a player whose friends updated knows why.
             std::string help = "Their players have another version of the game (this is " + std::string(net::kVersion) +
@@ -7075,10 +7134,10 @@ int main(int argc, char** argv) {
     };
     // Offering a game: how many cabinets, and where (this network, or the
     // internet lobby: in its list, or only by its code).
-    auto who_can_join = [](bool& voice_only, const char* help) -> ui::MenuItem {
+    auto who_can_join = [](bool& diy_only, const char* help) -> ui::MenuItem {
         return {"Who can join", help,
-                [&voice_only] { return std::string(voice_only ? "Voice-capable versions" : "All compatible versions"); },
-                [&voice_only](int) { voice_only = !voice_only; }};
+                [&diy_only] { return std::string(diy_only ? "DIY Game Lab only" : "All compatible versions"); },
+                [&diy_only](int) { diy_only = !diy_only; }};
     };
     auto host_page = [&] {
         ui::MenuPage p{"Host a game", "", {}};
@@ -7094,8 +7153,8 @@ int main(int argc, char** argv) {
                                                                                                        : "Internet (private)");
                                },
                                [&](int d) { net_where = (net_where + d + 3) % 3; }});
-        p.items.push_back(who_can_join(net_voice_only,
-            "Voice-capable rooms require the DIY Game Lab version. No voice login or microphone needed."));
+        p.items.push_back(who_can_join(net_diy_only,
+            "DIY Game Lab only enables extra fighters and requires matching fighter rules."));
         p.items.push_back({"Start hosting", "Offer the game; it starts when you choose (players can also join it later).", {}, {},
                            [&] {
                                net_listed = net_where != 2;
@@ -7189,8 +7248,10 @@ int main(int argc, char** argv) {
     std::function<ui::MenuPage()> direct_room_page;
     // An internet room: hosted (`code` empty: listed or private, direct_where) or joined by its code, through the lobby
     // on a thread of its own (some seconds); its room page meanwhile.
-    auto direct_internet = [&](const std::string& code) {
-        direct_room = make_direct_room();
+    auto direct_internet = [&](const std::string& code, std::optional<bool> listed_diy_rules = std::nullopt) {
+        const bool use_mikhail = code.empty() ? direct_diy_only : listed_diy_rules.value_or(false);
+        const uint64_t room_build = use_mikhail ? direct_extra_build : direct_build;
+        direct_room = make_direct_room(use_mikhail);
         direct_lobby = std::make_unique<tools::DirectLobby>();
         {
             std::lock_guard guard(direct_failed_lock);
@@ -7200,11 +7261,12 @@ int main(int argc, char** argv) {
         const std::string name = player_name(settings);
         const auto seats = static_cast<uint8_t>(direct_seats);
         const bool listed = direct_where == 1;
-        direct_worker = std::thread([&, name, seats, listed, code, voice_only = direct_voice_only] {
+        direct_worker = std::thread([&, name, seats, listed, code, room_build, use_mikhail, listed_diy_rules] {
             std::string why;
             const bool ok = code.empty()
-                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, direct_build, name, seats, listed, why, net::kLobbyUrl, voice_only)
-                                : tools::direct_lobby_join(*direct_lobby, *direct_room, direct_build, name, code, why);
+                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, room_build, name, seats, listed, why, lobby_url, use_mikhail)
+                                : tools::direct_lobby_join(*direct_lobby, *direct_room, room_build, name, code, why, lobby_url, 0, {},
+                                                          listed_diy_rules ? 0 : direct_extra_build, &direct_room_mikhail);
             if (!ok) {
                 std::lock_guard guard(direct_failed_lock);
                 direct_failed = why.empty() ? "can't reach the lobby" : why;
@@ -7430,12 +7492,12 @@ int main(int argc, char** argv) {
                                                                                                              : "Internet (private)");
                                },
                                [&](int d) { direct_where = (direct_where + d + 3) % 3; }});
-        p.items.push_back(who_can_join(direct_voice_only,
-            "Voice-capable rooms require a version with Arcade Link voice support. Enable voice in Sound."));
+        p.items.push_back(who_can_join(direct_diy_only,
+            "DIY Game Lab only enables extra fighters and requires matching fighter rules."));
         p.items.push_back({"Start hosting", "Open the room; the others find it in Arcade link.", {}, {}, [&] {
                                if (direct_where != 0 && net::LobbyClient::available()) return direct_internet("");
-                               direct_room = make_direct_room();
-                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_voice_only)) {
+                               direct_room = make_direct_room(direct_diy_only);
+                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_diy_only)) {
                                    shared.say("CAN'T HOST: " + direct_room->error(), 5);
                                    direct_room.reset();
                                    return;
@@ -7472,13 +7534,16 @@ int main(int argc, char** argv) {
             return p;
         }
         if (!direct_discovery) {
-            direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build);
+            direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build, direct_extra_build);
             if (!direct_discovery->open()) std::printf("spikeout: can't look for arcade link rooms: %s\n", direct_discovery->error().c_str());
         }
-        if (!direct_browser && net::LobbyClient::available()) { // (the lobby's listed rooms: asked while this page is open)
-            direct_browser = std::make_unique<net::LobbyClient>();
-            direct_browser->connect(tools::direct_hex(direct_build), player_name(settings), net::kLobbyUrl, "direct");
-            direct_listed.clear(), direct_list_asked = false;
+        if (net::LobbyClient::available()) {
+            for (std::size_t i = 0; i < direct_browsers.size(); ++i) {
+                if (direct_browsers[i]) continue;
+                direct_browsers[i] = std::make_unique<net::LobbyClient>();
+                direct_browsers[i]->connect(tools::direct_hex(i ? direct_extra_build : direct_build),
+                                            player_name(settings), lobby_url, "direct");
+            }
         }
         p.items.push_back({"Host a room", "Open a room for your friends, on this network or on the internet.", {}, {},
                            [&] { menu.push(direct_host_page()); }});
@@ -7486,27 +7551,31 @@ int main(int argc, char** argv) {
             p.items.push_back({"Join by code", "A room on the internet, by the code its host gives you.", {}, {},
                                [&] { menu.push(direct_code_page()); }});
         const auto rooms = direct_discovery->poll();
-        if (rooms.empty() && direct_listed.empty()) p.items.push_back({"No rooms open yet", "", {}, {}, {}, true});
-        for (const net::Json& g : direct_listed) { // (the internet's listed rooms)
-            const std::string code = g["code"].as_string();
-            const int seats = static_cast<int>(g["seats"].as_number()), taken = static_cast<int>(g["taken"].as_number());
-            const bool started = g["started"].as_bool();
-            ui::MenuItem item{g["name"].as_string() + "'s room  " + std::to_string(taken) + "/" + std::to_string(seats) +
-                                  (started ? "  PLAYING" : ""),
-                              started ? "This room's game has started." : "Join this room on the internet.", {}, {},
-                              [&, code, started, taken, seats] {
-                                  if (!started && taken < seats) direct_internet(code);
-                              }};
-            item.country = g["country"].as_string();
-            item.estimate_ms = static_cast<int>(g["ms"].as_number(-1));
-            p.items.push_back(std::move(item));
+        if (rooms.empty() && direct_listed[0].empty() && direct_listed[1].empty()) p.items.push_back({"No rooms open yet", "", {}, {}, {}, true});
+        for (std::size_t i = 0; i < direct_listed.size(); ++i) {
+            const bool use_mikhail = i != 0;
+            for (const net::Json& g : direct_listed[i]) { // (the internet's listed rooms)
+                const std::string code = g["code"].as_string();
+                const int seats = static_cast<int>(g["seats"].as_number()), taken = static_cast<int>(g["taken"].as_number());
+                const bool started = g["started"].as_bool();
+                ui::MenuItem item{g["name"].as_string() + "'s room  " + std::to_string(taken) + "/" + std::to_string(seats) +
+                                      (started ? "  PLAYING" : ""),
+                                  started ? "This room's game has started." : "Join this room on the internet.", {}, {},
+                                  [&, code, started, taken, seats, use_mikhail] {
+                                      if (!started && taken < seats) direct_internet(code, use_mikhail);
+                                  }};
+                if (use_mikhail) item.detail = "DIY Game Lab only";
+                item.country = g["country"].as_string();
+                item.estimate_ms = static_cast<int>(g["ms"].as_number(-1));
+                p.items.push_back(std::move(item));
+            }
         }
         for (const net::DirectRoomInfo& r : rooms) {
             const std::string label = r.name + "'s room  " + std::to_string(r.taken) + "/" + std::to_string(r.seats) +
                                       (r.started ? "  PLAYING" : "");
             p.items.push_back({label, r.started ? "This room's game has started." : "Join this room.", {}, {}, [&, r] {
                                    if (r.started || r.taken >= r.seats) return;
-                                   direct_room = make_direct_room();
+                                   direct_room = make_direct_room(r.build == direct_extra_build);
                                    if (!direct_room->join(r.host, player_name(settings))) {
                                        shared.say("CAN'T JOIN: " + direct_room->error(), 5);
                                        direct_room.reset();
@@ -7601,7 +7670,13 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
-                fighters.items.push_back({tools::spikebot::kFighterNames[i], "", {}, {}, [&, i] {
+                const auto fighter = static_cast<tools::spikebot::Fighter>(i);
+                const bool mikhail = fighter == tools::spikebot::Fighter::mikhail;
+                fighters.items.push_back({tools::spikebot::kFighterNames[i], mikhail ? "Available in DIY Game Lab rooms with extra fighters." : "", {}, {}, [&, fighter, mikhail] {
+                    if (mikhail && ((netgame && !netgame->mikhail) || (direct_room && (direct_busy || !direct_room_mikhail)))) {
+                        shared.say("MIKHAIL BOTS NEED A DIY GAME LAB ROOM WITH EXTRA FIGHTERS");
+                        return;
+                    }
                     if (direct_room && direct_room->started()) {
                         shared.say("ADD ARCADE LINK BOTS BEFORE STARTING THE ROOM");
                         return;
@@ -7623,10 +7698,11 @@ int main(int argc, char** argv) {
                             return;
                         }
                     }
-                    if (!bot_program || !bots.open(static_cast<tools::spikebot::Fighter>(i), in_progress)) {
+                    if (!bot_program || !bots.open(fighter, in_progress)) {
                         shared.say(bot_program ? "UP TO THREE LOCAL BOTS" : "COULD NOT FIND THE GAME PROGRAM");
                         return;
                     }
+                    if (mikhail && !netgame && !direct_room) net_diy_only = direct_diy_only = true;
                     menu.pop();
                     tick_bots();
                 }});
@@ -8138,7 +8214,7 @@ int main(int argc, char** argv) {
             static bool asked = false;
             if (!asked && shown_number[0] >= 300) {
                 asked = true;
-                net_join_code(test_join);
+                net_by_code(test_join, false);
                 to_room();
             }
         }
@@ -8147,7 +8223,7 @@ int main(int argc, char** argv) {
             static bool asked = false;
             if (!asked && shown_number[0] >= 300) {
                 asked = true;
-                net_watch_code(test_watch);
+                net_by_code(test_watch, true);
                 to_room();
             }
         }
@@ -8198,7 +8274,7 @@ int main(int argc, char** argv) {
             if (step == 0 && !netgame && shown_number[0] >= 300) {
                 step = 1;
                 net_seats = std::clamp(std::atoi(test_host), 2, 4), net_listed = false;
-                net_voice_only = std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
+                net_diy_only = cli_mikhail || std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 net_host(!std::getenv("SPIKEOUT_TEST_HOST_LAN"));
                 if (menu_ready) to_room();
             } else if (step == 1 && netgame && netgame->ready && (!netgame->code.empty() || !netgame->internet)) {
@@ -9066,25 +9142,25 @@ int main(int argc, char** argv) {
         if (!test_direct.empty() && !test_direct_done && (menu_ready || std::getenv("SPIKEOUT_TEST_TEAMMATES"))) {
             if (!direct_room && test_direct.rfind("host:", 0) == 0) {
                 direct_seats = std::clamp(std::atoi(test_direct.c_str() + 5), 2, static_cast<int>(net::kDirectSeats));
-                direct_voice_only = std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
+                direct_diy_only = cli_mikhail || std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 if (test_direct.find(":internet") != std::string::npos) { // (host:N:internet: by its code, the lobby's)
                     direct_where = 2;
                     direct_internet("");
                 } else {
-                    direct_room = make_direct_room();
-                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_voice_only))
+                    direct_room = make_direct_room(direct_diy_only);
+                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_diy_only))
                         direct_room.reset();
                 }
             } else if (!direct_room && test_direct.rfind("code:", 0) == 0) { // (code:CODE: joined through the lobby)
                 direct_internet(test_direct.substr(5));
             } else if (!direct_room && test_direct == "join") {
                 if (!direct_discovery) {
-                    direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build);
+                    direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build, direct_extra_build);
                     direct_discovery->open();
                 }
                 for (const net::DirectRoomInfo& r : direct_discovery->poll())
                     if (!direct_room && !r.started && r.taken < r.seats) {
-                        direct_room = make_direct_room();
+                        direct_room = make_direct_room(r.build == direct_extra_build);
                         if (!direct_room->join(r.host, player_name(settings))) direct_room.reset();
                     }
             }
@@ -9151,6 +9227,7 @@ int main(int argc, char** argv) {
                 std::printf("spikeout: direct: the game starts, seat %u of %u\n", v.my_seat + 1, v.seats);
                 reset_game([&] {
                     shared.direct = direct_room.get();
+                    shared.room_mikhail = direct_room_mikhail;
                     shared.direct_seat = v.my_seat;
                     boards = 1;
                     shared.boards = 1;
@@ -9182,18 +9259,19 @@ int main(int argc, char** argv) {
                 menu.replace(direct_room_page()); // (its rows as they are now: the links' bars, READY, the ring; the selected row kept)
             } else if (menu.top_name() == "Arcade link" && now - direct_refreshed >= std::chrono::seconds(1)) {
                 direct_refreshed = now;
-                if (direct_browser && direct_browser->connected()) { // (the lobby's list: asked every 5 s, its answer taken)
-                    if (auto answer = direct_browser->wait_for("games", 0); answer && (*answer)["t"].as_string() == "games") {
-                        direct_listed = (*answer)["games"].items();
-                        direct_list_asked = false;
-                    }
-                    if (!direct_list_asked && now - direct_list_at > std::chrono::seconds(5)) {
-                        direct_list_asked = true, direct_list_at = now;
+                const bool request = now - direct_list_at > std::chrono::seconds(5);
+                for (std::size_t i = 0; i < direct_browsers.size(); ++i) {
+                    auto& browser = direct_browsers[i];
+                    if (!browser || !browser->connected()) continue;
+                    if (auto page = browser->wait_for("games", 0); page && (*page)["t"].as_string() == "games")
+                        direct_listed[i] = (*page)["games"].items();
+                    if (request) {
                         net::Json m = net::Json::object();
                         m.set("t", "list");
-                        direct_browser->send(m);
+                        browser->send(m);
                     }
                 }
+                if (request) direct_list_at = now;
                 menu.replace(direct_page()); // (the rooms as they are now)
             }
         }
@@ -9201,20 +9279,14 @@ int main(int argc, char** argv) {
         // sent them, asked again every 10 s without waiting: its answer taken on a later turn), the selected row kept.
         if (menu_ready && menu.is_open() && menu.top_name() == "Join a game" && now - join_refreshed >= std::chrono::seconds(3)) {
             join_refreshed = now;
-            if (browser) {
+            if (internet_rooms[0].browser) {
                 if (join_list_asked) {
-                    if (auto answer = browser->wait_for("games", 0); answer && (*answer)["t"].as_string() == "games") {
-                        internet_games = (*answer)["games"].items();
-                        internet_total = static_cast<int>((*answer)["total"].as_number());
-                        internet_others = static_cast<int>((*answer)["others"].as_number(0));
-                        join_list_asked = false;
-                    } else if (now - join_asked_at > std::chrono::seconds(30)) {
-                        join_list_asked = false; // (no answer: asked again)
-                    }
-                } else if (now - join_asked_at >= std::chrono::seconds(10)) {
+                    for (auto& room : internet_rooms) take_internet_room_page(room, 0);
+                    if (now - join_asked_at >= std::chrono::seconds(10)) join_list_asked = false;
+                } else {
                     net::Json list = net::Json::object();
                     list.set("t", "list"), list.set("from", internet_from);
-                    browser->send(list);
+                    for (auto& room : internet_rooms) room.browser->send(list);
                     join_list_asked = true, join_asked_at = now;
                 }
             }
@@ -10308,8 +10380,8 @@ int main(int argc, char** argv) {
     if (!shared.spectating) keep_seat(); // (a network game: only this player's board is ours to keep; a spectator's: none)
     if (!test_run && !shared.netplay) save_nvram(data_folder, shared, boards); // (a network game's boards aren't ours to keep)
     netgame.reset();
-    browser.reset();
-    direct_browser.reset(); // (the arcade link rooms' list: as network play's, open until the window closes)
+    for (auto& room : internet_rooms) room.browser.reset();
+    for (auto& browser : direct_browsers) browser.reset(); // (the arcade link rooms' list: as network play's, open until the window closes)
     sound.reset();
 #ifdef SPIKEOUT_GPU
     voice_test_mic.stop();

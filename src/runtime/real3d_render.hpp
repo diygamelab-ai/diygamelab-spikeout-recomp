@@ -37,6 +37,7 @@
 #include "runtime/real3d_scene.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -52,6 +53,8 @@ public:
 
     // Draws the scene; pixels are 0xAARRGGBB, alpha 0 where nothing was drawn.
     void render(const Real3d& mem);
+    void render_preview(const Real3d& mem, const Real3dScene::Viewport& viewport,
+                        std::span<const Real3dSceneBuilder::PreviewModel> models);
     std::span<const uint32_t> image() const { return color_; }
     // The scene the last frame was drawn from.
     const Real3dScene& scene() const { return scene_; }
@@ -131,6 +134,8 @@ private:
 
     void set_up(const Real3dScene::Polygon& p); // its triangles (and quad)
     void raster(int first, int step);           // draws them on lines first, first + step, ...
+
+    void render_scene(const Real3d& mem, std::chrono::steady_clock::time_point start);
 
     const Real3d* mem_ = nullptr;
     Real3dSceneBuilder builder_;

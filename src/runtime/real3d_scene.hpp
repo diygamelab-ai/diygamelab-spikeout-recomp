@@ -243,6 +243,16 @@ public:
     // Decodes the frame in `mem` into `scene` (its old contents replaced).
     void build(const Real3d& mem, Real3dScene& scene);
 
+    struct PreviewModel {
+        uint32_t address;
+        Mat4 pose;
+        int texture_page;
+    };
+
+    // Render ROM models with an independent camera and lighting.
+    void build_preview(const Real3d& mem, Real3dScene& scene, const Real3dScene::Viewport& viewport,
+                       std::span<const PreviewModel> models);
+
     // Widescreen (Supermodel's WideScreen; vf3-recomp's too): the viewports
     // that cover the whole screen (x 0, at least 495 x 383) are drawn
     // `extend` screen pixels further each side, their view opened out as

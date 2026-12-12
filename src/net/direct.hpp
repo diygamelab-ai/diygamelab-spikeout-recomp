@@ -41,20 +41,21 @@ struct DirectRoomInfo {
     uint8_t seats = 0, taken = 0;
     bool started = false;
     Address host; // its game port
+    uint64_t build = 0;
 };
 
 // Listens for direct rooms' beacons (LAN discovery, as net::Discovery for network play's games). Only rooms of the
-// same build are listed.
+// same build or the optional extra-fighter build are listed.
 class DirectDiscovery {
 public:
-    explicit DirectDiscovery(uint64_t build) : build_(build) {}
+    explicit DirectDiscovery(uint64_t build, uint64_t extra_build = 0) : build_(build), extra_build_(extra_build) {}
     bool open();
     const std::string& error() const { return socket_.error(); }
     // The rooms heard from in the last few seconds (call it now and then).
     std::vector<DirectRoomInfo> poll();
 
 private:
-    uint64_t build_;
+    uint64_t build_, extra_build_;
     UdpSocket socket_;
     struct Heard {
         DirectRoomInfo info;
@@ -100,6 +101,7 @@ public:
     // The game port opened first (0: any), to find our internet address before going to the lobby (host and join
     // open it themselves if not).
     bool open(uint16_t port = 0);
+    bool set_build_before_join(uint64_t build);
     // Internet rooms: our router's address as a STUN server sees it, found in the background (never a relay).
     void find_public_address(const Address& stun_server);
     std::optional<Address> public_address() const;

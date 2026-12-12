@@ -53,11 +53,22 @@ Real3dRenderer::Real3dRenderer(int threads)
 }
 
 void Real3dRenderer::render(const Real3d& mem) {
+    const auto start = std::chrono::steady_clock::now();
+    builder_.build(mem, scene_);
+    render_scene(mem, start);
+}
+
+void Real3dRenderer::render_preview(const Real3d& mem, const Real3dScene::Viewport& viewport,
+                                    std::span<const Real3dSceneBuilder::PreviewModel> models) {
+    const auto start = std::chrono::steady_clock::now();
+    builder_.build_preview(mem, scene_, viewport, models);
+    render_scene(mem, start);
+}
+
+void Real3dRenderer::render_scene(const Real3d& mem, std::chrono::steady_clock::time_point start) {
     mem_ = &mem;
     stats_ = {};
-    const auto start = std::chrono::steady_clock::now();
     probe_hits_.clear();
-    builder_.build(mem, scene_);
     const Real3dScene::Stats& s = scene_.stats;
     stats_.viewports = s.viewports;
     stats_.nodes = s.nodes;

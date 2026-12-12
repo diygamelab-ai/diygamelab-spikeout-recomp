@@ -628,6 +628,22 @@ void Real3dSceneBuilder::reset_rotation() {
     matrix_ = matrix_ * inv * coord_sys_;
 }
 
+void Real3dSceneBuilder::build_preview(const Real3d& mem, Real3dScene& scene,
+                                       const Real3dScene::Viewport& viewport,
+                                       std::span<const PreviewModel> models) {
+    scene = {};
+    scene.viewports.push_back(viewport);
+    scene.stats.viewports = 1;
+    mem_ = &mem;
+    scene_ = &scene;
+    for (const auto& model : models) {
+        ModelRef ref{model.pose, model.address};
+        ref.page = model.texture_page;
+        decode_model(0, ref);
+        ++scene.stats.models;
+    }
+}
+
 // ---- Polygons ----
 
 void Real3dSceneBuilder::decode_model(size_t viewport, const ModelRef& model) {

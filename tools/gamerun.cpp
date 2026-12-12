@@ -348,6 +348,7 @@ struct TeammateRoom {
 };
 
 struct Options {
+    bool mikhail = false;
     int friendly_fire_seat = -1;
     bool friendly_fire_dealt = false;
     const char* dir = nullptr;
@@ -564,7 +565,7 @@ bool input_bit(const std::string& name, int& bank, int& bit) {
         int bank, bit;
     } kInputs[] = {{"coin", 0, 0},  {"test", 0, 2},  {"service", 0, 3}, {"start", 0, 4},
                    {"beat", 1, 0},  {"charge", 1, 1}, {"shift", 1, 2},  {"jump", 1, 3},
-                   {"down", 1, 4},  {"up", 1, 5},     {"right", 1, 6},  {"left", 1, 7}};
+                   {"down", 1, 4},  {"up", 1, 5},     {"right", 1, 6},  {"left", 1, 7}, {"sword", 2, 0}};
     for (const auto& i : kInputs)
         if (name == i.name) {
             bank = i.bank;
@@ -979,12 +980,12 @@ const char* g_drop_buttons = nullptr; // --drop-buttons DUMP (for made_blocks)
 const std::vector<Press>* g_presses = nullptr; // --press (for made_blocks: a dropped seat's own buttons)
 // A seat's buttons at a frame from the --press list (bank 0 and the controls).
 tools::InputTable::Inputs press_inputs(std::size_t seat, uint64_t frame) {
-    uint8_t in[2] = {0xFF, 0xFF};
+    uint8_t in[3] = {0xFF, 0xFF, 0xFF};
     if (g_presses)
         for (const Press& p : *g_presses)
             if (for_board(p.board, seat) && frame >= p.frame && frame < p.frame + p.frames)
                 in[p.bank] = static_cast<uint8_t>(in[p.bank] & ~(1u << p.bit));
-    return tools::InputTable::Inputs{in[0], 0xFF, in[1], 0xFF};
+    return tools::InputTable::Inputs{in[0], 0xFF, in[1], in[2]};
 }
 int g_drop_board = -1; // --drop B (the side camera's buttons are that cabinet's)
 int g_master_lead = 1;   // (the master's count less a slave's on this run's link: tools::one_board::master_lead)
@@ -1203,14 +1204,14 @@ void set_up_one_board(std::vector<std::unique_ptr<Machine>>& machines, const Opt
         s.buttons = [rec = o.net_replay](std::size_t seat, uint64_t frame) { return rec->get(seat, frame); };
     else if (!s.net && g_presses) // (its --press list's: bank 0 and the controls)
         s.buttons = [stays = s.stays](std::size_t seat, uint64_t frame) -> std::optional<tools::InputTable::Inputs> {
-            uint8_t in[2] = {0xFF, 0xFF};
+            uint8_t in[3] = {0xFF, 0xFF, 0xFF};
             for (const Press& p : *g_presses)
                 if (for_board(p.board, seat) && frame >= p.frame && frame < p.frame + p.frames)
                     in[p.bank] = static_cast<uint8_t>(in[p.bank] & ~(1u << p.bit));
             // (--rollback-force: the other cabinets' buttons wrong in a frame's first run that will be gone back over, as
             // a wrong guess's; right when run again)
             if (seat != stays && g_net_rb && g_net_rb->forced_wrong(frame)) in[1] = static_cast<uint8_t>(in[1] ^ 0x55);
-            return tools::InputTable::Inputs{in[0], 0xFF, in[1], 0xFF};
+            return tools::InputTable::Inputs{in[0], 0xFF, in[1], in[2]};
         };
     s.cameras = std::make_shared<std::map<uint32_t, std::vector<uint8_t>>>();
     if (o.one_board_camera) {
@@ -1406,7 +1407,7 @@ void camera_hook(recomp::Context& c, uint32_t pc, void* user) {
         if (g_presses && g_drop_board >= 0) { // (the other cabinet's buttons, 0x5094's words: its camera reads them (shift);
                                               // its frame for this logic count one after this board's, a slave behind)
             auto held = [&](uint64_t frame) {
-                uint8_t in[2] = {0xFF, 0xFF};
+                uint8_t in[3] = {0xFF, 0xFF, 0xFF};
                 for (const Press& p : *g_presses)
                     if (for_board(p.board, static_cast<std::size_t>(g_drop_board)) && frame >= p.frame && frame < p.frame + p.frames)
                         in[p.bank] = static_cast<uint8_t>(in[p.bank] & ~(1u << p.bit));
@@ -2543,7 +2544,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         }
 #endif
         if (o.probe_frame && frame == o.probe_frame && m.index == 0) print_probe(m.real3d, o.probe_x, o.probe_y, frame);
-        if (!o.no_2d && !quiet) m.tilegen.composite(m.screen, o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
+        if (!o.no_2d && !quiet) {
+            m.tilegen.composite(m.screen, o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
+            m3::games::paint_mikhail_labels(m.c, m.screen, m3::TilegenRenderer::kWidth);
+        }
         // (tests: GAMERUN_2D_HASH=1, each frame's 2D layers hashed, their sides and marks too: the tile generator's work)
         if (static const bool hash_2d = std::getenv("GAMERUN_2D_HASH") != nullptr; hash_2d && !o.no_2d && !quiet) {
             uint64_t h = 0xCBF29CE484222325ull;
@@ -2694,7 +2698,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 std::printf("\n");
             }
         // --press: inputs held for the coming frame (active low).
-        uint8_t in[2] = {0xFF, 0xFF};
+        uint8_t in[3] = {0xFF, 0xFF, 0xFF};
         for (const Press& p : o.presses)
             if (for_board(p.board, m.index) && frame >= p.frame && frame < p.frame + p.frames)
                 in[p.bank] = static_cast<uint8_t>(in[p.bank] & ~(1u << p.bit));
@@ -2712,6 +2716,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         }
         m.bus.inputs.bank0 = in[0];
         m.bus.inputs.controls = in[1];
+        m.bus.inputs.controls2 = in[2];
         if (o.replay && m.index == 0) replay_frame(m, *o.replay, frame);
         if (o.input_log && m.index == 0) { // --inputs: main RAM checked, the run's writes made, the next frame's inputs set
             const auto& frames = o.input_log->frames;
@@ -3228,7 +3233,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                             ? character(view, ram::kPlayer + static_cast<uint32_t>(o.teammate_owner) * ram::kSlot).health > 0
                             : o.teammate_room_state->owner_playing.load();
                         choice = o.teammate_room_state->policy.sample(view, o.teammate_owner, frame,
-                                                                     o.teammate_orders->latest.load(), owner_playing, gate);
+                                                                     o.teammate_orders->latest.load(), owner_playing, gate, m.c.mikhail_cursor);
                     }
                     put(at, {choice.bank0, 0xFF, choice.controls, 0xFF});
                 }
@@ -4122,12 +4127,12 @@ void made_blocks(Machine& m, tools::Turns& turns, uint64_t write_at, uint32_t sl
             // (its buttons word: what 0x5094 makes of its inputs each frame, held ones set, the system
             // board's 0x04 under select 0 in bits 0-7, 0x08 in 8-15, 0x0C in 16-23, 0x04 under select 1
             // in 24-31, its EEPROM's data line idle (high); from its --press list for this frame)
-            uint8_t in[2] = {0xFF, 0xFF};
+            uint8_t in[3] = {0xFF, 0xFF, 0xFF};
             if (g_presses)
                 for (const Press& p : *g_presses)
                     if (for_board(p.board, m.index) && bf >= p.frame && bf < p.frame + p.frames)
                         in[p.bank] = static_cast<uint8_t>(in[p.bank] & ~(1u << p.bit));
-            next[(rec + 0x04) / 4] = ~(uint32_t(in[0]) | uint32_t(in[1]) << 8 | 0xFFu << 16 | 0xFFu << 24);
+            next[(rec + 0x04) / 4] = ~(uint32_t(in[0]) | uint32_t(in[1]) << 8 | uint32_t(in[2]) << 16 | 0xFFu << 24);
             if (const auto b = buttons.find(logic); b != buttons.end()) next[(rec + 0x04) / 4] = b->second;
             // (its player's fields as board 0 had them as it wrote its own record of this logic count, the
             // same point of the frame's code: --camera-test-free's hook; else as board 0 has them now)
@@ -4853,6 +4858,7 @@ int gamerun_main(int argc_given, char** argv_given) {
             o.eeprom_files.push_back({board, path});
         }
         else if (arg == "--clock" && i + 1 < argc) o.clock = std::strtoll(argv[++i], nullptr, 0);
+        else if (arg == "--mikhail") o.mikhail = true;
         else if (arg == "--net-host" && i + 1 < argc) o.net_host = argv[++i];
         else if (arg == "--direct-host" && i + 1 < argc) {
             unsigned seats = 0, port = 0;
@@ -4883,7 +4889,7 @@ int gamerun_main(int argc_given, char** argv_given) {
         }
         else if (arg == "--bot-fighter" && i + 1 < argc) {
             const std::string_view value = argv[++i];
-            if (value.size() != 1 || value.front() < '0' || value.front() > '3') return 2;
+            if (value.size() != 1 || value.front() < '0' || static_cast<std::size_t>(value.front() - '0') >= tools::spikebot::kFighterNames.size()) return 2;
             o.teammate_fighter = static_cast<tools::spikebot::Fighter>(value.front() - '0');
         }
         else if (arg == "--bot-lan" && i + 2 < argc) {
@@ -5362,20 +5368,26 @@ int gamerun_main(int argc_given, char** argv_given) {
     // waits for the start), then this process's own cabinet alone, its link the room's
     static std::unique_ptr<net::DirectRoom> direct_room;
     std::jthread direct_bot_end;
+    if (o.teammate_fighter == tools::spikebot::Fighter::mikhail && !o.mikhail) {
+        std::fprintf(stderr, "gamerun: a Mikhail Bot requires a room with extra fighters\n");
+        return 2;
+    }
     if (o.direct_seats || !o.direct_join.empty()) {
         if (networked || o.boards != 1 || o.load_state || o.net_replay) {
             std::fprintf(stderr, "gamerun: --direct-host/--direct-join run one board from power-on, no other network play\n");
             return 2;
         }
         o.real_netboard = false;
+        const uint64_t standard_build = tools::direct_build_id(tools::build_id(roms, functions.size(), nullptr));
+        const uint64_t room_build = o.mikhail ? tools::mikhail_room_build(standard_build) : standard_build;
         direct_room = std::make_unique<net::DirectRoom>(
-            tools::direct_build_id(tools::build_id(roms, functions.size(), nullptr)),
+            room_build,
             [](const std::string& s) { std::printf("%s%s\n", s.c_str(), net_time_said().c_str()), std::fflush(stdout); },
             static_cast<bool>(o.teammate_orders));
         const bool hosting = o.direct_seats != 0;
         const std::string name = o.teammate_orders ? o.teammate_name : hosting ? "host" : "player";
         if (!hosting && o.direct_join == "lan") { // (--direct-join lan: the first room the LAN's beacons offer, as the window)
-            net::DirectDiscovery discovery(tools::direct_build_id(tools::build_id(roms, functions.size(), nullptr)));
+            net::DirectDiscovery discovery(room_build);
             if (!discovery.open()) {
                 std::fprintf(stderr, "gamerun: direct: can't look for rooms: %s\n", discovery.error().c_str());
                 return 1;
@@ -5397,7 +5409,6 @@ int gamerun_main(int argc_given, char** argv_given) {
         // (internet rooms: --lobby URL with --direct-host (--direct-private: by its code only), or --direct-join code:CODE)
         static tools::DirectLobby direct_lobby;
         const bool by_lobby = hosting ? !o.lobby_url.empty() : o.direct_join.rfind("code:", 0) == 0;
-        const uint64_t room_build = tools::direct_build_id(tools::build_id(roms, functions.size(), nullptr));
         std::string why;
         if (by_lobby) {
             const std::string url = o.lobby_url.empty() ? std::string(net::kLobbyUrl) : o.lobby_url;
@@ -5528,6 +5539,7 @@ int gamerun_main(int argc_given, char** argv_given) {
             const std::vector<uint8_t> bytes = tools::read_file(o.load_state);
             build = tools::net_record::build_with_state(build, bytes); // (the window's SPIKEOUT_TEST_NET_STATE the same)
         }
+        if (o.mikhail) build = tools::mikhail_room_build(build);
         netplay = std::make_unique<tools::NetPlay>(inputs, build,
                                                    [](const std::string& s) { std::printf("net: %s%s\n", s.c_str(), net_time_said().c_str()), std::fflush(stdout); });
         // (a problem the window would save a bundle for, tools/problem_report.hpp: here only said, for the tests)
@@ -6077,6 +6089,8 @@ int gamerun_main(int argc_given, char** argv_given) {
         machines.push_back(std::make_unique<Machine>(i, roms, functions));
         machines.back()->c.set_blocks(blocks);
         m3::games::install_spikeout_hooks(machines.back()->c);
+        machines.back()->c.mikhail_enabled = o.mikhail;
+        machines.back()->c.mikhail_linked = o.boards > 1 || g_direct_room;
         if (o.friendly_fire_seat >= 0 && i == 0)
             machines.back()->friendly_fire.observe(machines.back()->c, machines.back()->timing,
                 o.friendly_fire_seat, static_cast<int>(o.boards), [&](const auto& hit) { return hit.dealt == o.friendly_fire_dealt; });

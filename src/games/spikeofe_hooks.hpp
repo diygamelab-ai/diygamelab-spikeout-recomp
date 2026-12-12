@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 
 namespace recomp {
 class Context;
@@ -11,12 +12,22 @@ class Context;
 
 namespace m3::games {
 
+// Active-low bit on the second controls port, carried in the arcade link's input word.
+inline constexpr uint8_t kSwordControl = 1;
+
+// Native link screens translate their fighter IDs through four-entry picture tables.
+inline constexpr uint32_t kLinkGroupCopyChoice = 0x12980;
+inline constexpr uint32_t kLoadArcadePicture = 0x092EC;
+inline constexpr uint32_t kDrawArcadePicture = 0x0948C;
+inline constexpr uint32_t kDrawArcadePictureAt = 0x06C24;
+
 inline constexpr uint32_t kSpikeoutDamageStore = 0x227B8;
 
 // Calls the hooks at the blocks kHooks names (games/spikeofe.cpp).
 void install_spikeout_hooks(recomp::Context& c);
 // The hooks themselves, for a tool's own hook to pass the others on to.
 void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
+void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend = 0, int hud_shift = 0);
 // The game's waits (the vblank wait's loop 0x36E08, the main loop's 0x36EF8, 0x36F24 and 0x36F44: each reading until
 // an interrupt changes what it waits for) gone round at once up to the next thing due, rather than spun
 // (recomp::Context::skip_loop: the same state, its time not spent). On unless turned off (gamerun and spikeout

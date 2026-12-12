@@ -36,12 +36,16 @@
 // screen's pictures (0x39-0x3c) and the ranking's (0x81) fade out at their edges: fades.
 #include "games/spikeofe_hooks.hpp"
 
+#include "games/mikhail_name_mask.hpp"
 #include "recomp/context.hpp"
+#include "runtime/real3d_render.hpp"
 #include "runtime/tile_sides.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <string_view>
 #include <cstdlib>
 
 namespace m3::games {
@@ -352,7 +356,618 @@ void clear(recomp::Context& c) {
 } // namespace
 
 namespace {
+constexpr uint32_t kPlayerBase = 0x1A0000, kPlayerStride = 0x4000;
+bool is_player(uint32_t actor) {
+    const uint32_t offset = actor - kPlayerBase;
+    return offset < 4 * kPlayerStride && offset % kPlayerStride == 0;
+}
+constexpr uint32_t kActorId = 0x3F00, kActorProfile = 0x50, kAction = 0x3C;
+constexpr uint32_t kMikhailProfile = 0xFFF2C29C, kLocalPlayer = 0x104024;
+constexpr uint8_t kWhite = 1, kFinalMikhail = 0x4F;
+constexpr uint8_t kMikhailChoice = 4;
+constexpr uint32_t kOpenFighterSelect = 0x75CA0, kMoveFighterCursor = 0x75F58;
+constexpr uint32_t kCommitFighter = 0x4AC2C, kFighterSelectObject = 0x104134;
+constexpr uint32_t kSpawnFighterChoice = 0x73360, kRestoreFighterChoice = 0x5A2E4;
+constexpr uint32_t kSaveCheckpointFighter = 0x72CCC;
+constexpr uint32_t kFighterRecords = 0x140014;
+constexpr uint32_t kOpenContinueSelect = 0x4B7CC, kMoveContinueCursor = 0x4B89C;
+constexpr uint32_t kCommitContinue = 0x4B8E8, kApplyContinueChoice = 0x5B374;
+constexpr uint32_t kContinueCursor = 0x106242, kLocalFighterChoice = 0x140125;
+constexpr uint32_t kLoadProfile = 0x1E5F8, kProfileLoaded = 0x1E634, kRunAction = 0x1EDE4;
+constexpr uint32_t kAllocateWeapon = 0x39CDC, kAllocatePrimaryReturn = 0x1E550, kEquipWeapons = 0x3D790;
+constexpr uint32_t kInputScriptSelected = 0x239D8;
+constexpr uint32_t kSelectExpression = 0x35F58, kSelectDefaultFace = 0x35F68;
+constexpr uint32_t kMikhailInputScript = 0xFFF204E0, kWhiteInputScript = 0xFFF290CC;
+constexpr uint32_t kHeldItems = 0x3498; // Two 16-bit object IDs, zero for an empty hand.
+constexpr uint32_t kHeldHandFlags = 0x349D, kHeldAttackData = 0x34B4;
+constexpr uint32_t kItemObjects = 0x1F3F44, kItemObjectSize = 0xBC, kMaxItemObject = 0x105;
+constexpr uint32_t kBossSwordType = 0x2A, kBossSwordDescriptor = 0xFFF6FD34;
+constexpr uint16_t kIdle = 0x15E;
+constexpr uint8_t kBeatButton = 0x01, kChargeButton = 0x02, kShiftButton = 0x04;
+constexpr uint8_t kAttackButtons = 0x0F, kDirections = 0xF0;
+constexpr uint32_t kQueuedAction = 0x38, kActionFlags = 0x44;
+constexpr uint32_t kIdleFlag = 0x00400000, kWalkFlag = 0x00200000, kRunFlag = 0x00000004;
+// The guest's action dispatcher starts a dash with command class 0x0C.
+constexpr uint32_t kDashCommand = 0x0C000000;
+constexpr uint16_t kBeatChain[] = {0xAEA, 0xAE8, 0xAE9};
+constexpr uint16_t kChargeQuick = 0xA06, kChargeShort = 0xA07, kChargeMiddle = 0xA08;
+constexpr uint8_t kShortChargeTicks = 10, kMiddleChargeTicks = 24, kFullChargeTicks = 50;
+constexpr uint16_t kNativeChargeTurn = 0x14E, kNativeShiftBeatTurn = 0x56F;
+constexpr uint16_t kShiftStance = 0x74D, kForwardShiftBeat = 0xAE7;
+// Observed on the original Area 53 boss: flash, sword strike 8 ticks later,
+// and the fire follow-up 40 ticks after the sword strike when it connects.
+constexpr uint16_t kWindup = 0x8E6, kSword = 0xD1A, kFire = 0xD1B;
+
+// The original arena uploads Mikhail's eight tiles (with mipmaps) from CROM
+// bank 7 into the enemy atlas at y=1536. P1's model uses y=1024 instead.
+// Reuse White's texture destinations, including the other linked players' atlases.
+constexpr uint32_t kCopyCharacterTexture = 0x58934, kCopyQueuedTextureReturn = 0x5882C;
+constexpr uint32_t kUploadCharacterTexture = 0x588A8, kUploadQueuedTextureReturn = 0x58840;
+constexpr uint32_t kTextureStaging = 0x694008;
+constexpr uint32_t kCostumeCompareWaiting = 0x7352C, kCostumeCompareAssigned = 0x735C4;
+constexpr uint32_t kCostumeTask = 0x104114, kFirstCostume = 96;
+constexpr uint32_t kWhiteCostumeTextures = 0xFFF6C8A0, kMikhailTextures = 0xFF7AA304;
+constexpr uint32_t kTextureTileStride = 0xAAA0, kCostumeBank = 7;
+// The upload includes the final 2x2 mip just beyond the stride.
+constexpr size_t kTextureUploadTexels = kTextureTileStride / 2 + 4;
+constexpr uint32_t kTextureTileCount = 8, kWhiteCostumeCount = 4;
+constexpr uint32_t kFirstFighterAtlas = 0xA1924, kFighterAtlasStride = 0x28;
+
+bool mikhail_seat(const recomp::Context& c, uint32_t seat) {
+    return seat < 4 && (c.mikhail_fighters & (1u << seat));
+}
+
+uint8_t mikhail_costume(recomp::Context& c, uint32_t seat) {
+    const uint32_t task = c.read32(kCostumeTask);
+    if (seat >= 4 || task < 0x110000 || task >= 0x120000) return 0;
+    const uint8_t costume = c.read8(task + kFirstCostume + seat);
+    return costume < kWhiteCostumeCount ? costume : 0;
+}
+
+bool has_mikhail_clothing(uint32_t tile) {
+    // Tile 0 is hair and tile 2 holds the face. The lower half of tile 4
+    // contains the gloves and hand details; the upper half has boots and collar.
+    return tile != 0 && tile != 2;
+}
+
+uint16_t recolour_mikhail_clothing(uint16_t texel, uint8_t costume) {
+    const int red = (texel >> 10) & 31, green = (texel >> 5) & 31, blue = texel & 31;
+    // Retain transparency and the warm metal trim in each costume.
+    if (red > blue + 4 && green > blue + 3) return texel;
+
+    struct Pair {
+        std::array<int, 3> cloth, accents;
+    };
+    constexpr std::array colours{
+        Pair{{31, 8, 10}, {15, 16, 18}}, // wine red, charcoal
+        Pair{{8, 16, 31}, {18, 27, 31}}, // navy, ice blue
+        Pair{{8, 25, 12}, {31, 23, 6}},  // forest green, gold
+    };
+    const bool purple = blue >= green + 4 && red >= green + 2;
+    const auto& palette = colours[costume - 1];
+    const auto& tint = purple ? palette.accents : palette.cloth;
+    const int shade = purple ? std::min(31, (2 * red + green + blue) / 2 + 4)
+                             : std::min(31, (red + 2 * green + blue) * 5 / 16);
+    // Carry the underlying folds and highlights through the tint.
+    auto channel = [&](size_t c) { return ((tint[c] * shade + 15) / 31); };
+    return static_cast<uint16_t>((texel & 0x8000) | (channel(0) << 10) | (channel(1) << 5) | channel(2));
+}
+
+void read_mikhail_tile(const RomSet& rom, uint32_t tile, uint8_t costume, std::span<uint16_t> texels) {
+    const uint32_t source = kMikhailTextures + tile * kTextureTileStride;
+    for (size_t i = 0; i < texels.size(); i += 2) {
+        const auto word = rom.read_program32(source + static_cast<uint32_t>(i * 2), kCostumeBank);
+        texels[i] = static_cast<uint16_t>(word);
+        texels[i + 1] = static_cast<uint16_t>(word >> 16);
+    }
+    if (!costume || !has_mikhail_clothing(tile)) return;
+
+    size_t offset = 0;
+    for (int side = 128; side >= 2; side /= 2) {
+        const int block = std::min(side, 8);
+        const int blocks_wide = side / block;
+        const int limit = tile == 4 ? side / 2 : side;
+        for (int y = 0; y < limit; ++y) {
+            const size_t row = offset + static_cast<size_t>((y / block) * blocks_wide * block * block);
+            const int in_block = y % block;
+            for (int x = 0; x < side; x += 2) {
+                // Swizzled pairs of adjacent texels, as in Real3d::store.
+                const size_t pair = row + static_cast<size_t>((x / block) * block * block +
+                    (in_block / 2) * 2 * block + (in_block % 2) * 2 + (x % block / 2) * 4);
+                texels[pair] = recolour_mikhail_clothing(texels[pair], costume);
+                texels[pair + 1] = recolour_mikhail_clothing(texels[pair + 1], costume);
+            }
+        }
+        offset += static_cast<size_t>(side * side);
+    }
+}
+
+void recolour_queued_mikhail_texture(recomp::Context& c) {
+    if (c.cpu.lr != kUploadQueuedTextureReturn || c.bus.crom_bank() != kCostumeBank) return;
+    const uint32_t source_offset = c.cpu.gpr[3] - kMikhailTextures;
+    const uint32_t tile = source_offset / kTextureTileStride;
+    if (tile >= kTextureTileCount || source_offset % kTextureTileStride || !has_mikhail_clothing(tile)) return;
+    for (uint32_t seat = 0; seat < 4; ++seat) {
+        const uint32_t header = c.read32(kFirstFighterAtlas + seat * kFighterAtlasStride + tile * 4);
+        if (header != c.cpu.gpr[4] || !mikhail_seat(c, seat)) continue;
+        const uint8_t costume = mikhail_costume(c, seat);
+        if (!costume) return;
+
+        std::vector<uint16_t> texels(kTextureUploadTexels);
+        read_mikhail_tile(c.bus.roms(), tile, costume, texels);
+        for (size_t i = 0; i < texels.size(); i += 2) {
+            const uint32_t word = (static_cast<uint32_t>(texels[i + 1]) << 16) | texels[i];
+            // The guest's texture copier stores little-endian words for DMA.
+            c.write32(kTextureStaging + static_cast<uint32_t>(i * 2), bswap32(word));
+        }
+        return;
+    }
+}
+
+void redirect_white_texture(recomp::Context& c) {
+    if (c.cpu.lr != kCopyQueuedTextureReturn || c.bus.crom_bank() != kCostumeBank) return;
+    const uint32_t atlas = c.cpu.gpr[5] - kFirstFighterAtlas;
+    if (atlas >= 4 * kFighterAtlasStride || atlas % kFighterAtlasStride ||
+        !(c.mikhail_fighters & (1u << (atlas / kFighterAtlasStride)))) return;
+    const uint32_t tile = c.cpu.gpr[3] / 4;
+    if (tile >= kTextureTileCount || c.cpu.gpr[3] % 4) return;
+    const uint32_t offset = tile * kTextureTileStride;
+    if (c.cpu.gpr[4] != offset) return;
+    for (uint32_t costume = 0; costume < kWhiteCostumeCount; ++costume) {
+        const uint32_t rom_address = 0xFF000000 | (c.read32(kWhiteCostumeTextures + costume * 4) & 0x00FFFFFF);
+        if (c.cpu.gpr[20] == rom_address + offset) {
+            c.cpu.gpr[20] = kMikhailTextures + offset;
+            return;
+        }
+    }
+}
+
+uint32_t sword_object(recomp::Context& c, uint16_t id) {
+    if (!id || id > kMaxItemObject) return 0;
+    const uint32_t object = kItemObjects + id * kItemObjectSize;
+    return c.read32(object + 4) == kBossSwordDescriptor ? object : 0;
+}
+
+bool has_pickup(recomp::Context& c, uint32_t player) {
+    for (uint32_t hand = 0; hand < 4; hand += 2) {
+        const auto id = c.read16(player + kHeldItems + hand);
+        if (id && !sword_object(c, id)) return true;
+    }
+    return false;
+}
+
+void restore_sword(recomp::Context& c, uint32_t player, recomp::Context::MikhailControls& controls) {
+    if (c.read32(player + kHeldItems) || !c.read16(player + 0x3F02) || c.read8(0x10400A) != 7) return;
+    const uint8_t tick = static_cast<uint8_t>(c.read32(0x1000A8));
+    if (static_cast<uint8_t>(tick - controls.sword_retry) < 32) return;
+    controls.sword_retry = tick;
+
+    // The scene script can clear all props after the fighters have been loaded.
+    // Recreate the sword through the same native allocator and hand attachment.
+    const auto saved = c.set_aside();
+    const auto* entry = c.entered;
+    uint32_t sword = controls.parked_sword;
+    const uint32_t parked = sword_object(c, controls.parked_sword);
+    if (parked && c.read32(parked) == 0 && c.read8(parked + 0x57) == c.read8(player + 0x72)) {
+        c.write32(parked, controls.parked_sword_flags);
+    } else {
+        c.cpu.gpr[3] = kBossSwordType;
+        c.call(kAllocateWeapon);
+        sword = c.cpu.gpr[3];
+    }
+    controls.parked_sword = 0;
+    if (sword && sword <= kMaxItemObject) {
+        c.cpu.gpr[3] = player + 0x0C; // the attachment takes a record with position at +4
+        c.cpu.gpr[4] = sword;
+        c.cpu.gpr[5] = 0;
+        c.call(kEquipWeapons);
+    }
+    // Keep the live game clock and scheduler; only the interrupted guest
+    // instruction's registers and intra-function return state need restoring.
+    c.cpu = saved.cpu;
+    c.returned_to = saved.returned_to;
+    c.resume_at = saved.resume_at;
+    c.entered = entry;
+}
+
+void update_sword(recomp::Context& c, uint32_t player, unsigned seat) {
+    auto& controls = c.mikhail_controls[seat];
+    bool held = !(c.bus.inputs.controls2 & kSwordControl);
+    if (c.mikhail_linked) {
+        const uint32_t record = c.read32(0x140018 + seat * 4);
+        if (record < 0x140000 || record >= 0x145000) return;
+        held = ((c.read32(record + 0x104) >> 16) & kSwordControl) != 0;
+    }
+    const bool pressed = held && !controls.sword_button;
+    controls.sword_button = held;
+    if (!c.read16(player + 0x3F02) || c.read8(0x10400A) != 7) return;
+    const auto tick = static_cast<uint8_t>(c.read32(0x1000A8));
+    if (pressed) {
+        controls.sword_sheathed = !controls.sword_sheathed;
+        controls.sword_retry = static_cast<uint8_t>(tick - 32);
+    }
+    // Finish the active attack with its current weapon before changing hands.
+    if (c.read16(player + kAction) != kIdle && !(c.read32(player + kActionFlags) & kWalkFlag)) return;
+    if (!controls.sword_sheathed) {
+        restore_sword(c, player, controls);
+        return;
+    }
+    bool removed = false;
+    for (uint32_t hand = 0; hand < 4; hand += 2) {
+        const auto id = c.read16(player + kHeldItems + hand);
+        const uint32_t object = sword_object(c, id);
+        if (!object) continue;
+        removed = true;
+        controls.parked_sword = id;
+        controls.parked_sword_flags = c.read32(object);
+        c.write32(object, 0);
+        c.write16(player + kHeldItems + hand, 0);
+        const auto flag = hand ? 1u : 2u;
+        c.write8(player + kHeldHandFlags, static_cast<uint8_t>(c.read8(player + kHeldHandFlags) & ~flag));
+    }
+    if (removed && !c.read32(player + kHeldItems)) c.write32(player + kHeldAttackData, 0);
+}
+
+void queue_mikhail_attack(recomp::Context& c, uint32_t player) {
+    const unsigned seat = (player - kPlayerBase) / kPlayerStride;
+    auto& m = c.mikhail_controls[seat];
+    // Use the logic clock shared with linked input records. The display
+    // wait clears the vblank byte at 0x100038 after synchronization.
+    const uint8_t tick = static_cast<uint8_t>(c.read32(0x1000A8));
+    const uint8_t elapsed = tick - m.tick;
+    const uint16_t action = c.read16(player + kAction);
+    uint8_t controls = static_cast<uint8_t>(~c.bus.inputs.controls);
+    if (c.mikhail_linked) {
+        // The game's link has already chosen the current input record for
+        // each seat, including this cabinet's own seat (0x550E0, 0x5C3C0).
+        const uint32_t record = c.read32(0x140018 + seat * 4);
+        if (record < 0x140000 || record >= 0x145000) return;
+        controls = static_cast<uint8_t>(c.read32(record + 0x104) >> 8);
+    }
+    const uint8_t held = controls & kAttackButtons;
+    const uint8_t pressed = held & ~m.held;
+    const uint8_t released = m.held & ~held;
+    m.tick = tick;
+    m.held = held;
+    const bool armed = has_pickup(c, player);
+    const auto age = [elapsed](uint8_t n) {
+        return static_cast<uint8_t>(n > elapsed ? n - elapsed : 0);
+    };
+    m.beat_buffer = age(m.beat_buffer);
+    m.combo_age = age(m.combo_age);
+    if (!m.combo_age) m.combo = 0;
+
+    // This is before the guest consumes its queued action for the frame.
+    // The guest also queues attacks on its own, so clear its entry when we
+    // own the input, and reset its progress byte when replacing an action.
+    const auto queue = [&](uint16_t move) {
+        c.write32(player + kQueuedAction, move);
+        c.write8(player + 0x6C, 0);
+    };
+    const uint16_t animation_frame = c.read16(player + kAction + 2);
+    if (m.charge_move) {
+        if (m.charge_move == 1 && action == kWindup) {
+            if (animation_frame >= 8) {
+                queue(kSword);
+                m.charge_move = 2;
+            }
+            return;
+        }
+        if (m.charge_move == 2 && action == kSword) {
+            // This attack's native contact flag can be set before the HP
+            // store (including a finish on an enemy with less HP left).
+            m.hit = m.hit || (c.read32(player + 0x4C) & 0x40000000u);
+            if (animation_frame >= 40) {
+                if (m.hit) queue(kFire);
+                m.charge_move = 0;
+            }
+            return;
+        }
+        m.charge_move = 0;
+    }
+
+    const uint32_t flags = c.read32(player + kActionFlags);
+    const uint32_t queued = c.read32(player + kQueuedAction);
+    const bool running = (flags & kRunFlag) || (queued & 0xFF000000u) == kDashCommand;
+    const bool can_release = action == kIdle || (flags & kWalkFlag) || (armed && (flags & kIdleFlag));
+
+    if ((held == kChargeButton || released == kChargeButton) && running) {
+        // Keep the native dash, and require a fresh press after it cancels
+        // the charge. Continuing to hold Charge must not start over.
+        m.charge = 0;
+        return;
+    }
+    if (held == kChargeButton) {
+        if (pressed & kChargeButton) m.charge = 1;
+        else if (m.charge) m.charge = static_cast<uint8_t>(std::min(60, m.charge + elapsed));
+        // The native fallback can queue a half-turn even with no target.
+        // Suppress Charge attacks here and leave movement/reactions intact.
+        if (queued == kNativeChargeTurn ||
+            (can_release && (queued == kChargeQuick || (armed && queued && queued <= 0x1FFF)))) queue(0);
+        return;
+    }
+    if ((released & kChargeButton) && m.charge) {
+        const uint8_t charge = m.charge;
+        m.charge = 0;
+        if (held || !can_release) return;
+        m.combo = m.combo_age = m.beat_buffer = 0;
+        if (charge >= kFullChargeTicks) {
+            queue(kWindup);
+            m.charge_move = 1;
+            m.hit = false;
+        } else {
+            if (charge >= kMiddleChargeTicks) queue(kChargeMiddle);
+            else if (charge >= kShortChargeTicks) queue(kChargeShort);
+            else queue(kChargeQuick);
+        }
+        return;
+    }
+    m.charge = 0;
+
+    // The native Shift stance can start the rear attack after Beat has
+    // already been released. Check the stance as well as the held buttons.
+    const bool shift_beat = held == (kShiftButton | kBeatButton) || action == kShiftStance;
+    if (shift_beat && !(controls & kDirections) && queued == kNativeShiftBeatTurn) {
+        queue(kForwardShiftBeat);
+        m.beat_buffer = m.combo = m.combo_age = 0;
+        return;
+    }
+
+    if (armed) {
+        m.beat_buffer = m.combo = m.combo_age = 0;
+        return;
+    }
+
+    if (pressed == kBeatButton && held == kBeatButton) m.beat_buffer = 26;
+    const bool following = m.combo && action == kBeatChain[m.combo - 1] && animation_frame >= 20;
+    if (!m.beat_buffer || (action != kIdle && !following)) return;
+    queue(kBeatChain[m.combo]);
+    m.beat_buffer = 0;
+    m.combo = (m.combo + 1) % 3;
+    m.combo_age = 65;
+}
+
+void mikhail_hook(recomp::Context& c, uint32_t pc) {
+    if (pc == 0x1A804) {
+        c.mikhail_teammate_name_tiles.fill(0);
+        return;
+    }
+    // Keep the fifth fighter on the wire. The native cabinet previews only
+    // have four IDs, so give their picture cache White's valid resources.
+    // The linked roster, checkpoint and fighter palette keep their own IDs.
+    constexpr uint32_t local_fighter_pictures = 0x8F49C;
+    constexpr uint32_t other_fighter_pictures = 0x8F5C8;
+    if (pc == kLinkGroupCopyChoice) {
+        if (c.cpu.gpr[5] == kMikhailChoice) c.cpu.gpr[5] = kWhite;
+        return;
+    }
+    if (pc == kLoadArcadePicture || pc == kDrawArcadePictureAt) {
+        const auto caller = c.cpu.lr;
+        const bool local_preview = (pc == kLoadArcadePicture && (caller == 0x128B4 || caller == 0x16388)) ||
+                                   (pc == kDrawArcadePictureAt && caller == 0x129D0);
+        if (local_preview && c.read8(kLocalFighterChoice) == kMikhailChoice) {
+            const auto picture = c.read16(local_fighter_pictures + 2 * kWhite);
+            c.cpu.gpr[pc == kLoadArcadePicture ? 4 : 5] = picture;
+        }
+        return;
+    }
+    if (pc == kDrawArcadePicture) {
+        constexpr uint32_t teammate_hud_return = 0x1AC58;
+        if (c.cpu.lr == teammate_hud_return) {
+            // The game's HUD has already chosen the player's row and column.
+            const auto seat = c.cpu.gpr[23];
+            if (mikhail_seat(c, seat))
+                c.mikhail_teammate_name_tiles[seat] = static_cast<uint16_t>(c.cpu.gpr[11]);
+        }
+        if (c.cpu.lr == 0x162A8 && c.cpu.gpr[23] < 4) {
+            const auto record = c.read32(kFighterRecords + (c.cpu.gpr[23] + 1) * 4);
+            if (c.read8(record + 0x25) == kMikhailChoice)
+                c.cpu.gpr[4] = c.read16(other_fighter_pictures + 2 * kWhite);
+        }
+        return;
+    }
+    if (pc == kLoopTop) {
+        // Keep the fifth ID in circulation while a choice is being applied.
+        // Once in play, the native late-join handshake needs a roster ID it
+        // knows. The checkpoint supplies Mikhail's identity to the newcomer.
+        constexpr uint32_t continue_flags = 0x380;
+        if (c.mikhail_linked && c.mikhail_fighters && c.read8(kLocalFighterChoice) == kMikhailChoice &&
+            c.read32(0x104008) == 0x07090709 && !(c.read32(0x106004) & continue_flags)) {
+            const uint32_t player = c.read32(kLocalPlayer);
+            if (is_player(player) && mikhail_seat(c, (player - kPlayerBase) / kPlayerStride) &&
+                c.read32(player + kActorProfile) == kMikhailProfile)
+                c.write8(kLocalFighterChoice, kWhite);
+        }
+        return;
+    }
+    if (pc == kSpawnFighterChoice) {
+        const auto record_index = c.cpu.gpr[3];
+        const auto seat = c.cpu.gpr[18];
+        if (record_index < 5 && seat < 4) {
+            const auto record = c.read32(kFighterRecords + record_index * 4);
+            if (record < 0x140000 || record >= 0x145000) return;
+            const auto choice = c.read8(record + 0x25);
+            if (choice == kMikhailChoice) {
+                c.mikhail_fighters |= static_cast<uint8_t>(1u << seat);
+                // The game's stage-entry resources only have four player entries.
+                // Keep its native placeholder distinct from the synchronized choice above.
+                c.write8(record + 0x25, kWhite);
+            } else if (choice < kMikhailChoice) {
+                c.mikhail_fighters &= static_cast<uint8_t>(~(1u << seat));
+            }
+        }
+        return;
+    }
+    if (pc == kSaveCheckpointFighter) {
+        // The area snapshot can be the first roster a joining cabinet gets.
+        // Carry the logical fighter instead of its placeholder actor ID.
+        const uint32_t player = c.cpu.gpr[17];
+        if (is_player(player) && mikhail_seat(c, (player - kPlayerBase) / kPlayerStride))
+            c.write8(c.cpu.gpr[19] + 20, kMikhailChoice);
+        return;
+    }
+    if (pc == kRestoreFighterChoice) {
+        // A cabinet joining mid-game loads the area's saved roster rather
+        // than entering from the initial selection or Continue hooks.
+        const uint32_t seat = c.cpu.gpr[4];
+        if (seat >= 4 || c.cpu.gpr[6] != kMikhailChoice) return;
+        c.mikhail_fighters |= static_cast<uint8_t>(1u << seat);
+        c.cpu.gpr[6] = kWhite;
+        // The actor factory consumes the same checkpoint entry later.
+        c.write8(c.cpu.gpr[3] + 20, kWhite);
+        const uint32_t record = c.read32(kFighterRecords + (seat + 1) * 4);
+        if (record >= 0x140000 && record < 0x145000 && c.read8(record + 0x25) == kMikhailChoice)
+            c.write8(record + 0x25, kWhite);
+        return;
+    }
+    if (pc == kApplyContinueChoice) {
+        const auto player = c.cpu.gpr[21];
+        const auto record = c.cpu.gpr[16];
+        if (!is_player(player) || record < 0x140000 || record >= 0x145000) return;
+        const auto choice = c.read8(record + 0x25);
+        if (choice > kMikhailChoice) return;
+        const auto seat = (player - kPlayerBase) / kPlayerStride;
+        const auto mask = static_cast<uint8_t>(1u << seat);
+        const bool was_mikhail = (c.mikhail_fighters & mask) != 0;
+        const bool now_mikhail = choice == kMikhailChoice;
+        if (now_mikhail) {
+            c.mikhail_fighters |= mask;
+            c.write8(record + 0x25, kWhite);
+        } else {
+            c.mikhail_fighters &= static_cast<uint8_t>(~mask);
+        }
+        const bool sheathed = was_mikhail && now_mikhail && c.mikhail_controls[seat].sword_sheathed;
+        c.mikhail_controls[seat] = {};
+        c.mikhail_controls[seat].sword_sheathed = sheathed;
+        // White and Mikhail use the same native slot. Force its costume
+        // upload when their identities change, even if the slot stays White.
+        if (was_mikhail != now_mikhail) c.cpu.gpr[23] = 0xFF;
+        return;
+    }
+    if (pc == kOpenFighterSelect) {
+        c.mikhail_cursor = false;
+        return;
+    }
+    if (pc == kOpenContinueSelect) {
+        // The arcade already preselects the old fighter's native slot.
+        // Recover the actual fighter when that slot was used by Mikhail.
+        const uint32_t player = c.read32(kLocalPlayer);
+        c.mikhail_cursor = is_player(player) &&
+            (c.mikhail_fighters & (1u << ((player - kPlayerBase) / kPlayerStride)));
+        return;
+    }
+    if (pc == kMoveContinueCursor) {
+        const auto input = c.cpu.gpr[17];
+        const bool right = (input & 0x4000) != 0;
+        const bool left = !right && (input & 0x8000) != 0;
+        const auto wrapped = c.cpu.gpr[18];
+        if (c.mikhail_cursor && (left || right)) {
+            c.mikhail_cursor = false;
+            c.cpu.gpr[18] = right ? 0 : 3;
+        } else if ((right && wrapped == 0) || (left && wrapped == 3)) {
+            c.mikhail_cursor = true;
+            c.cpu.gpr[18] = right ? 3 : 0;
+        }
+        if (c.cpu.gpr[18] != wrapped)
+            c.write8(kContinueCursor, static_cast<uint8_t>(c.cpu.gpr[18]));
+        return;
+    }
+    if (pc == kCommitContinue) {
+        if (c.mikhail_cursor) c.write8(kLocalFighterChoice, kMikhailChoice);
+        c.mikhail_cursor = false;
+        return;
+    }
+    if (pc == kMoveFighterCursor) {
+        const auto choice = c.cpu.gpr[17];
+        const auto directions = c.cpu.gpr[16] & 0xF000;
+        // This is the order used by the arcade's 2x2 movement table.
+        const auto direction = 0x8000u >> std::countl_zero(static_cast<uint16_t>(directions));
+        if (c.mikhail_cursor) {
+            if (direction == 0x8000 || direction == 0x2000) c.mikhail_cursor = false;
+            c.cpu.gpr[3] = 0;
+        } else if (choice < 4) {
+            constexpr std::array<uint32_t, 4> outside{
+                0xA000, // Spike: left / up
+                0x5000, // White: right / down
+                0x6000, // Linda: right / up
+                0x9000, // Tenshin: left / down
+            };
+            if (outside[choice] & direction) {
+                c.mikhail_cursor = true;
+                c.cpu.gpr[3] = 0;
+            }
+        }
+        return;
+    }
+    if (pc == kCommitFighter && c.mikhail_cursor) {
+        const auto select = c.read32(kFighterSelectObject);
+        if (select >= 0x100000 && select < 0x140000) c.write8(select + 0x2C, kMikhailChoice);
+        return;
+    }
+    if (pc == kCostumeCompareWaiting || pc == kCostumeCompareAssigned) {
+        // Both native paths load the contender's 8-bit fighter ID and
+        // compare it to r19 immediately after this hook. Make White and
+        // Mikhail separate groups without altering either resource record.
+        constexpr uint32_t no_match = 0x100;
+        auto& fighter = c.cpu.gpr[19];
+        if (fighter == kWhite || fighter == no_match) {
+            const bool requested = mikhail_seat(c, c.cpu.gpr[22] - 1);
+            const bool contender = mikhail_seat(c, c.cpu.gpr[18] - 1);
+            fighter = requested == contender ? kWhite : no_match;
+        }
+        return;
+    }
+    if (pc == kUploadCharacterTexture) {
+        if (c.mikhail_fighters) recolour_queued_mikhail_texture(c);
+        return;
+    }
+    if (pc == kCopyCharacterTexture) {
+        if (c.mikhail_fighters) redirect_white_texture(c);
+        return;
+    }
+    const uint32_t player = c.cpu.gpr[14];
+    if (pc == kSpikeoutDamageStore) {
+        // Direct attack damage carries the attacker's hit data (+0x1A18)
+        // in r9. Confirm this phase only when that hit actually removed HP.
+        const uint32_t attacker = c.cpu.gpr[9] - 0x1A18;
+        if (is_player(attacker) && c.read16(attacker + kAction) == kSword &&
+            static_cast<uint16_t>(c.cpu.gpr[17]) < c.read16(player + 0x3F02))
+            c.mikhail_controls[(attacker - kPlayerBase) / kPlayerStride].hit = true;
+        return;
+    }
+    if (!is_player(player)) return;
+    const auto seat = (player - kPlayerBase) / kPlayerStride;
+    const bool selected = (c.mikhail_fighters & (1u << seat)) != 0;
+    if (pc == kAllocateWeapon && c.cpu.lr == kAllocatePrimaryReturn && c.cpu.gpr[3] == 0 &&
+        selected && !c.mikhail_controls[seat].sword_sheathed) {
+        c.cpu.gpr[3] = kBossSwordType;
+    } else if (pc == kLoadProfile && selected && c.read8(player + kActorId) == kWhite) {
+        c.write8(player + kActorId, kFinalMikhail);
+    } else if (pc == kProfileLoaded && c.read8(player + kActorId) == kFinalMikhail) {
+        c.write8(player + kActorId, kWhite);
+    } else if ((pc == kSelectExpression || pc == kSelectDefaultFace) &&
+               c.read32(player + kActorProfile) == kMikhailProfile) {
+        // The face selector uses the roster ID even after loading Mikhail's
+        // model. Use his face table and skip White's knocked-out face.
+        c.cpu.gpr[4] = kFinalMikhail;
+        if (pc == kSelectExpression) c.cpu.set_crbit(6, true); // The selector already compared r4 against Mikhail.
+    } else if ((pc == kRunAction || pc == kInputScriptSelected) &&
+               c.read32(player + kActorProfile) == kMikhailProfile &&
+               (c.mikhail_linked || c.read32(kLocalPlayer) == player)) {
+        if (pc == kRunAction) {
+            queue_mikhail_attack(c, player);
+        } else {
+            if (selected) update_sword(c, player, seat);
+            if (has_pickup(c, player) && c.cpu.gpr[25] == kMikhailInputScript) {
+                // White's script still provides native pickup-weapon strikes and throws.
+                c.cpu.gpr[25] = kWhiteInputScript;
+            }
+        }
+    }
+}
+
 void hook(recomp::Context& c, uint32_t pc) {
+    if (c.mikhail_enabled) mikhail_hook(c, pc);
     if (pc == kLoopTop) { // (the main loop's top: a branch back to it from link_frame dropped its C++ frames)
         c.restart_landed();
         if (loop_restart && c.restart_allowed()) c.restart_at(pc, kLoopTopCycles);
@@ -381,6 +996,233 @@ void hook(recomp::Context& c, uint32_t pc) {
 } // namespace
 
 void spikeout_hook(recomp::Context& c, uint32_t pc, void*) { hook(c, pc); }
+
+namespace {
+constexpr int kPortraitSize = 192;
+
+std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume) {
+    Real3d memory(rom.region(RomRegionId::Vrom));
+    // Upload the boss's original atlas from the player's CROM into an isolated
+    // renderer. The live game's texture and scene state are never written.
+    constexpr uint32_t texture_header = (1u << 23) | (1u << 20) | (2u << 17) | (2u << 14);
+    std::vector<uint16_t> texels(kTextureUploadTexels);
+    for (uint32_t tile = 0; tile < kTextureTileCount; ++tile) {
+        read_mikhail_tile(rom, tile, costume, texels);
+        memory.upload_texture(texture_header | (tile / 2 * 4) | ((tile % 2 * 4) << 7), texels);
+    }
+
+    // ROM model references for the normal face, hair and three moving locks.
+    // Offsets are a fixed pose in head space (+X forward, +Z up).
+    const Mat4 camera{{-.25f, 0, .968246f, 0, .968246f, 0, .25f, 0,
+                       0, 1, 0, 0, .045f, .035f, -.95f, 1}};
+    auto model = [&](uint32_t address, float x, float y, float z) {
+        auto offset = Mat4::identity();
+        offset.m[12] = x;
+        offset.m[13] = y;
+        offset.m[14] = z;
+        return Real3dSceneBuilder::PreviewModel{address, camera * offset, 0};
+    };
+    auto upper_body = [&](uint32_t address, float x, float y, float z) {
+        const Mat4 offset{{-.0617f, 0, .9981f, 0, -.9981f, 0, -.0617f, 0,
+                           0, -1, 0, 0, x, y, z, 1}};
+        return Real3dSceneBuilder::PreviewModel{address, camera * offset, 0};
+    };
+    const std::array models{
+        upper_body(0x320AC7, .0886f, -.0482f, -.3660f),
+        upper_body(0x320A42, .0508f, -.0483f, -.0870f),
+        model(0x31F139, 0, 0, 0),
+        model(0x31F447, .09473f, -.04833f, -.00440f),
+        model(0x31FD7C, -.10889f, -.02051f, -.01367f),
+        model(0x31FCDE, -.04394f, -.12207f, -.04346f),
+        model(0x31FC40, .07374f, -.12793f, .04931f),
+    };
+    Real3dScene::Viewport view;
+    view.width = view.height = kPortraitSize;
+    view.left = view.bottom = -.27f;
+    view.right = view.top = .27f;
+    view.cota = kPortraitSize / (2 * view.top);
+    view.sun = {-.45f, .38f, .81f};
+    view.sun_intensity = .65f;
+    view.ambient = .45f;
+    Real3dRenderer renderer(1);
+    renderer.render_preview(memory, view, models);
+
+    std::vector<uint32_t> portrait;
+    portrait.reserve(kPortraitSize * kPortraitSize);
+    const auto pixels = renderer.image();
+    for (int y = 0; y < kPortraitSize; ++y) {
+        const auto row = pixels.subspan(static_cast<size_t>(y) * Real3dRenderer::kWidth, kPortraitSize);
+        portrait.insert(portrait.end(), row.begin(), row.end());
+    }
+    return portrait;
+}
+
+const std::vector<uint32_t>& mikhail_portrait(recomp::Context& c, uint8_t costume) {
+    auto& portrait = c.mikhail_portraits[costume];
+    if (portrait.empty()) portrait = render_mikhail_portrait(c.bus.roms(), costume);
+    return portrait;
+}
+
+struct FighterOverlay {
+    std::span<uint32_t> pixels;
+    int width, extend;
+
+    void rect(int x, int y, int w, int h, uint32_t colour) const {
+        for (int line = y; line < y + h; ++line) {
+            auto row = pixels.subspan(static_cast<size_t>(line * width + x + extend), w);
+            std::fill(row.begin(), row.end(), colour);
+        }
+    }
+
+    void label(int x, int y, std::string_view title, uint32_t colour, int scale = 1) const {
+        struct Glyph {
+            char letter;
+            std::array<uint8_t, 7> rows;
+        };
+        static constexpr Glyph glyphs[]{
+            {'1', {4,12,4,4,4,4,14}}, {'2', {14,17,1,2,4,8,31}}, {'/', {1,1,2,4,8,16,16}},
+            {'A', {14,17,17,31,17,17,17}}, {'B', {30,17,17,30,17,17,30}},
+            {'C', {14,17,16,16,16,17,14}}, {'D', {30,17,17,17,17,17,30}}, {'E', {31,16,16,30,16,16,31}},
+            {'F', {31,16,16,30,16,16,16}}, {'G', {14,17,16,23,17,17,14}},
+            {'H', {17,17,17,31,17,17,17}}, {'I', {31,4,4,4,4,4,31}},
+            {'K', {17,18,20,24,20,18,17}}, {'L', {16,16,16,16,16,16,31}},
+            {'M', {17,27,21,21,17,17,17}}, {'O', {14,17,17,17,17,17,14}},
+            {'R', {30,17,17,30,20,18,17}}, {'S', {15,16,16,14,1,1,30}},
+            {'T', {31,4,4,4,4,4,4}}, {'X', {17,17,10,4,10,17,17}},
+            {'<', {0,2,4,8,4,2,0}}, {'>', {0,8,4,2,4,8,0}},
+            {'^', {4,10,17,0,0,0,0}},
+        };
+        for (char letter : title) {
+            for (const auto& glyph : glyphs) {
+                if (letter != glyph.letter) continue;
+                for (int row = 0; row < 7; ++row)
+                    for (int column = 0; column < 5; ++column)
+                        if (glyph.rows[row] & (16 >> column))
+                            rect(x + column * scale, y + row * scale, scale, scale, colour);
+                break;
+            }
+            x += 6 * scale;
+        }
+    }
+
+    void mikhail_name(int x, int y, int w, int h, uint32_t ink, uint32_t backdrop) const {
+        constexpr int source_w = static_cast<int>(kMikhailNameMask[0].size());
+        constexpr int source_h = static_cast<int>(std::size(kMikhailNameMask));
+        for (int dy = 0; dy < h; ++dy) {
+            const int top = dy * source_h / h;
+            const int bottom = std::max(top + 1, (dy + 1) * source_h / h);
+            for (int dx = 0; dx < w; ++dx) {
+                const int left = dx * source_w / w;
+                const int right = std::max(left + 1, (dx + 1) * source_w / w);
+                int coverage = 0;
+                for (int sy = top; sy < bottom; ++sy)
+                    for (int sx = left; sx < right; ++sx) {
+                        const char digit = kMikhailNameMask[sy][sx];
+                        coverage += digit <= '9' ? digit - '0' : digit - 'a' + 10;
+                    }
+                const int max_coverage = 15 * (right - left) * (bottom - top);
+                uint32_t pixel = 0xFF000000;
+                for (int channel = 0; channel < 24; channel += 8) {
+                    const auto fg = (ink >> channel) & 255, bg = (backdrop >> channel) & 255;
+                    pixel |= ((fg * coverage + bg * (max_coverage - coverage)) / max_coverage) << channel;
+                }
+                pixels[static_cast<size_t>((y + dy) * width + extend + x + dx)] = pixel;
+            }
+        }
+    }
+
+    void portrait(int x, int y, int w, int h, std::span<const uint32_t> picture, int crop = 0) const {
+        const int size = kPortraitSize - 2 * crop;
+        for (int dy = 0; dy < h; ++dy) {
+            for (int dx = 0; dx < w; ++dx) {
+                const auto p = picture[static_cast<size_t>((crop + dy * size / h) * kPortraitSize + crop + dx * size / w)];
+                if (p >> 24) pixels[static_cast<size_t>((y + dy) * width + extend + x + dx)] = p | 0xFF000000u;
+            }
+        }
+    }
+};
+} // namespace
+
+void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift) {
+    if (!c.mikhail_enabled || width < Real3dRenderer::kWidth || extend < 0 ||
+        extend * 2 > width - Real3dRenderer::kWidth ||
+        pixels.size() < static_cast<size_t>(width) * Real3dRenderer::kHeight) return;
+    const FighterOverlay draw{pixels, width, extend};
+    constexpr uint32_t kPanel = 0xFF16171D, kFrame = 0xFFFFC450, kText = 0xFFE8E8EC, kHint = 0xFF9BE1EC;
+    constexpr uint32_t kEmptySlot = 0xFF282A34;
+    constexpr std::array<uint32_t, 4> kHudNameColours{kText, 0xFFFF9B9B, 0xFF9CD9FF, 0xFFB0ED9B};
+    const bool continuing = (c.read32(0x106004) & 0x200) != 0;
+    const bool selecting = c.read16(0x104008) == 0x0501;
+    const auto local = c.read32(kLocalPlayer);
+    // Bit 0 enables the arcade's HUD task. The player remains loaded
+    // through the stage map and tutorial, when the native HUD is hidden.
+    const uint32_t seat = (local - kPlayerBase) / kPlayerStride;
+    const bool local_mikhail = is_player(local) && mikhail_seat(c, seat);
+    const bool show_hud = (c.read32(0x104018) & 1) && c.read16(0x10400A) == 0x0709;
+
+    if (selecting || continuing) {
+        if (!c.mikhail_cursor) {
+            const int x = continuing ? 176 : 288, y = continuing ? 331 : 63;
+            draw.rect(x, y, 142, 17, kPanel);
+            draw.label(x + 7, y + 5, "1/2  EDGE FOR MORE", kHint);
+            return;
+        }
+        const auto& portrait = mikhail_portrait(c, continuing && local_mikhail
+            ? mikhail_costume(c, seat) : 0);
+
+        if (continuing) {
+            // The native title, timer and confirm instructions stay visible.
+            // Cover the four native portraits and their selection outline.
+            draw.rect(50, 144, 396, 100, kPanel);
+            for (const int x : {160, 256, 352}) draw.rect(x, 151, 80, 81, kEmptySlot);
+            draw.rect(59, 146, 90, 96, kFrame);
+            draw.rect(62, 149, 84, 90, kPanel);
+            draw.portrait(65, 151, 78, 78, portrait, 8);
+            draw.mikhail_name(78, 229, 52, 8, kText, kPanel);
+            draw.rect(176, 331, 142, 20, kPanel);
+            draw.label(188, 337, "2/2  < > BACK", kHint);
+        } else {
+            // Leave the arcade countdown at its original top-right position.
+            draw.rect(0, 56, 278, 51, kPanel);
+            draw.rect(0, 107, 496, 234, kPanel);
+            draw.rect(148, 69, 109, 119, kEmptySlot);
+            draw.rect(25, 196, 109, 119, kEmptySlot);
+            draw.rect(148, 196, 109, 119, kEmptySlot);
+            draw.rect(22, 66, 115, 125, kFrame);
+            draw.rect(25, 69, 109, 119, kPanel);
+            draw.portrait(26, 70, 107, 107, portrait);
+            draw.mikhail_name(53, 178, 53, 8, kText, kPanel);
+            draw.label(26, 324, "2/2  < ^ BACK", kHint);
+            draw.portrait(282, 117, 193, 193, portrait);
+            draw.mikhail_name(312, 313, 132, 20, kFrame, kPanel);
+        }
+        return;
+    }
+
+    if (!show_hud) return;
+    const int shift = std::clamp(hud_shift, 0, extend);
+    const FighterOverlay left_hud{pixels, width, extend - shift};
+    const FighterOverlay right_hud{pixels, width, extend + shift};
+    if (local_mikhail) {
+        const auto costume = mikhail_costume(c, seat);
+        const auto& portrait = mikhail_portrait(c, costume);
+        left_hud.rect(11, 18, 27, 37, kPanel);
+        left_hud.portrait(11, 21, 27, 31, portrait, 18);
+        left_hud.rect(43, 8, 51, 15, kPanel);
+        left_hud.mikhail_name(45, 11, 47, 8, kHudNameColours[costume], kPanel);
+    }
+    for (uint32_t other = 0; other < c.mikhail_teammate_name_tiles.size(); ++other) {
+        const auto position = c.mikhail_teammate_name_tiles[other];
+        if (!position || !mikhail_seat(c, other)) continue;
+        const int x = (position & 127) * 4;
+        const int y = (position >> 7) * 8;
+        // The native composite tile map places the health gauge nine tiles
+        // after its origin. Cover the old name up to the gauge.
+        if (x + 72 > Real3dRenderer::kWidth || y + 15 > Real3dRenderer::kHeight) continue;
+        right_hud.rect(x + 12, y + 1, 60, 14, kPanel);
+        right_hud.mikhail_name(x + 15, y + 3, 54, 9, kHudNameColours[mikhail_costume(c, other)], kPanel);
+    }
+}
 
 void set_idle_skip(bool on) { idle_skip.store(on, std::memory_order_relaxed); }
 

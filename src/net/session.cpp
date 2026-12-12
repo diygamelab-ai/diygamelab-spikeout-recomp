@@ -2013,7 +2013,7 @@ struct Session::Impl {
                     country = c.country;
         for (uint8_t s = 0; s < seats; ++s)
             if (s != my_seat && peers[s].present && peers[s].player == player) return; // (already in: our welcome is on its way)
-        if (their_build != build) return refuse("a different game or build");
+        if (their_build != build) return refuse(voice_only ? kDiyRulesUpdate : "a different game or build");
         if (std::any_of(removed_players.begin(), removed_players.end(), [&](const auto& entry) {
                 return entry.first == player || entry.second.same_place(from);
             })) return refuse("Removed from this room by the host.");
@@ -4656,6 +4656,14 @@ bool Session::room_closed() const {
 } // namespace net
 
 namespace net {
+bool Session::set_build_before_join(uint64_t build) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.is_host || m.joining || m.session) return false;
+    m.build = build;
+    return true;
+}
+
 void Session::set_diy_version(const std::string& version,bool capable){std::lock_guard guard(impl_->lock);impl_->my_diy_version=valid_diy_version(version)?version:std::string();impl_->my_voice_capable=!impl_->my_diy_version.empty()&&capable;impl_->diy_sent={};}
 std::string Session::join_refusal() const {std::lock_guard guard(impl_->lock);return impl_->join_refusal;}
 std::string Session::diy_version() const {std::lock_guard guard(impl_->lock);return impl_->my_diy_version;}

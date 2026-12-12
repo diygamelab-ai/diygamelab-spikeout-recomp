@@ -86,15 +86,20 @@ public:
 
     void launch(const std::string& program, const std::string& rom, uint64_t session, std::size_t owner,
                 const net::Address& lan, uint8_t seats, const std::string& code, const std::string& lobby, uint64_t rollback, bool in_progress,
-                const std::vector<std::string>& extra_args = {}, bool arcade_link = false) {
+                const std::vector<std::string>& extra_args = {}, bool arcade_link = false, bool mikhail_room = false) {
         for (Bot& bot : bots_) {
             if (bot.state != State::waiting || bot.in_progress != in_progress) continue;
+            if (bot.fighter == spikebot::Fighter::mikhail && !mikhail_room) {
+                stop(bot, "Mikhail needs a DIY Game Lab room with extra fighters");
+                continue;
+            }
             bot.attempted = true;
             char id[17];
             std::snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(session));
             std::vector<std::string> args{program, "--headless-teammate", rom, "--bot-teammate", bot.name,
                                           std::to_string(owner), id, "--bot-fighter", std::to_string(static_cast<int>(bot.fighter))};
             if (in_progress) args.push_back("--bot-in-progress");
+            if (mikhail_room) args.push_back("--mikhail");
             if (bot.replacement_token)
                 args.insert(args.end(), {"--bot-replacement", std::to_string(bot.replacement_seat), std::to_string(bot.replacement_token)});
             if (arcade_link) {

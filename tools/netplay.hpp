@@ -37,6 +37,11 @@
 
 namespace tools {
 
+// Rooms with extra fighters must agree on their character rules before joining.
+inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
+    return normal_build ^ 0x4D696B6861696C0Aull;
+}
+
 // What two machines must share to play together: the ROMs (sampled) and
 // the recompiled game (its functions), and the protocol.
 // The network board too (`link`, null for the simulated one): its options
@@ -1112,7 +1117,8 @@ inline void lobby_pump(net::LobbyClient& lobby, net::Session& session) {
 inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t build, const std::string& code,
                        const std::string& name, std::string& error, bool watch = false,
                        uint64_t expected_session = 0, net::Session::JoinMode mode = net::Session::JoinMode::any,
-                       const std::optional<net::Address>& local_host = {}) {
+                       const std::optional<net::Address>& local_host = {}, bool* other_build = nullptr) {
+    if (other_build) *other_build = false;
     net::Json m = net::Json::object();
     m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
     if (watch) m.set("watch", true);
@@ -1121,6 +1127,8 @@ inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t 
     const auto joining = lobby.wait_for("joining", 10000);
     if (!joining || (*joining)["t"].as_string() != "joining") {
         error = joining ? (*joining)["why"].as_string() : "the lobby didn't answer";
+        if (other_build)
+            *other_build = error == "that game is on another version" || error.starts_with("that game is on version ");
         return false;
     }
     net::GameInfo game;

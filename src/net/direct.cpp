@@ -402,7 +402,7 @@ struct DirectRoom::Impl {
                 w.str(why);
                 send_raw(d.from, w.out);
             };
-            if (b != build || protocol != kDirectProtocol) return refuse("that room is on another version of the game");
+            if (b != build || protocol != kDirectProtocol) return refuse(voice_only ? kDiyRulesUpdate : "that room is on another version of the game");
             if (std::any_of(removed_players.begin(), removed_players.end(),
                     [&](const Address& address) { return address.same_place(d.from); }))
                 return refuse("Removed from this room by the host.");
@@ -842,6 +842,14 @@ static std::vector<Address> own_candidates(uint16_t port) {
     return out;
 }
 
+bool DirectRoom::set_build_before_join(uint64_t build) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.hosting || m.joining || m.session) return false;
+    m.build = build;
+    return true;
+}
+
 bool DirectRoom::open(uint16_t port) {
     Impl& m = *impl_;
     if (m.socket.is_open()) return true;
@@ -1158,7 +1166,8 @@ std::vector<DirectRoomInfo> DirectDiscovery::poll() {
         info.session = r.u64(), info.name = r.str(), info.seats = r.u8(), info.taken = r.u8(), info.started = r.u8() != 0;
         info.host = d->from;
         info.host.port = r.u16();
-        if (!r.ok || build != build_) continue;
+        if (!r.ok || (build != build_ && (!extra_build_ || build != extra_build_))) continue;
+        info.build = build;
         auto it = std::find_if(rooms_.begin(), rooms_.end(), [&](const Heard& h) { return h.info.session == info.session; });
         if (it == rooms_.end()) rooms_.push_back({info, now});
         else *it = {info, now};
