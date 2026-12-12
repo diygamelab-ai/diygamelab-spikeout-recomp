@@ -227,7 +227,7 @@ else()
 endif()
 
 # Public client ID of the DIY Game Lab GitHub App installed on the fork.
-set(SPIKEOUT_DIY_REPORT_CLIENT_ID "" CACHE STRING "Client ID of the DIY Game Lab issue reporting GitHub App")
+set(SPIKEOUT_DIY_REPORT_CLIENT_ID "Iv23liMiu6EutDaLdpA7" CACHE STRING "Client ID of the DIY Game Lab issue reporting GitHub App")
 if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl AND SPIKEOUT_DIY_REPORT_CLIENT_ID)
     target_sources(m3net PRIVATE src/net/report.cpp)
     target_compile_definitions(m3net PRIVATE SPIKEOUT_DIY_REPORT_CLIENT_ID="${SPIKEOUT_DIY_REPORT_CLIENT_ID}")
