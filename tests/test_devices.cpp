@@ -796,6 +796,61 @@ void build_scene(Real3d& r) {
 
 } // namespace
 
+TEST_CASE("real3d: the same Mikhail head gets a hat only with a player atlas") {
+    std::vector<uint8_t> vrom((0x323080 + 24) * 4);
+    for (const uint32_t head_model : {0x31F139u, 0x323080u}) {
+        Real3d mem(vrom);
+        build_scene(mem);
+        for (uint32_t word = 0; word < 23; ++word) {
+            const uint32_t value = mem.model(0x100 + word) | (word == 6 ? 0x400u : 0u);
+            for (uint32_t byte = 0; byte < 4; ++byte)
+                vrom[(head_model + word) * 4 + byte] = static_cast<uint8_t>(value >> (byte * 8));
+        }
+
+        mem.write_culling_high(2 * 4, bswap32(0x00000300));
+        auto put_node = [&](uint32_t node, uint32_t x_tile, float side, uint32_t sibling) {
+            auto write = [&](uint32_t word, uint32_t value) {
+                mem.write_culling_low((node + word) * 4, bswap32(value));
+            };
+            write(0, 0x11); // translation-only node
+            write(2, 0xC000 | (x_tile << 7)); // texture offset and page 1
+            write(3, 0x7F000); // no LOD table
+            write(4, fbits(3.0f)); // in front of the eye
+            write(5, fbits(side));
+            write(7, 0x01000000 | head_model);
+            write(8, sibling);
+        };
+        put_node(0x300, 4, -.5f, 0x310); // player atlas
+        put_node(0x310, 8,  .5f, 0);     // enemy atlas
+
+        Real3dSceneBuilder builder;
+        Real3dScene scene;
+        builder.set_santa_hats(true, {0, 0x00F4B044, 0, 0});
+        builder.build(mem, scene);
+        CHECK_EQ(scene.models.size(), 2u);
+        unsigned hats = 0;
+        for (const auto& model : scene.models) {
+            CHECK_EQ(model.address, head_model);
+            const auto& hair = scene.polygons.at(model.first_polygon);
+            if (hair.tx == 128) {
+                CHECK(model.polygon_count > 1);
+                ++hats;
+            }
+            else {
+                CHECK_EQ(hair.tx, 256u);
+                CHECK_EQ(model.polygon_count, 1u);
+            }
+        }
+
+        CHECK_EQ(hats, 1u);
+
+        builder.set_santa_hats(false);
+        builder.build(mem, scene);
+        CHECK_EQ(scene.models.size(), 2u);
+        for (const auto& model : scene.models) CHECK_EQ(model.polygon_count, 1u);
+    }
+}
+
 TEST_CASE("real3d: a viewport and a red quad, drawn the same with one thread or four") {
     Real3d mem;
     build_scene(mem);

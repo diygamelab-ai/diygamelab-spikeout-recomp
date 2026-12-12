@@ -247,6 +247,7 @@ public:
         uint32_t address;
         Mat4 pose;
         int texture_page;
+        bool santa_hat = false;
     };
 
     // Render ROM models with an independent camera and lighting.
@@ -272,7 +273,10 @@ public:
     // Scroll fog drawn when the frame has no polygons too, as Supermodel
     // (Real3dScene::background_fog; --fog-over-nothing).
     void set_fog_over_nothing(bool on) { fog_over_nothing_ = on; }
-    void set_santa_hats(bool on) { santa_hats_ = on; }
+    void set_santa_hats(bool on, std::array<uint32_t, 4> mikhail_atlases = {}) {
+        santa_hats_ = on;
+        mikhail_atlases_ = mikhail_atlases;
+    }
     // The culling nodes (24-bit addresses) where the game's models start, and
     // each one's number (Real3dScene::Model::number); null: none. Must outlive
     // the builds that use it.
@@ -309,7 +313,7 @@ private:
     void reset_rotation();
     float culling_float(uint32_t addr) const;
     void decode_model(size_t viewport, const ModelRef& model); // its polygons into the scene
-    void draw_santa_hat(const Real3dScene::Model& head, float alpha);
+    void draw_santa_hat(const Real3dScene::Model& head, float alpha, bool preview = false);
 
     // The models in the polygon ROM (VROM, from 0x100000), read once: each polygon's header and vertices as decoded
     // (real3d_scene.cpp). A copy of the builder starts its own (one each, so builders on different threads share
@@ -338,6 +342,7 @@ private:
     int hud_priority_ = 0, hud_by_ = 0;
     bool fog_over_nothing_ = false; // set_fog_over_nothing
     bool santa_hats_ = false;
+    std::array<uint32_t, 4> mikhail_atlases_{};
     const std::unordered_map<uint32_t, uint32_t>* model_nodes_ = nullptr; // set_model_nodes
     uint32_t model_number_ = Real3dScene::kNoModel;                       // the nearest above, walking down
     // The viewport's frustum planes (words 0x0C-0x13): left u, v; top u, w;

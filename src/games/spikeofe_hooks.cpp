@@ -1017,7 +1017,7 @@ void spikeout_hook(recomp::Context& c, uint32_t pc, void*) { hook(c, pc); }
 namespace {
 constexpr int kPortraitSize = 192;
 
-std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume) {
+std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume, bool santa_hat) {
     Real3d memory(rom.region(RomRegionId::Vrom));
     // Upload the boss's original atlas from the player's CROM into an isolated
     // renderer. The live game's texture and scene state are never written.
@@ -1031,13 +1031,13 @@ std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume
     // ROM model references for the normal face, hair and three moving locks.
     // Offsets are a fixed pose in head space (+X forward, +Z up).
     const Mat4 camera{{-.25f, 0, .968246f, 0, .968246f, 0, .25f, 0,
-                       0, 1, 0, 0, .045f, .035f, -.95f, 1}};
-    auto model = [&](uint32_t address, float x, float y, float z) {
+                       0, 1, 0, 0, .045f, santa_hat ? -.04f : .035f, -.95f, 1}};
+    auto model = [&](uint32_t address, float x, float y, float z, bool hat = false) {
         auto offset = Mat4::identity();
         offset.m[12] = x;
         offset.m[13] = y;
         offset.m[14] = z;
-        return Real3dSceneBuilder::PreviewModel{address, camera * offset, 0};
+        return Real3dSceneBuilder::PreviewModel{address, camera * offset, 0, hat};
     };
     auto upper_body = [&](uint32_t address, float x, float y, float z) {
         const Mat4 offset{{-.0617f, 0, .9981f, 0, -.9981f, 0, -.0617f, 0,
@@ -1047,7 +1047,7 @@ std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume
     const std::array models{
         upper_body(0x320AC7, .0886f, -.0482f, -.3660f),
         upper_body(0x320A42, .0508f, -.0483f, -.0870f),
-        model(0x31F139, 0, 0, 0),
+        model(0x31F139, 0, 0, 0, santa_hat),
         model(0x31F447, .09473f, -.04833f, -.00440f),
         model(0x31FD7C, -.10889f, -.02051f, -.01367f),
         model(0x31FCDE, -.04394f, -.12207f, -.04346f),
@@ -1055,8 +1055,8 @@ std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume
     };
     Real3dScene::Viewport view;
     view.width = view.height = kPortraitSize;
-    view.left = view.bottom = -.27f;
-    view.right = view.top = .27f;
+    view.right = view.top = santa_hat ? .34f : .27f;
+    view.left = view.bottom = -view.right;
     view.cota = kPortraitSize / (2 * view.top);
     view.sun = {-.45f, .38f, .81f};
     view.sun_intensity = .65f;
@@ -1074,9 +1074,9 @@ std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume
     return portrait;
 }
 
-const std::vector<uint32_t>& mikhail_portrait(recomp::Context& c, uint8_t costume) {
-    auto& portrait = c.mikhail_portraits[costume];
-    if (portrait.empty()) portrait = render_mikhail_portrait(c.bus.roms(), costume);
+const std::vector<uint32_t>& mikhail_portrait(recomp::Context& c, uint8_t costume, bool santa_hat = false) {
+    auto& portrait = c.mikhail_portraits[santa_hat][costume];
+    if (portrait.empty()) portrait = render_mikhail_portrait(c.bus.roms(), costume, santa_hat);
     return portrait;
 }
 
@@ -1160,7 +1160,18 @@ struct FighterOverlay {
 };
 } // namespace
 
-void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift) {
+std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
+    std::array<uint32_t, 4> atlases{};
+    if (!c.mikhail_enabled) return atlases;
+    for (uint32_t seat = 0; seat < atlases.size(); ++seat) {
+        const uint32_t player = kPlayerBase + seat * kPlayerStride;
+        if (c.read32(player + kActorProfile) == kMikhailProfile)
+            atlases[seat] = c.read32(kFirstFighterAtlas + seat * kFighterAtlasStride); // tile 0 is hair
+    }
+    return atlases;
+}
+
+void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift, bool santa_hats) {
     if (!c.mikhail_enabled || width < Real3dRenderer::kWidth || extend < 0 ||
         extend * 2 > width - Real3dRenderer::kWidth ||
         pixels.size() < static_cast<size_t>(width) * Real3dRenderer::kHeight) return;
@@ -1186,7 +1197,7 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
             return;
         }
         const auto& portrait = mikhail_portrait(c, continuing && local_mikhail
-            ? mikhail_costume(c, seat) : 0);
+            ? mikhail_costume(c, seat) : 0, santa_hats);
 
         if (continuing) {
             // The native title, timer and confirm instructions stay visible.

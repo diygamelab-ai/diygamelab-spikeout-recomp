@@ -247,7 +247,7 @@ void Real3dSceneBuilder::build(const Real3d& mem, Real3dScene& scene) {
                 }
 }
 
-void Real3dSceneBuilder::draw_santa_hat(const Real3dScene::Model& head, float alpha) {
+void Real3dSceneBuilder::draw_santa_hat(const Real3dScene::Model& head, float alpha, bool preview) {
     using namespace santa_hats;
     struct Fit {
         uint32_t head_address;
@@ -258,15 +258,31 @@ void Real3dSceneBuilder::draw_santa_hat(const Real3dScene::Model& head, float al
     };
     // The four fighter heads keep their model addresses between fighter select and gameplay.
     // Spike's passenger has a separate head transform.
+    constexpr uint32_t kMikhailHead = 0x31f139, kMikhailHeadLow = 0x323080;
     static constexpr Fit fits[] = {
         {0x11c8a7, kPavelVertices, kPavelFaces, .233f, .213f, .252f, .003f, .0f, .102f}, // Spike
         {0x102b63, kPavelVertices, kPavelFaces, .183f, .163f, .187f, .0f, .002f, .112f}, // Spike's passenger
         {0x169925, kDormanVertices, kDormanFaces, .225f, .212f, .240f, .004f, .0f, .122f}, // Linda
         {0x16de14, kDormanVertices, kDormanFaces, .230f, .216f, .242f, .001f, .0f, .116f}, // Tenshin
         {0x172823, kPavelVertices, kPavelFaces, .237f, .215f, .255f, .003f, .0f, .120f}, // White
+        {kMikhailHead, kPavelVertices, kPavelFaces, .238f, .239f, .235f, -.024f, .0f, .126f},
+        {kMikhailHeadLow, kPavelVertices, kPavelFaces, .238f, .239f, .235f, -.024f, .0f, .126f},
     };
     const auto fit = std::ranges::find(fits, head.address, &Fit::head_address);
     if (fit == std::end(fits) || alpha <= 0) return;
+    if ((head.address == kMikhailHead || head.address == kMikhailHeadLow) && !preview) {
+        // The final boss shares this head. The playable fighter uses the hair tile in a player-seat atlas.
+        constexpr uint32_t kTextureLocation = 0x100fbfu; // upload header: X bits 0-5, Y bits 7-11, page bit 20
+        const auto polygons = std::span(scene_->polygons).subspan(head.first_polygon);
+        const bool player_hair = std::ranges::any_of(polygons, [&](const auto& p) {
+            if (!p.textured) return false;
+            const uint32_t location = p.tx / 32 | ((p.ty / 32) << 7) | ((p.page_y / 1024) << 20);
+            return std::ranges::any_of(mikhail_atlases_, [&](uint32_t atlas) {
+                return atlas != 0 && (atlas & kTextureLocation) == location;
+            });
+        });
+        if (!player_hair) return;
+    }
 
     // Keep the hat in the head's polygon range so motion interpolation uses exactly the same transform.
     const auto& m = head.matrix.m;
@@ -704,7 +720,15 @@ void Real3dSceneBuilder::build_preview(const Real3d& mem, Real3dScene& scene,
     for (const auto& model : models) {
         ModelRef ref{model.pose, model.address};
         ref.page = model.texture_page;
+        const auto start = static_cast<uint32_t>(scene.polygons.size());
         decode_model(0, ref);
+        if (model.santa_hat) {
+            Real3dScene::Model head;
+            head.address = model.address;
+            head.matrix = model.pose;
+            head.first_polygon = start;
+            draw_santa_hat(head, 1.0f, true);
+        }
         ++scene.stats.models;
     }
 }

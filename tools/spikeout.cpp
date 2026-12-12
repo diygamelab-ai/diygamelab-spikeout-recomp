@@ -1504,7 +1504,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         built_extend = shared.extend;
         builder.set_extend(built_extend);
         built_christmas_decorations = shared.christmas_decorations;
-        builder.set_santa_hats(built_christmas_decorations);
+        builder.set_santa_hats(built_christmas_decorations,
+                              built_christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
         // (the HUD as the 2D was drawn: the tile generator's shift was set with its extension, a frame ago)
         builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
                                  tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
@@ -1527,9 +1528,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                            drawn ? tilegen.top_real() : std::span<const uint8_t>());
             if (drawn) m3::WideLayer::put_hud(gpu_frame.top_wide, tilegen.hud()); // (Widescreen HUD)
             m3::games::paint_mikhail_labels(c, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
-                                           gpu_frame.extend, drawn ? tilegen.hud_shift() : 0);
+                                           gpu_frame.extend, drawn ? tilegen.hud_shift() : 0, built_christmas_decorations);
         }
-        m3::games::paint_mikhail_labels(c, gpu_frame.top, m3::TilegenRenderer::kWidth);
+        m3::games::paint_mikhail_labels(c, gpu_frame.top, m3::TilegenRenderer::kWidth, 0, 0, built_christmas_decorations);
         tilegen.set_extend(gpu_frame.extend);
         tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
         {
@@ -1664,14 +1665,16 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 run_ms = input_ms = frame_ms = end_ms = 0;
             }
         }
+        const bool christmas_decorations = shared.christmas_decorations;
+        real3d.set_santa_hats(christmas_decorations,
+                             christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
         const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
         if (live_drawn) {
             real3d.set_quads(shared.quads);
-            real3d.set_santa_hats(shared.christmas_decorations);
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
-            m3::games::paint_mikhail_labels(c, live_pixels, kWidth);
+            m3::games::paint_mikhail_labels(c, live_pixels, kWidth, 0, 0, christmas_decorations);
             const auto fighter = live_fighter(bus);
             if (preview_picture && fighter != tools::LiveFighter::none) {
                 std::vector<uint8_t> preview{static_cast<uint8_t>(fighter), live_controls.bits, live_controls.released};
@@ -1735,11 +1738,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const auto drawing = clock::now();
             if (!live_drawn) {
                 real3d.set_quads(shared.quads);
-                real3d.set_santa_hats(shared.christmas_decorations);
                 real3d.render(bus.real3d());
             }
             tilegen.composite(screen, real3d.image());
-            m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth);
+            m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)
             if (early_inputs) pace(); else paced_after = true;

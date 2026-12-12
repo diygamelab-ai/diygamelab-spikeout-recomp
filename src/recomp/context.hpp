@@ -228,7 +228,7 @@ public:
     bool mikhail_cursor = false;
     uint8_t mikhail_fighters = 0;
     // Presentation cache derived from the loaded ROM, outside save/rollback state.
-    std::array<std::vector<uint32_t>, 4> mikhail_portraits;
+    std::array<std::array<std::vector<uint32_t>, 4>, 2> mikhail_portraits; // hat off/on, then costume
     // Positions drawn by the native HUD on this cabinet, keyed by fighter seat.
     std::array<uint16_t, 4> mikhail_teammate_name_tiles{};
 

@@ -3,6 +3,7 @@
 // registers and memory.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -29,7 +30,10 @@ inline constexpr uint32_t kSpikeoutDamageStore = 0x227B8;
 void install_spikeout_hooks(recomp::Context& c);
 // The hooks themselves, for a tool's own hook to pass the others on to.
 void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
-void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend = 0, int hud_shift = 0);
+// Texture upload headers for the hair of each playable Mikhail, indexed by seat. Zero means no Mikhail.
+std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c);
+void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend = 0, int hud_shift = 0,
+                          bool santa_hats = false);
 // The game's waits (the vblank wait's loop 0x36E08, the main loop's 0x36EF8, 0x36F24 and 0x36F44: each reading until
 // an interrupt changes what it waits for) gone round at once up to the next thing due, rather than spun
 // (recomp::Context::skip_loop: the same state, its time not spent). On unless turned off (gamerun and spikeout

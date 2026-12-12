@@ -2434,6 +2434,12 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         // The 3D is drawn only when it will be seen.
         using R = Options::Renderer;
         const bool drawn = !quiet && (o.screenshot || (o.probe_frame && frame == o.probe_frame));
+        static const bool santa_hats = std::getenv("SPIKEOUT_SANTA_HATS") != nullptr;
+        if (drawn && santa_hats) {
+            const auto atlases = m3::games::mikhail_hair_atlases(m.c);
+            m.real3d.set_santa_hats(true, atlases);
+            m.builder.set_santa_hats(true, atlases);
+        }
         if (drawn && o.renderer != R::Gpu) { // in software
             const auto render_start = std::chrono::steady_clock::now();
             m.real3d.render(m.bus.real3d());
@@ -2546,7 +2552,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         if (o.probe_frame && frame == o.probe_frame && m.index == 0) print_probe(m.real3d, o.probe_x, o.probe_y, frame);
         if (!o.no_2d && !quiet) {
             m.tilegen.composite(m.screen, o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
-            m3::games::paint_mikhail_labels(m.c, m.screen, m3::TilegenRenderer::kWidth);
+            m3::games::paint_mikhail_labels(m.c, m.screen, m3::TilegenRenderer::kWidth, 0, 0, santa_hats);
         }
         // (tests: GAMERUN_2D_HASH=1, each frame's 2D layers hashed, their sides and marks too: the tile generator's work)
         if (static const bool hash_2d = std::getenv("GAMERUN_2D_HASH") != nullptr; hash_2d && !o.no_2d && !quiet) {

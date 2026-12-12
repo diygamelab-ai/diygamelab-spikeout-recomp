@@ -98,7 +98,9 @@ public:
     // flat, linearly mapped quads, and cheaper).
     void set_quads(bool on) { quads_on_ = on; }
     void set_fog_over_nothing(bool on) { builder_.set_fog_over_nothing(on); } // (Real3dSceneBuilder's)
-    void set_santa_hats(bool on) { builder_.set_santa_hats(on); }
+    void set_santa_hats(bool on, std::array<uint32_t, 4> mikhail_atlases = {}) {
+        builder_.set_santa_hats(on, mikhail_atlases);
+    }
 
 private:
     using Viewport = Real3dScene::Viewport;
