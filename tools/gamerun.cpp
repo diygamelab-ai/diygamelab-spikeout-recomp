@@ -565,7 +565,7 @@ bool input_bit(const std::string& name, int& bank, int& bit) {
         int bank, bit;
     } kInputs[] = {{"coin", 0, 0},  {"test", 0, 2},  {"service", 0, 3}, {"start", 0, 4},
                    {"beat", 1, 0},  {"charge", 1, 1}, {"shift", 1, 2},  {"jump", 1, 3},
-                   {"down", 1, 4},  {"up", 1, 5},     {"right", 1, 6},  {"left", 1, 7}, {"sword", 2, 0}};
+                   {"down", 1, 4},  {"up", 1, 5},     {"right", 1, 6},  {"left", 1, 7}, {"sword", 2, 0}, {"mikhail-account", 2, 7}};
     for (const auto& i : kInputs)
         if (name == i.name) {
             bank = i.bank;
@@ -3225,6 +3225,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 if (!quiet && (!o.netplay || at >= o.netplay->session().inputs_known(static_cast<uint8_t>(m.index)))) {
                     using namespace tools::spikebot;
                     Inputs choice;
+                    const bool mikhail_account = o.mikhail && o.teammate_orders->mikhail_account.load();
                     if (!o.teammate_in_progress || m.reached_seat) {
                         const TeammateView view(m.bus.ram(), m.c.cpu.gpr[13], g_direct_room ? o.local_seat : m.index);
                         const auto gate = !g_direct_room && (area_phase(view) & ram::kPhaseGate)
@@ -3233,9 +3234,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                             ? character(view, ram::kPlayer + static_cast<uint32_t>(o.teammate_owner) * ram::kSlot).health > 0
                             : o.teammate_room_state->owner_playing.load();
                         choice = o.teammate_room_state->policy.sample(view, o.teammate_owner, frame,
-                                                                     o.teammate_orders->latest.load(), owner_playing, gate, m.c.mikhail_cursor);
+                                                                     o.teammate_orders->latest.load(), owner_playing, gate, m.c.mikhail_cursor, mikhail_account);
                     }
-                    put(at, {choice.bank0, 0xFF, choice.controls, 0xFF});
+                    const auto controls2 = static_cast<uint8_t>(mikhail_account ? 0xFF ^ m3::games::kMikhailAccountControl : 0xFF);
+                    put(at, {choice.bank0, 0xFF, choice.controls, controls2});
                 }
             } else if (!(o.rb_sim_latency && static_cast<int>(m.index) != o.one_board_stays && frame + g_input_delay > o.one_board_frame))
                 put(frame + g_input_delay, source);

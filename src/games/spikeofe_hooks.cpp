@@ -727,6 +727,10 @@ void queue_mikhail_attack(recomp::Context& c, uint32_t player) {
     m.combo_age = 65;
 }
 
+bool can_select_mikhail(const recomp::Context& c) {
+    return !(c.bus.inputs.controls2 & kMikhailAccountControl);
+}
+
 void mikhail_hook(recomp::Context& c, uint32_t pc) {
     if (pc == 0x1A804) {
         c.mikhail_teammate_name_tiles.fill(0);
@@ -767,6 +771,7 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         return;
     }
     if (pc == kLoopTop) {
+        if (!can_select_mikhail(c)) c.mikhail_cursor = false;
         // Keep the fifth ID in circulation while a choice is being applied.
         // Once in play, the native late-join handshake needs a roster ID it
         // knows. The checkpoint supplies Mikhail's identity to the newcomer.
@@ -852,11 +857,15 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         // The arcade already preselects the old fighter's native slot.
         // Recover the actual fighter when that slot was used by Mikhail.
         const uint32_t player = c.read32(kLocalPlayer);
-        c.mikhail_cursor = is_player(player) &&
+        c.mikhail_cursor = can_select_mikhail(c) && is_player(player) &&
             (c.mikhail_fighters & (1u << ((player - kPlayerBase) / kPlayerStride)));
         return;
     }
     if (pc == kMoveContinueCursor) {
+        if (!can_select_mikhail(c)) {
+            c.mikhail_cursor = false;
+            return;
+        }
         const auto input = c.cpu.gpr[17];
         const bool right = (input & 0x4000) != 0;
         const bool left = !right && (input & 0x8000) != 0;
@@ -873,11 +882,15 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         return;
     }
     if (pc == kCommitContinue) {
-        if (c.mikhail_cursor) c.write8(kLocalFighterChoice, kMikhailChoice);
+        if (can_select_mikhail(c) && c.mikhail_cursor) c.write8(kLocalFighterChoice, kMikhailChoice);
         c.mikhail_cursor = false;
         return;
     }
     if (pc == kMoveFighterCursor) {
+        if (!can_select_mikhail(c)) {
+            c.mikhail_cursor = false;
+            return;
+        }
         const auto choice = c.cpu.gpr[17];
         const auto directions = c.cpu.gpr[16] & 0xF000;
         // This is the order used by the arcade's 2x2 movement table.
@@ -900,6 +913,10 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         return;
     }
     if (pc == kCommitFighter && c.mikhail_cursor) {
+        if (!can_select_mikhail(c)) {
+            c.mikhail_cursor = false;
+            return;
+        }
         const auto select = c.read32(kFighterSelectObject);
         if (select >= 0x100000 && select < 0x140000) c.write8(select + 0x2C, kMikhailChoice);
         return;
@@ -1161,6 +1178,7 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
     const bool show_hud = (c.read32(0x104018) & 1) && c.read16(0x10400A) == 0x0709;
 
     if (selecting || continuing) {
+        if (!can_select_mikhail(c)) return;
         if (!c.mikhail_cursor) {
             const int x = continuing ? 176 : 288, y = continuing ? 331 : 63;
             draw.rect(x, y, 142, 17, kPanel);

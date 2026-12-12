@@ -39,7 +39,7 @@ namespace tools {
 
 // Rooms with extra fighters must agree on their character rules before joining.
 inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
-    return normal_build ^ 0x4D696B6861696C0Aull;
+    return normal_build ^ 0x4D696B6861696C0Bull;
 }
 
 // What two machines must share to play together: the ROMs (sampled) and

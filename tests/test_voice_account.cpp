@@ -32,14 +32,14 @@ int main(int argc, char** argv) {
     } // Closing a game must not sign out its saved device.
     {
         tools::VoiceAccount account(file, "test", std::chrono::milliseconds(50));
-        CHECK(wait_for([&] { return !account.access_token().empty(); }));
+        CHECK(wait_for([&] { return account.has_valid_session(); }));
         account.set_room(std::string(24, 'r'), "initial-grant");
         std::optional<net::voice_service::Result> update;
         CHECK(wait_for([&] { update = account.take_voice(std::string(24, 'r')); return update.has_value(); }));
         CHECK(update && update->ok() && !update->turn_servers.empty());
         // Telemetry failures do not invalidate login or voice; no repeated voice request while credential is valid.
         std::this_thread::sleep_for(std::chrono::milliseconds(180));
-        CHECK(!account.access_token().empty());
+        CHECK(account.has_valid_session());
         CHECK(!account.take_voice(std::string(24,'r')));
         const auto reset_begin=std::chrono::steady_clock::now();
         account.reset_voice();
@@ -50,16 +50,18 @@ int main(int argc, char** argv) {
             return update && update->credential_id == "renewed-credential";
         }));
         CHECK(update && update->ok() && !update->turn_servers.empty());
+        CHECK(wait_for([&] { return !account.has_valid_session(); }));
+        CHECK(!account.access_token().empty());
         account.clear_room(std::string(24, 'r'));
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         account.clear();
         CHECK(wait_for([&] { return !account.busy && !std::filesystem::exists(file); }));
-        CHECK(account.access_token().empty());
+        CHECK(!account.has_valid_session());
     }
     {
         tools::VoiceAccount account(file, "test", std::chrono::milliseconds(50));
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(account.access_token().empty());
+        CHECK(!account.has_valid_session());
     }
     return test::failures() == 0 ? 0 : 1;
 }

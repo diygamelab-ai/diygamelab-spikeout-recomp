@@ -95,15 +95,18 @@ TEST_CASE("bot follows a player up and down stairs while the game sets flag 0x40
 TEST_CASE("Mikhail Bot reaches and confirms the extra fighter page in both menus") {
     Stairway view;
     Teammate bot(Fighter::mikhail);
-    auto controls = [&](uint64_t frame, bool extra_page) {
-        return bot.sample(view, 0, frame, message(Order::follow), true, {}, extra_page).controls;
+    auto controls = [&](uint64_t frame, bool extra_page, bool signed_in = true) {
+        return bot.sample(view, 0, frame, message(Order::follow), true, {}, extra_page, signed_in).controls;
     };
     view.select_fighter(Fighter::spike);
     CHECK_EQ(controls(8, false), press({Left}).controls);
     view.select_fighter(Fighter::linda);
     CHECK_EQ(controls(16, false), press({Right}).controls);
     CHECK_EQ(controls(24, true), press({Beat}).controls);
+    view.select_fighter(Fighter::white);
+    CHECK_EQ(controls(32, false, false), press({Beat}).controls);
     view.continue_select();
     CHECK_EQ(controls(32, false), press({Right}).controls);
     CHECK_EQ(controls(40, true), press({Beat}).controls);
+    CHECK_EQ(controls(48, false, false), press({Beat}).controls);
 }

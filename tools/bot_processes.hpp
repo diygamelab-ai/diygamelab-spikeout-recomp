@@ -31,7 +31,7 @@ public:
         std::size_t seat = net::kMaxSeats;
         uint8_t replacement_seat = net::kMaxSeats;
         uint64_t replacement_token = 0;
-        bool attempted = false, in_progress = false, seat_ready = false;
+        bool attempted = false, in_progress = false, seat_ready = false, mikhail_account = false;
         spikebot::Fighter fighter = spikebot::Fighter::spike;
         spikebot::Order order = spikebot::kDefaultOrder;
         int requested = spikebot::message(spikebot::kDefaultOrder), received = requested;
@@ -48,6 +48,7 @@ public:
 
     bool open(spikebot::Fighter fighter, bool in_progress,
               uint8_t replacement_seat = net::kMaxSeats, uint64_t replacement_token = 0) {
+        if (fighter == spikebot::Fighter::mikhail && !mikhail_account_) return false;
         for (Bot& bot : bots_) {
             if (bot.state != State::closed) continue;
             bot = {};
@@ -84,6 +85,14 @@ public:
         return {};
     }
 
+    void set_mikhail_account(bool allowed) {
+        mikhail_account_ = allowed;
+        for (Bot& bot : bots_) {
+            if (bot.fighter != spikebot::Fighter::mikhail || bot.mikhail_account == allowed) continue;
+            if (write(bot, allowed ? spikebot::kAccountOn : spikebot::kAccountOff)) bot.mikhail_account = allowed;
+        }
+    }
+
     void launch(const std::string& program, const std::string& rom, uint64_t session, std::size_t owner,
                 const net::Address& lan, uint8_t seats, const std::string& code, const std::string& lobby, uint64_t rollback, bool in_progress,
                 const std::vector<std::string>& extra_args = {}, bool arcade_link = false, bool mikhail_room = false) {
@@ -91,6 +100,10 @@ public:
             if (bot.state != State::waiting || bot.in_progress != in_progress) continue;
             if (bot.fighter == spikebot::Fighter::mikhail && !mikhail_room) {
                 stop(bot, "Mikhail needs a DIY Game Lab room with extra fighters");
+                continue;
+            }
+            if (bot.fighter == spikebot::Fighter::mikhail && !mikhail_account_) {
+                stop(bot, "Sign in under Player Account to use Mikhail");
                 continue;
             }
             bot.attempted = true;
@@ -127,6 +140,8 @@ public:
             SDL_DestroyProperties(props);
             if (bot.process) {
                 bot.state = State::joining;
+                if (bot.fighter == spikebot::Fighter::mikhail && write(bot, spikebot::kAccountOn))
+                    bot.mikhail_account = true;
                 std::printf("bot: %s joining (PID %lld)\n", bot.name.c_str(),
                             static_cast<long long>(SDL_GetNumberProperty(SDL_GetProcessProperties(bot.process), SDL_PROP_PROCESS_PID_NUMBER, 0)));
             } else {
@@ -298,6 +313,8 @@ public:
     }
 
 private:
+    bool mikhail_account_ = false;
+
     bool has_state(State state) const {
         return std::any_of(bots_.begin(), bots_.end(), [state](const Bot& bot) { return bot.state == state; });
     }

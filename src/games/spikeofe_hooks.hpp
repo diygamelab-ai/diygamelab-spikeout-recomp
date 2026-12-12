@@ -14,6 +14,8 @@ namespace m3::games {
 
 // Active-low bit on the second controls port, carried in the arcade link's input word.
 inline constexpr uint8_t kSwordControl = 1;
+// Active-low, per-cabinet entitlement carried in the same recorded input byte.
+inline constexpr uint8_t kMikhailAccountControl = 0x80;
 
 // Native link screens translate their fighter IDs through four-entry picture tables.
 inline constexpr uint32_t kLinkGroupCopyChoice = 0x12980;

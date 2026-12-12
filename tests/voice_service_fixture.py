@@ -49,7 +49,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'expiresAt':int(time.time()*1000)+28800000,'iceServers':[{'username':'test-turn','credential':'test-secret','urls':['turn:127.0.0.1:3478?transport=udp']}]}
         elif self.path=='/v1/game/presence':
             time.sleep(.2)
-            status,response=503,{'error':'simulated telemetry outage'}
+            if any(path=='/v1/game/reset-voice' for path,_,_ in self.requests):
+                status,response=401,{'error':'Sign in required'}
+            else:
+                status,response=503,{'error':'simulated telemetry outage'}
         elif self.path in ('/v1/game/closed','/v1/game/reset-voice','/v1/game/logout'):response={'ok':True}
         elif self.path.endswith('/grant'):response={'roomGrant':'renewed-grant'}
         elif self.path=='/v1/login':

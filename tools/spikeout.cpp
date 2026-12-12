@@ -398,6 +398,7 @@ struct Shared {
     bool net_save_key = false; // --net-save-key: F9 in network play saves every cabinet (spikeout-net-<frame>.state), for gamerun
     bool real_netboard = true;
     bool room_mikhail = false;
+    std::atomic<bool> mikhail_account{false};
     bool old_link = false; // --net-old-link: the link before the ring model (docs/fidelity.md)
     bool fog_over_nothing = false; // --fog-over-nothing: scroll fog with no 3D too, as Supermodel (docs/fidelity.md)
     std::atomic<bool> quads{false}; // draw quads whole
@@ -2187,6 +2188,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                         if (frame >= p.frame && frame < p.frame + p.frames)
                             (p.sword ? in.controls2 : p.bank0 ? in.bank0 : in.controls) &= static_cast<uint8_t>(~(1u << p.bit));
                 }
+                if (c.mikhail_enabled && shared.mikhail_account)
+                    in.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
                 if (shared.input_delay && !inputs_started) shared.netplay->local(index, frame, {});
                 inputs_started = true;
                 shared.netplay->local(index, frame + shared.input_delay, in);
@@ -2288,6 +2291,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             bus.inputs.bank1 = now.bank1;
             bus.inputs.controls = now.controls;
             bus.inputs.controls2 = c.mikhail_enabled ? now.controls2 : uint8_t{0xFF};
+            if (c.mikhail_enabled && shared.mikhail_account)
+                bus.inputs.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
         }
         if (index == 0 && !networked && shared.save_request.exchange(false))
             c.request_snapshot([&](uint32_t) {
@@ -5021,6 +5026,7 @@ int main(int argc, char** argv) {
     };
     auto tick_bots = [&] {
         bots.poll();
+        bots.set_mikhail_account(voice_account.has_valid_session());
         if (netgame) bots.release_failed_replacements(netgame->session());
         if (!bot_program || (!bots.has_waiting() && !bots.has_joining())) return;
         std::vector<std::string> extra;
@@ -5063,6 +5069,7 @@ int main(int argc, char** argv) {
     };
     auto replace_bot = [&](uint8_t seat, const tools::BotProcesses::Replacement& previous) {
         if (!player_signed_in() || !bot_program || !netgame || !netgame->running) return false;
+        bots.set_mikhail_account(voice_account.has_valid_session());
         auto& session = netgame->session();
         const uint64_t token = session.reserve_bot_replacement(seat, previous.previous_name);
         if (!token) return false;
@@ -7701,6 +7708,11 @@ int main(int argc, char** argv) {
                 const auto fighter = static_cast<tools::spikebot::Fighter>(i);
                 const bool mikhail = fighter == tools::spikebot::Fighter::mikhail;
                 fighters.items.push_back({tools::spikebot::kFighterNames[i], mikhail ? "Available in DIY Game Lab rooms with extra fighters." : "", {}, {}, [&, fighter, mikhail] {
+                    const bool mikhail_account = voice_account.has_valid_session();
+                    if (mikhail && !mikhail_account) {
+                        shared.say("SIGN IN UNDER PLAYER ACCOUNT TO USE MIKHAIL");
+                        return;
+                    }
                     if (mikhail && ((netgame && !netgame->mikhail) || (direct_room && (direct_busy || !direct_room_mikhail)))) {
                         shared.say("MIKHAIL BOTS NEED A DIY GAME LAB ROOM WITH EXTRA FIGHTERS");
                         return;
@@ -7726,6 +7738,7 @@ int main(int argc, char** argv) {
                             return;
                         }
                     }
+                    bots.set_mikhail_account(mikhail_account);
                     if (!bot_program || !bots.open(fighter, in_progress)) {
                         shared.say(bot_program ? "UP TO THREE LOCAL BOTS" : "COULD NOT FIND THE GAME PROGRAM");
                         return;
@@ -8828,6 +8841,7 @@ int main(int argc, char** argv) {
 #endif
         }
         const bool waiting_for_pad = pairing_pending();
+        shared.mikhail_account = voice_account.has_valid_session();
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
         if (test_teammates) {
             static bool opened_late = false, ordered = false;
