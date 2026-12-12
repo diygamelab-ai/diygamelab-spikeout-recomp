@@ -401,6 +401,7 @@ struct Shared {
     bool old_link = false; // --net-old-link: the link before the ring model (docs/fidelity.md)
     bool fog_over_nothing = false; // --fog-over-nothing: scroll fog with no 3D too, as Supermodel (docs/fidelity.md)
     std::atomic<bool> quads{false}; // draw quads whole
+    std::atomic<bool> christmas_decorations{true};
     bool midi_burst = false;        // Supermodel's MIDI timing
     bool dma_instant = false;       // Real3D DMA done at once (Supermodel, MAME)
     bool sleep_pacing = false;      // board 0 sleeps between frames, not waits busy
@@ -1495,11 +1496,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     std::vector<uint32_t> no_hud; // (Widescreen HUD: the picture above the 3D without it)
     Shared::GpuFrame gpu_frame;
     int built_extend = 0;  // the widescreen extension the last frame was made with (asked for)
+    bool built_christmas_decorations = false;
     uint64_t rebuilt = 0;  // frames made again, paused (GpuFrame::version)
     // The frame for the window: its scene and 2D layers (widescreen: made as wide).
     auto build_gpu_frame = [&] {
         built_extend = shared.extend;
         builder.set_extend(built_extend);
+        built_christmas_decorations = shared.christmas_decorations;
+        builder.set_santa_hats(built_christmas_decorations);
         // (the HUD as the 2D was drawn: the tile generator's shift was set with its extension, a frame ago)
         builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
                                  tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
@@ -1662,6 +1666,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
         if (live_drawn) {
             real3d.set_quads(shared.quads);
+            real3d.set_santa_hats(shared.christmas_decorations);
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
@@ -1728,6 +1733,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const auto drawing = clock::now();
             if (!live_drawn) {
                 real3d.set_quads(shared.quads);
+                real3d.set_santa_hats(shared.christmas_decorations);
                 real3d.render(bus.real3d());
             }
             tilegen.composite(screen, real3d.image());
@@ -1847,7 +1853,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         else bus.midi_out().clear();
         if (linked && timing.frames() < tools::kLinkSettingFrames) bus.write8(tools::kLinkSettingAddr, link_setting);
         // The menu: held here, between frames, until it closes. The picture
-        // shape changed meanwhile: this frame made again for it (its 3D from
+        // shape or decorations changed meanwhile: this frame is made again (its 3D from
         // the Real3D's memory as it is, its 2D drawn again from the layers as
         // they are).
         while (shared.paused && !networked && !shared.direct && !shared.quit) { // (network play goes on: the others play)
@@ -1855,7 +1861,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const int extend_wanted = shared.extend;
             const int hud_wanted = std::min(shared.hud_by.load(), extend_wanted);
             if (shared.gpu_3d && index == shown &&
-                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift())) {
+                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift() ||
+                 shared.christmas_decorations != built_christmas_decorations)) {
                 // (the 2D drawn again for it too, its sides and the HUD (Widescreen HUD turned on or off) where they
                 // now go: the layers as the frame left them)
                 tilegen.set_extend(extend_wanted);
@@ -3921,6 +3928,7 @@ int main(int argc, char** argv) {
     shared.rollback_frames = shared.rollback_wanted = net_rollback;
     shared.fog_over_nothing = fog_over_nothing;
     shared.quads = settings.quads;
+    shared.christmas_decorations = settings.christmas_decorations;
     shared.midi_burst = midi_burst;
     shared.dma_instant = dma_instant;
     shared.sleep_pacing = sleep_pacing;
@@ -5318,6 +5326,18 @@ int main(int argc, char** argv) {
     // and Filters (the arcade picture's look), the owner's three pages. Settings that do nothing as things are set
     // are left out (made again as they change): Widescreen HUD at the arcade's shape, 2D softness with Sharp.
     std::function<ui::MenuPage()> display_page_made, filters_page_made;
+    auto decorations_page = [&] {
+        ui::MenuPage p{"Decorations", "", {}};
+        p.items.push_back({"Christmas Decorations", "Show Santa hats on characters.",
+                           [&] { return on_off(settings.christmas_decorations); },
+                           [&](int) {
+                               settings.christmas_decorations = !settings.christmas_decorations;
+                               shared.christmas_decorations = settings.christmas_decorations;
+                               changed();
+                           }});
+        p.items.push_back(back_item());
+        return p;
+    };
     auto display_page = [&] {
         ui::MenuPage p{"Display", "", {}};
         p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
@@ -8147,6 +8167,7 @@ int main(int argc, char** argv) {
                            }});
         p.items.push_back({"Display", "Fullscreen, the picture's shape, the widescreen HUD, the frame rate and the network status.",
                            {}, {}, [&] { menu.push(display_page()); }});
+        p.items.push_back({"Decorations", "Show or hide seasonal decorations.", {}, {}, [&] { menu.push(decorations_page()); }});
         p.items.push_back({"Graphics", "How sharp the 3D is: render scale, antialiasing, quads, the 3D renderer, smooth motion.",
                            {}, {}, [&] { menu.push(graphics_page()); }});
         p.items.push_back({"Filters", "The arcade picture's look: CRT colours, the screen filter, the 2D's scaling and softness.",

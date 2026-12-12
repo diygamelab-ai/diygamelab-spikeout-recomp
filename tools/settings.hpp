@@ -95,6 +95,7 @@ struct Settings {
     bool hud_corners = false;
     bool gpu_3d = true;    // the 3D on the GPU (else in software)
     bool fullscreen = false;
+    bool christmas_decorations = true; // the seasonal character hats
     // The window as it was last left (not fullscreen): its size and place (0 x 0: the first start's, centred; the place
     // kNoPlace: the system's), and whether it was maximised (the size then the one to go back to)
     static constexpr int kNoPlace = -1000000;
@@ -285,6 +286,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("smooth_motion", s.smooth_motion);
     get_bool("gpu_3d", s.gpu_3d);
     get_bool("fullscreen", s.fullscreen);
+    get_bool("christmas_decorations", s.christmas_decorations);
     get("window_w", s.window_w, 0, 16384);
     get("window_h", s.window_h, 0, 16384);
     get("window_x", s.window_x, Settings::kNoPlace, 65536);
@@ -376,6 +378,7 @@ inline std::string settings_text(const Settings& s) {
     o << "smooth_motion = " << (s.smooth_motion ? 1 : 0) << "\n";
     o << "gpu_3d = " << (s.gpu_3d ? 1 : 0) << "\n";
     o << "fullscreen = " << (s.fullscreen ? 1 : 0) << "\n";
+    o << "christmas_decorations = " << (s.christmas_decorations ? 1 : 0) << "\n";
     o << "window_w = " << s.window_w << "\n";
     o << "window_h = " << s.window_h << "\n";
     o << "window_x = " << s.window_x << "\n";

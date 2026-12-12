@@ -1,9 +1,12 @@
 #include "runtime/real3d_scene.hpp"
 
+#include "../../assets/christmas/santa_hat_meshes.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <unordered_map>
 
 namespace m3 {
@@ -238,9 +241,71 @@ void Real3dSceneBuilder::build(const Real3d& mem, Real3dScene& scene) {
                     model.number = ref.number;
                     model.first_polygon = static_cast<uint32_t>(scene.polygons.size());
                     decode_model(v, ref);
+                    if (santa_hats_) draw_santa_hat(model, ref.alpha);
                     model.polygon_count = static_cast<uint32_t>(scene.polygons.size()) - model.first_polygon;
                     scene.models.push_back(model);
                 }
+}
+
+void Real3dSceneBuilder::draw_santa_hat(const Real3dScene::Model& head, float alpha) {
+    using namespace santa_hats;
+    struct Fit {
+        uint32_t head_address;
+        std::span<const Point> vertices;
+        std::span<const Face> faces;
+        float width, depth, height;
+        float x, y, z;
+    };
+    // The four fighter heads keep their model addresses between fighter select and gameplay.
+    // Spike's passenger has a separate head transform.
+    static constexpr Fit fits[] = {
+        {0x11c8a7, kPavelVertices, kPavelFaces, .233f, .213f, .252f, .003f, .0f, .102f}, // Spike
+        {0x102b63, kPavelVertices, kPavelFaces, .183f, .163f, .187f, .0f, .002f, .112f}, // Spike's passenger
+        {0x169925, kDormanVertices, kDormanFaces, .225f, .212f, .240f, .004f, .0f, .122f}, // Linda
+        {0x16de14, kDormanVertices, kDormanFaces, .230f, .216f, .242f, .001f, .0f, .116f}, // Tenshin
+        {0x172823, kPavelVertices, kPavelFaces, .237f, .215f, .255f, .003f, .0f, .120f}, // White
+    };
+    const auto fit = std::ranges::find(fits, head.address, &Fit::head_address);
+    if (fit == std::end(fits) || alpha <= 0) return;
+
+    // Keep the hat in the head's polygon range so motion interpolation uses exactly the same transform.
+    const auto& m = head.matrix.m;
+    constexpr size_t vertex_capacity = std::max(std::size(kPavelVertices), std::size(kDormanVertices));
+    std::array<Real3dScene::Vertex, vertex_capacity> vertices;
+    for (size_t i = 0; i < fit->vertices.size(); ++i) {
+        const Point& point = fit->vertices[i];
+        const float x = fit->x + point.x * (fit->width / 10000);
+        const float y = fit->y + point.y * (fit->depth / 10000);
+        const float z = fit->z + point.z * (fit->height / 10000);
+        vertices[i] = {m[0] * x + m[4] * y + m[8] * z + m[12],
+                       m[1] * x + m[5] * y + m[9] * z + m[13],
+                       m[2] * x + m[6] * y + m[10] * z + m[14], 0, 0, 0, 0, 0, 0};
+    }
+
+    Real3dScene::Polygon polygon{};
+    polygon.alpha = alpha;
+    polygon.poly_alpha = alpha < 1.0f;
+    polygon.lit = true;
+    polygon.fog = 1.0f;
+    polygon.viewport = head.viewport;
+    polygon.priority = scene_->viewports[head.viewport].priority;
+    for (const Face& face : fit->faces) {
+        const auto& a = vertices[face.a];
+        const auto& b = vertices[face.b];
+        const auto& c = vertices[face.c];
+        const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+        const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+        const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        if (nx * a.x + ny * a.y + nz * a.z >= 0) continue;
+        const float length = std::hypot(nx, ny, nz);
+        polygon.r = static_cast<float>(face.rgb >> 16) / 255;
+        polygon.g = static_cast<float>((face.rgb >> 8) & 255) / 255;
+        polygon.b = static_cast<float>(face.rgb & 255) / 255;
+        polygon.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+        for (const auto* vertex : {&a, &b, &c})
+            scene_->vertices.push_back({vertex->x, vertex->y, vertex->z, 0, 0, 0, nx / length, ny / length, nz / length});
+        scene_->polygons.push_back(polygon);
+    }
 }
 
 // ---- Viewports and nodes ----

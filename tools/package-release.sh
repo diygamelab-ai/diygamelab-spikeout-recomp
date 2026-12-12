@@ -94,6 +94,7 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
     part "Moira" "$repo/third_party/moira/LICENSE"
     part "Barlow Condensed font (SIL Open Font License)" "$repo/assets/fonts/OFL.txt"
     part "Country flags" "$repo/assets/ui/flags-LICENSE.txt"
+    part "Santa Hat models" "$repo/assets/christmas/NOTICE.txt"
     part "SDL_GameControllerDB, controller layouts (zlib licence)" "$repo/assets/controllers/LICENSE.txt"
     case $platform in
     windows-*)
