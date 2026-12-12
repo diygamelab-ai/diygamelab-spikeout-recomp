@@ -52,7 +52,9 @@ public:
     // board's output mixed in, and SCSP 2 at the rear (CN7). `channels` 4
     // gives front left, front right, rear left, rear right; 2 gives the
     // average of front and rear, as Supermodel's stereo does.
-    void render(int16_t* out, std::size_t frames, int channels = 2);
+    // Optional stereo feeds for broadcasting, at unscaled cabinet levels.
+    void render(int16_t* out, std::size_t frames, int channels = 2,
+                int32_t* stream_effects = nullptr, int32_t* stream_music = nullptr);
     // Volumes in percent, 0-200 (Supermodel's SoundVolume / MusicVolume):
     // the two SCSPs, and the music board.
     void set_volumes(int sound_percent, int music_percent) {

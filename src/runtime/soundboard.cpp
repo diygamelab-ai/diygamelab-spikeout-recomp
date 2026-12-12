@@ -65,7 +65,8 @@ void SoundBoard::midi_in(uint8_t byte) {
 // output"), at the decoder's own volume. Not through the SCSPs' external
 // inputs: Spikeout never sets slots 16/17's effect levels, which carry
 // them, so the music would be silent.
-void SoundBoard::render(int16_t* out, std::size_t frames, int channels) {
+void SoundBoard::render(int16_t* out, std::size_t frames, int channels,
+                        int32_t* stream_effects, int32_t* stream_music) {
     auto clamp16 = [](int32_t v) { return static_cast<int16_t>(std::clamp(v, -32768, 32767)); };
     music_.assign(2 * frames, 0);
     if (dsb_) dsb_->render(music_.data(), frames);
@@ -73,6 +74,14 @@ void SoundBoard::render(int16_t* out, std::size_t frames, int channels) {
         int32_t fl, fr, rl, rr;
         scsp1_.sample(fl, fr);
         scsp2_.sample(rl, rr);
+        if (stream_effects) {
+            stream_effects[2 * i] = (fl + rl) / 2;
+            stream_effects[2 * i + 1] = (fr + rr) / 2;
+        }
+        if (stream_music) {
+            stream_music[2 * i] = music_[2 * i] / 2;
+            stream_music[2 * i + 1] = music_[2 * i + 1] / 2;
+        }
         if (sound_volume_ != 100) {
             fl = fl * sound_volume_ / 100;
             fr = fr * sound_volume_ / 100;

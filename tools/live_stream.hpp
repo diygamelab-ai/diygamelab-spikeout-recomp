@@ -19,6 +19,7 @@
 #include "live_controller_hud.hpp"
 #include "live_art.hpp"
 #include "live_settings.hpp"
+#include "live_music.hpp"
 #include <numeric>
 #include <span>
 #include <string>
@@ -35,6 +36,7 @@ namespace tools {
 
 class LiveStream {
 public:
+    enum class Scene { game, menu, wide, privacy, waiting };
     enum class State { idle, connecting, streaming, stopping, failed };
     static constexpr int kWidth = 496, kHeight = 384, kRate = 30, kAudioRate = 44100;
     static constexpr std::size_t kSeats = 4;
@@ -74,6 +76,37 @@ public:
         hud_ = std::make_shared<const std::vector<ui::HudPixel>>(std::move(pixels));
     }
 
+    void set_scene(Scene scene) {
+        std::lock_guard guard(frame_lock_);
+        if (scene_ == scene) return;
+        scene_ = scene;
+        window_.reset();
+    }
+
+    void window_picture(Scene scene, std::vector<uint32_t> pixels, int width, int height) {
+        std::lock_guard guard(frame_lock_);
+        if (scene_ == scene) window_ = std::make_shared<WindowPicture>(WindowPicture{std::move(pixels), width, height});
+    }
+
+    void set_joystick(bool show) { joystick_ = show; }
+
+    void set_art(std::shared_ptr<LiveArt> art) {
+        std::lock_guard guard(frame_lock_);
+        new_art_ = std::move(art);
+    }
+
+    void set_mix(LiveMix mix) {
+        std::lock_guard guard(audio_lock_);
+        mix_ = mix;
+        if (!mix_.room_voice) for (auto& channel : voice_) channel.clear();
+        if (!mix_.microphone) microphone_.clear();
+    }
+
+    void set_music(std::shared_ptr<const LiveMusicSamples> track) {
+        std::lock_guard guard(audio_lock_);
+        track_ = std::move(track);
+    }
+
     void start(std::string destination, LiveQuality quality, std::filesystem::path art_directory = {}, LiveArtProfiles art_options = {}) {
         if (state() != State::idle && state() != State::failed) return;
         join();
@@ -83,6 +116,9 @@ public:
             direct_ = {};
             ready_.clear();
             hud_.reset();
+            window_.reset();
+            new_art_.reset();
+            ++picture_generation_;
         }
         {
             std::lock_guard guard(audio_lock_);
@@ -117,7 +153,9 @@ public:
     void reset_pictures() {
         std::lock_guard guard(frame_lock_);
         pending_ = {};
+        direct_ = {};
         ready_.clear();
+        ++picture_generation_;
     }
 
     void picture(std::size_t seat, uint64_t frame, std::span<const uint32_t> pixels, std::size_t views, LiveControls controls,
@@ -170,13 +208,10 @@ public:
         }
     }
 
-    void audio(std::span<const int16_t> pcm, int channels) {
+    void audio(std::span<const int32_t> effects, std::span<const int32_t> music) {
         if (!running()) return;
         std::lock_guard guard(audio_lock_);
-        for (std::size_t i = 0; i + 1 < pcm.size(); i += static_cast<std::size_t>(channels)) {
-            audio_.push_back(pcm[i]);
-            audio_.push_back(pcm[i + 1]);
-        }
+        for (std::size_t i = 0; i < effects.size(); ++i) audio_.push_back({effects[i], music[i]});
         constexpr std::size_t limit = 2 * kAudioRate / 5;
         while (audio_.size() > limit) audio_.pop_front();
     }
@@ -184,7 +219,7 @@ public:
     void voice(std::size_t seat, std::span<const int16_t> mono) {
         if (!running() || seat >= kSeats || mono.size() != kVoiceRate / 50) return;
         std::lock_guard guard(audio_lock_);
-        append_voice(voice_[seat], mono, kUnityGain);
+        if (mix_.room_voice) append_voice(voice_[seat], mono, kUnityGain);
     }
 
     void microphone(std::span<const int16_t> mono, int level) {
@@ -199,7 +234,7 @@ public:
         });
         gain = std::min(gain, 27000 * kUnityGain / peak);
         std::lock_guard guard(audio_lock_);
-        append_voice(microphone_, mono, gain);
+        if (mix_.microphone) append_voice(microphone_, mono, gain);
     }
 
     void clear_room_voice() {
@@ -209,10 +244,14 @@ public:
     }
 
 private:
+    struct WindowPicture {
+        std::vector<uint32_t> pixels;
+        int width, height;
+    };
     using Bytes = std::vector<uint8_t>;
     using Clock = std::chrono::steady_clock;
     // The game produces frames in groups of one or two refreshes per video frame.
-    static constexpr std::size_t kStartPictures = 4, kMaxPictures = 7;
+    static constexpr std::size_t kMaxPictures = 7;
     static constexpr std::size_t kAudioSamples = 2 * kAudioRate / kRate;
     static constexpr int kVoiceRate = 48000;
     static constexpr int kUnityGain = 256;
@@ -329,12 +368,28 @@ private:
             "-b:v", preset.bitrate, "-g", "60", "-bf", "0", "-c:a", "aac", "-b:a", "128k",
             "-flvflags", "no_duration_filesize", "-f", "flv", destination
         };
-        std::vector<std::string> programs{"ffmpeg"};
-#ifdef __APPLE__
-        programs.insert(programs.end(), {"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"});
-#elif defined(_WIN32)
-        if (const char* base = SDL_GetBasePath()) programs.emplace_back(std::string(base) + "ffmpeg.exe");
+        std::vector<std::string> programs;
+#if defined(__APPLE__) || defined(_WIN32)
+        const auto bundled = [&](const std::string& path) {
+            SDL_PathInfo info{};
+            if (SDL_GetPathInfo(path.c_str(), &info) && info.type == SDL_PATHTYPE_FILE) programs.push_back(path);
+        };
 #endif
+#ifdef __APPLE__
+        // SDL returns Contents/Resources for a Mac app and the executable's directory for a loose build.
+        if (const char* base = SDL_GetBasePath()) {
+            bundled(std::string(base) + "../MacOS/ffmpeg");
+            if (programs.empty()) bundled(std::string(base) + "ffmpeg");
+        }
+#elif defined(_WIN32)
+        if (const char* base = SDL_GetBasePath()) bundled(std::string(base) + "ffmpeg.exe");
+#endif
+        if (programs.empty()) {
+            programs.emplace_back("ffmpeg");
+#ifdef __APPLE__
+            programs.insert(programs.end(), {"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"});
+#endif
+        }
         auto* environment = SDL_CreateEnvironment(true);
         if (environment) SDL_UnsetEnvironmentVariable(environment, "FFREPORT");
         const auto props = SDL_CreateProperties();
@@ -362,7 +417,7 @@ private:
 
     void run(std::stop_token stop, const std::string& destination, LiveQuality quality,
              const std::filesystem::path& art_directory, LiveArtProfiles art_options) {
-        LiveArt art(art_directory, art_options);
+        auto art = std::make_shared<LiveArt>(art_directory, art_options);
         SDL_Process* process = encoder(destination, quality);
         bool okay = process != nullptr;
         if (process) {
@@ -371,8 +426,7 @@ private:
             const auto size = output(quality);
             const auto headers = header(size);
             okay = input && write(input, stop, headers.data(), headers.size());
-            const auto start = Clock::now();
-            auto due = start;
+            auto due = Clock::now();
             Pictures current;
             std::vector<uint32_t> video(static_cast<std::size_t>(size.width) * size.height, 0xff000000);
             using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
@@ -380,6 +434,28 @@ private:
             if (!final) okay = false;
             std::shared_ptr<const std::vector<ui::HudPixel>> hud, previous_hud;
 
+            const auto make_slate = [](const char* message, float x) {
+                Surface slate(SDL_CreateSurface(320, 180, SDL_PIXELFORMAT_ARGB8888), SDL_DestroySurface);
+                if (slate) {
+                    SDL_FillSurfaceRect(slate.get(), nullptr, 0xff101521);
+                    if (auto* renderer = SDL_CreateSoftwareRenderer(slate.get())) {
+                        SDL_SetRenderDrawColor(renderer, 240, 242, 248, 255);
+                        SDL_RenderDebugText(renderer, x, 86, message);
+                        SDL_RenderPresent(renderer);
+                        SDL_DestroyRenderer(renderer);
+                    }
+                }
+                return slate;
+            };
+            auto slate = make_slate("Please wait...", 104);
+            auto privacy_slate = make_slate("Editing settings", 96);
+            std::shared_ptr<const WindowPicture> previous_window;
+            Scene previous_scene = Scene::waiting;
+            bool previous_joystick = false;
+            std::size_t picture_generation = 0;
+            std::shared_ptr<const LiveMusicSamples> track, fading_track;
+            std::size_t music_pos = 0, fading_pos = 0;
+            int fade_samples = 0;
             std::array<int16_t, kAudioSamples> sound;
             int game_gain = kUnityGain;
             int duck_hold = 0;
@@ -396,22 +472,30 @@ private:
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     continue;
                 }
-                bool updated = false;
+                bool updated = ticks == 0;
+                std::shared_ptr<LiveArt> replacement_art;
+                std::shared_ptr<const WindowPicture> window;
+                Scene scene;
+                const bool joystick = joystick_;
                 {
                     std::lock_guard guard(frame_lock_);
+                    scene = scene_;
+                    window = window_;
                     hud = hud_;
-                    if (ready_.size() >= (current.frame ? 1 : kStartPictures)) {
-                        if (!current.frame) due = Clock::now();
+                    if (picture_generation != picture_generation_) {
+                        current = {};
+                        picture_generation = picture_generation_;
+                        updated = true;
+                    }
+                    if (!ready_.empty()) {
                         current = std::move(ready_.front());
                         ready_.pop_front();
                         updated = true;
                     }
+                    replacement_art = std::move(new_art_);
                 }
-                if (!current.frame) {
-                    if (Clock::now() - start > std::chrono::seconds(10)) break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    continue;
-                }
+                const bool art_replaced = static_cast<bool>(replacement_art);
+                if (art_replaced) art.swap(replacement_art);
                 if (!updated) ++repeated_;
                 std::array<LiveArt::Tile, kSeats> tiles{};
                 std::size_t decorated = 0;
@@ -428,46 +512,67 @@ private:
                     tiles[1] = {LiveFighter::solo_right, 0, size.height, false, 0};
                 }
                 const uint64_t ms = ticks * 1000 / kRate;
-                const bool art_changed = art.advance({tiles.data(), decorated}, ms);
-                if (updated || hud != previous_hud || art_changed || current.views == 3) {
+                const bool art_changed = art->advance({tiles.data(), decorated}, ms);
+                if (updated || hud != previous_hud || art_changed || art_replaced || current.views == 3 ||
+                    window != previous_window || scene != previous_scene || joystick != previous_joystick) {
                     SDL_FillSurfaceRect(final.get(), nullptr, 0xff000000);
-                    for (std::size_t seat = 0; seat < current.views && okay; ++seat) {
-                        std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> source(
-                            SDL_CreateSurfaceFrom(kWidth, kHeight, SDL_PIXELFORMAT_ARGB8888,
-                                                  current.pixels[seat].data(), kWidth * sizeof(uint32_t)),
-                            SDL_DestroySurface);
-                        const auto rect = viewport(size, current.views, seat);
-                        okay = source && SDL_BlitSurfaceScaled(source.get(), nullptr, final.get(), &rect, SDL_SCALEMODE_LINEAR);
+                    if (scene == Scene::game && current.views > 0) {
+                        for (std::size_t seat = 0; seat < current.views && okay; ++seat) {
+                            std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> source(
+                                SDL_CreateSurfaceFrom(kWidth, kHeight, SDL_PIXELFORMAT_ARGB8888,
+                                                      current.pixels[seat].data(), kWidth * sizeof(uint32_t)),
+                                SDL_DestroySurface);
+                            const auto rect = viewport(size, current.views, seat);
+                            okay = source && SDL_BlitSurfaceScaled(source.get(), nullptr, final.get(), &rect, SDL_SCALEMODE_LINEAR);
+                        }
+                        if (!okay) break;
+                        const int margin = viewport(size, current.views, 0).x;
+                        const SDL_Rect picture{margin, 0, size.width - 2 * margin, size.height};
+                        if (decorated)
+                            art->draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
+                                     ui::kBroadcastNameHeaderAt720 * size.height / 720);
+                        if (current.views == 3) art->draw_empty_seat(final.get(), viewport(size, 3, 3), ms);
+                        if (hud) for (const auto& pixel : *hud) {
+                            auto& background = video[pixel.index];
+                            const unsigned inverse = 255 - (pixel.argb >> 24);
+                            uint32_t mixed = pixel.argb & 0xffffff;
+                            for (unsigned shift : {0u, 8u, 16u})
+                                mixed += (((background >> shift & 255) * inverse + 127) / 255) << shift;
+                            background = mixed | 0xff000000;
+                        }
+                        for (std::size_t seat = 0; joystick && seat < current.views; ++seat) {
+                            const auto view = viewport(size, current.views, seat);
+                            const auto box = live_control_box(view.x, view.y, view.w, view.h, current.views > 1 || current.solo);
+                            draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
+                        }
+                    } else if (window && (scene == Scene::menu || scene == Scene::wide)) {
+                        Surface source(SDL_CreateSurfaceFrom(window->width, window->height, SDL_PIXELFORMAT_ARGB8888,
+                            const_cast<uint32_t*>(window->pixels.data()), 4 * window->width), SDL_DestroySurface);
+                        const auto view = live_art_fit(window->width, window->height, {0, 0, size.width, size.height});
+                        okay = source && SDL_BlitSurfaceScaled(source.get(), nullptr, final.get(), &view, SDL_SCALEMODE_LINEAR);
+                        if (scene == Scene::wide && joystick && current.views == 1) {
+                            const auto box = live_control_box(view.x, view.y, view.w, view.h, false);
+                            draw_live_controls(video, size.width, box, current.seats[0], current.controls[0]);
+                        }
+                    } else {
+                        const auto& placeholder = scene == Scene::privacy ? privacy_slate : slate;
+                        const SDL_Rect box{0, 0, size.width, size.height};
+                        if (placeholder) okay = SDL_BlitSurfaceScaled(placeholder.get(), nullptr, final.get(), &box, SDL_SCALEMODE_LINEAR);
                     }
-                    if (!okay) break;
-                    const int margin = viewport(size, current.views, 0).x;
-                    const SDL_Rect picture{margin, 0, size.width - 2 * margin, size.height};
-                    if (decorated)
-                        art.draw(final.get(), picture, ui::kBroadcastBrandFooterAt720 * size.height / 720,
-                                 ui::kBroadcastNameHeaderAt720 * size.height / 720);
-                    if (current.views == 3) art.draw_empty_seat(final.get(), viewport(size, 3, 3), ms);
-                    if (hud) for (const auto& pixel : *hud) {
-                        auto& background = video[pixel.index];
-                        const unsigned inverse = 255 - (pixel.argb >> 24);
-                        uint32_t mixed = pixel.argb & 0xffffff;
-                        for (unsigned shift : {0u, 8u, 16u})
-                            mixed += (((background >> shift & 255) * inverse + 127) / 255) << shift;
-                        background = mixed | 0xff000000;
-                    }
-                    for (std::size_t seat = 0; seat < current.views; ++seat) {
-                        const auto view = viewport(size, current.views, seat);
-                        const auto box = live_control_box(view.x, view.y, view.w, view.h, current.views > 1 || current.solo);
-                        draw_live_controls(video, size.width, box, current.seats[seat], current.controls[seat]);
-                    }
+                    previous_window = window;
+                    previous_scene = scene;
+                    previous_joystick = joystick;
                     previous_hud = hud;
                 }
                 {
                     std::lock_guard guard(audio_lock_);
-                    sound.fill(0);
-                    for (auto& sample : sound) {
-                        if (audio_.empty()) break;
-                        sample = audio_.front();
-                        audio_.pop_front();
+                    const auto wanted_track = mix_.music == LiveMusic::custom ? track_ : nullptr;
+                    if (wanted_track != track) {
+                        fading_track = std::move(track);
+                        fading_pos = music_pos;
+                        track = wanted_track;
+                        music_pos = 0;
+                        fade_samples = kAudioRate / 10;
                     }
                     constexpr int mono_samples = kAudioSamples / 2;
                     const int mic_samples = std::min(mono_samples, static_cast<int>(microphone_.size()));
@@ -492,9 +597,26 @@ private:
                         }
                         const int gain = game_gain + (next_game_gain - game_gain) * (i + 1) / mono_samples;
                         for (int c = 2 * i; c < 2 * i + 2; ++c) {
-                            const int mixed = sound[c] * gain / kUnityGain + voice * 3 / 4 + mic;
+                            std::array<int32_t, 2> game{};
+                            if (!audio_.empty()) {
+                                game = audio_.front();
+                                audio_.pop_front();
+                            }
+                            int music = mix_.music == LiveMusic::original ? game[1] : 0;
+                            constexpr int fade_length = kAudioRate / 10;
+                            if (track) {
+                                music += ((*track)[music_pos] * mix_.music_volume / 100) * (fade_length - fade_samples) / fade_length;
+                                music_pos = (music_pos + 1) % track->size();
+                            }
+                            if (fading_track && fade_samples) {
+                                music += ((*fading_track)[fading_pos] * mix_.music_volume / 100) * fade_samples / fade_length;
+                                fading_pos = (fading_pos + 1) % fading_track->size();
+                            }
+                            const int effects = mix_.effects ? game[0] * mix_.effects_volume / 100 : 0;
+                            const int mixed = (effects + music) * gain / kUnityGain + voice * 3 / 4 + mic;
                             sound[c] = static_cast<int16_t>(std::clamp(mixed, -32768, 32767));
                         }
+                        if (fade_samples && !--fade_samples) fading_track.reset();
                     }
                     game_gain = next_game_gain;
                 }
@@ -542,7 +664,14 @@ private:
     Pictures pending_, direct_;
     std::shared_ptr<const std::vector<ui::HudPixel>> hud_;
     std::deque<Pictures> ready_;
-    std::deque<int16_t> audio_;
+    std::deque<std::array<int32_t, 2>> audio_;
+    LiveMix mix_;
+    std::shared_ptr<const LiveMusicSamples> track_;
+    std::atomic<bool> joystick_{true};
+    Scene scene_ = Scene::game;
+    std::size_t picture_generation_ = 0;
+    std::shared_ptr<const WindowPicture> window_;
+    std::shared_ptr<LiveArt> new_art_;
     std::deque<int16_t> microphone_;
     std::array<std::deque<int16_t>, kSeats> voice_;
     std::jthread worker_;

@@ -31,9 +31,14 @@ int main() {
         settings.quality = static_cast<LiveQuality>(q);
         CHECK(settings.save(file));
         CHECK(bytes(file).starts_with("stream_url = rtmps://example.test/live\n"));
-        CHECK(bytes(file).ends_with(std::string("stream_quality = ") + kLiveQualities[q] + "\n"));
+        CHECK(bytes(file).find(std::string("stream_quality = ") + kLiveQualities[q] + "\n") != std::string::npos);
         CHECK_EQ(LiveSettings::read(file).quality, settings.quality);
     }
+    settings.wide = true;
+    settings.joystick = false;
+    settings.mix = {false, true, true, 175, 35, LiveMusic::custom};
+    settings.music_file = "/music/stream background.mp3";
+    CHECK(settings.save(file));
     CHECK(settings.clear_watching_link(file));
     const auto stopped = LiveSettings::read(file);
     CHECK(stopped.watch_url.empty());
@@ -41,6 +46,17 @@ int main() {
     CHECK_EQ(stopped.url, settings.url);
     CHECK_EQ(stopped.key, settings.key);
     CHECK_EQ(stopped.quality, LiveQuality::p2160);
+
+    CHECK(stopped.wide && !stopped.joystick);
+    CHECK(stopped.mix == settings.mix);
+    CHECK_EQ(stopped.music_file, settings.music_file);
+
+    auto invalid = settings;
+    invalid.url = "rtmps://?missing-host";
+    CHECK(!invalid.valid_url() && invalid.valid_key() && invalid.destination().empty());
+    invalid.url = settings.url;
+    invalid.key = "invalid key";
+    CHECK(invalid.valid_url() && !invalid.valid_key() && invalid.destination().empty());
 
     const std::string encrypted = "DIYGLIVE1\nfixture ciphertext";
     write(encrypted);
@@ -58,6 +74,8 @@ int main() {
     auto plain = LiveSettings::read(file);
     CHECK_EQ(plain.quality, LiveQuality::p1440);
     CHECK_EQ(plain.key, std::string("old_style_key"));
+    CHECK(plain.mix == LiveMix{});
+    CHECK(plain.joystick && !plain.wide);
     const auto original = bytes(file);
     plain.watch_url = "broken\nsecond line";
     CHECK(!plain.save(file));

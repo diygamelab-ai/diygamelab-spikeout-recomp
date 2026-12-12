@@ -7,6 +7,8 @@
 #   tools/package-release.sh VERSION PLATFORM EXE BUILD_DIR OUT
 #     PLATFORM: windows-x64, linux-x64 or macos-arm64; EXE: the built spikeout-jit; BUILD_DIR: its build folder (the
 #     libraries' sources are in BUILD_DIR/_deps); OUT: where the files go.
+#   FFMPEG_BINARY=FILE and FFMPEG_NOTICES=FILE: include a standalone encoder in the Mac or Windows package.
+#   LLVM_LICENSE=FILE: use the licence from the local LLVM source instead of downloading it.
 #   OPENSSL_LICENSE=FILE: OpenSSL's licence, when OpenSSL is built in (Linux, macOS).
 #   DIY Windows: SPIKEOUT_LOCAL_MULTIPLAYER=1, WINDOWS_READOBJ=llvm-readobj,
 #   WINDOWS_STRIP=strip (or llvm-strip). WINDOWS_CLANG=1 for LLVM-MinGW.
@@ -34,6 +36,18 @@ if [ "$local_multiplayer" = 1 ]; then
     app_name='Spikeout Local Multiplayer'
     bundle_id=com.diygamelab.spikeout.protocol15
 fi
+ffmpeg_binary=${FFMPEG_BINARY:-}
+ffmpeg_notices=${FFMPEG_NOTICES:-}
+if [ -n "$ffmpeg_binary" ] || [ -n "$ffmpeg_notices" ]; then
+    case "$platform" in
+        macos-arm64|windows-x64) ;;
+        *) echo "Bundled FFmpeg is supported for macOS arm64 and Windows x64." >&2; exit 1 ;;
+    esac
+    if [ ! -s "$ffmpeg_binary" ] || [ ! -s "$ffmpeg_notices" ]; then
+        echo "Set FFMPEG_BINARY and FFMPEG_NOTICES to the encoder and its licence and source notices." >&2
+        exit 1
+    fi
+fi
 stage="$out/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 
@@ -48,8 +62,13 @@ dep() { # a library's source folder: the build's own, else the one it was pointe
     [ -d "$d" ] && { echo "$d"; return; }
     sed -n "s/^FETCHCONTENT_SOURCE_DIR_$(echo "$1" | tr a-z A-Z):PATH=//p" "$build/CMakeCache.txt"
 }
-llvm_license=$(mktemp)
-curl -fsSL https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-18.1.8/llvm/LICENSE.TXT -o "$llvm_license"
+llvm_license=${LLVM_LICENSE:-}
+llvm_license_is_temporary=0
+if [ -z "$llvm_license" ]; then
+    llvm_license=$(mktemp)
+    llvm_license_is_temporary=1
+    curl -fsSL https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-18.1.8/llvm/LICENSE.TXT -o "$llvm_license"
+fi
 
 notices="$stage/THIRD-PARTY-NOTICES.txt"
 {
@@ -99,7 +118,8 @@ notices="$stage/THIRD-PARTY-NOTICES.txt"
         echo "The GNU C++ library (libstdc++) and libgcc, built in: GPL version 3 with the GCC Runtime Library Exception." ;;
     esac
 } > "$notices"
-rm -f "$llvm_license"
+if [ "$llvm_license_is_temporary" = 1 ]; then rm -f "$llvm_license"; fi
+if [ -n "$ffmpeg_binary" ]; then cp "$ffmpeg_notices" "$stage/FFMPEG-NOTICES.txt"; fi
 cp "$repo/LICENSE" "$stage/LICENSE.txt"
 
 case $platform in
@@ -150,15 +170,26 @@ kept in the spikeout-update folder beside the game (Esc > Game > Go back). Playe
 need the same version to play together.
 EOF
     if [ "$local_multiplayer" = 1 ]; then
+        echo
+        if [ -n "$ffmpeg_binary" ]; then
+            echo "Live stream: FFmpeg is included. Sign in under Player account."
+        else
+            echo "Live stream: install FFmpeg and sign in under Player account."
+        fi
         cat <<'EOF'
-
-Live stream: install FFmpeg and sign in under Player account. Fill in the
-YouTube push address, stream key, and an unused watching link in Live settings.
+Fill in the YouTube push address, stream key, and an unused watching link in Live settings.
 Choose 720p, 1080p, 1440p or 2160p in Live settings. The menu creates and
 saves youtube-live.ini as plain text on macOS and Windows, including the stream key.
-Stopping a broadcast from the menu clears the watching link. If an older build
-encrypted the file, re-enter the settings once. The old file is kept as a backup.
-The broadcast includes the shown game's sound and any enabled room voice.
+Start a broadcast from the menu, in a room or during a game. Private settings
+screens are replaced by a holding screen. Stopping from the menu clears the
+watching link used for that broadcast. If an older build encrypted the settings
+file, re-enter them once. The old file is kept as a backup.
+
+Change the layout, joystick overlay, artwork and Stream audio while live.
+Game effects and character voices, original or custom background music, room
+voice and your microphone are controlled separately from what you hear locally.
+Choose a local MP3 or WAV for custom music. Room voice and microphone start off.
+Resolution, push address, stream key and watching link changes apply next time.
 
 Put optional transparent PNG or animated GIF files in live-art alongside
 settings.ini. Folders are spike, white, linda, tenshin, empty-seat,
@@ -227,6 +258,10 @@ EOF
 case $platform in
 windows-*)
     cp "$exe" "$stage/spikeout.exe"
+    if [ -n "$ffmpeg_binary" ]; then
+        cp "$ffmpeg_binary" "$stage/ffmpeg.exe"
+        "$python_cmd" "$repo/tools/verify-windows-dependencies.py" "${WINDOWS_READOBJ:-llvm-readobj}" "$stage/ffmpeg.exe" --encoder
+    fi
     "${WINDOWS_STRIP:-strip}" "$stage/spikeout.exe"
     "$python_cmd" "$repo/tools/verify-release-icons.py" windows "$stage/spikeout.exe"
     if [ "$local_multiplayer" = 1 ]; then
@@ -293,6 +328,11 @@ macos-*)
     app="$stage/$app_name.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
     cp "$exe" "$app/MacOS/spikeout"
+    if [ -n "$ffmpeg_binary" ]; then
+        install -m 755 "$ffmpeg_binary" "$app/MacOS/ffmpeg"
+        [ "$(/usr/bin/lipo -archs "$app/MacOS/ffmpeg")" = arm64 ]
+        codesign --force --sign - "$app/MacOS/ffmpeg"
+    fi
     mac_icon="$repo/assets/icon/diygamelab.icns"
     mac_icon_name="diygamelab-$(shasum -a 256 "$mac_icon" | cut -c1-12)"
     cp "$mac_icon" "$app/Resources/$mac_icon_name.icns"

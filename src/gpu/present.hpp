@@ -12,6 +12,7 @@
 
 struct SDL_Window;
 struct SDL_GPUDevice;
+struct SDL_GPUFence;
 struct SDL_GPUGraphicsPipeline;
 struct SDL_GPUSampler;
 struct SDL_GPUTexture;
@@ -113,6 +114,11 @@ public:
     void request_capture(int width, int height) { capture_width_ = width, capture_height_ = height; }
     bool take_capture(std::vector<uint32_t>& pixels, int& width, int& height);
 
+    // One asynchronous broadcast readback at a time. Screenshots keep their own path.
+    bool request_broadcast(bool with_overlay);
+    void cancel_broadcast_request() { broadcast_requested_ = false; }
+    bool take_broadcast(std::vector<uint32_t>& pixels, int& width, int& height);
+
 private:
     void pass_into(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipeline, std::initializer_list<SDL_GPUTexture*> inputs,
                    int width, int height, uint32_t smooth_input, int extend, SDL_GPUTexture* target, uint32_t tw, uint32_t th);
@@ -120,6 +126,14 @@ private:
                  int width, int height, uint32_t smooth_input, int extend);
     int capture_width_ = 0, capture_height_ = 0, captured_width_ = 0, captured_height_ = 0;
     std::vector<uint32_t> captured_;
+    bool record_broadcast(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipeline,
+                          std::initializer_list<SDL_GPUTexture*> inputs, int width, int height,
+                          uint32_t smooth_input, int extend);
+    SDL_GPUTexture* broadcast_target_ = nullptr;
+    SDL_GPUTransferBuffer* broadcast_download_ = nullptr;
+    SDL_GPUFence* broadcast_fence_ = nullptr;
+    uint32_t broadcast_width_ = 0, broadcast_height_ = 0;
+    bool broadcast_requested_ = false, broadcast_overlay_ = false, broadcast_rgba_ = false;
     void resize(int width, int height);
     bool upload(SDL_GPUCommandBuffer* cmd, std::initializer_list<std::span<const uint32_t>> frames, int width, int height);
     void draw(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipeline, std::initializer_list<SDL_GPUTexture*> inputs,

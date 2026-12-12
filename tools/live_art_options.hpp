@@ -10,6 +10,7 @@ enum class LiveArtMode { single, slideshow, gif };
 struct LiveArtOptions {
     LiveArtMode mode = LiveArtMode::single;
     int seconds = 5;
+    bool operator==(const LiveArtOptions&) const = default;
 };
 
 inline constexpr std::array kLiveFighterFolders{"spike", "white", "linda", "tenshin"};

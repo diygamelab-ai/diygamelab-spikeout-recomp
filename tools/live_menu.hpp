@@ -20,7 +20,7 @@ inline ui::MenuPage confirm_live_stream(std::function<void()> start, std::functi
 inline ui::MenuPage live_art_settings_page(LiveArtOptions& options, std::function<void()> changed,
                                           std::function<void()> rebuild) {
     using Mode = LiveArtMode;
-    ui::MenuPage page{"Live settings", "Artwork changes take effect the next time you start a stream.", {}};
+    ui::MenuPage page{"Live settings", "Artwork changes take effect on the current broadcast once loaded.", {}};
     page.items.push_back({"Side artwork", "Choose how the character pictures in live-art are shown.",
         [&options] {
             switch (options.mode) {

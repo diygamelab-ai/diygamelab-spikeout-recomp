@@ -976,6 +976,11 @@ private:
         const int channels = mode_ == 1 ? 4 : 2, rendered = mode_ == 0 ? 2 : 4;
         const auto frames = static_cast<std::size_t>(bytes + 2 * channels - 1) / static_cast<std::size_t>(2 * channels);
         buffer_.resize(static_cast<std::size_t>(rendered) * frames);
+        const bool broadcast = live_.running();
+        if (broadcast) {
+            live_effects_.resize(2 * frames);
+            live_music_.resize(2 * frames);
+        }
         std::size_t done = 0;
         std::lock_guard<std::mutex> guard(lock_);
         while (done < frames) {
@@ -998,11 +1003,13 @@ private:
                 board_->midi_in(midi_.front().value);
                 midi_.pop_front();
             }
-            board_->render(buffer_.data() + static_cast<std::size_t>(rendered) * done, until - done, rendered);
+            board_->render(buffer_.data() + static_cast<std::size_t>(rendered) * done, until - done, rendered,
+                           broadcast ? live_effects_.data() + 2 * done : nullptr,
+                           broadcast ? live_music_.data() + 2 * done : nullptr);
             done = until;
         }
         played_ += frames;
-        live_.audio(buffer_, rendered);
+        if (broadcast) live_.audio(live_effects_, live_music_);
         if (mode_ != 2) {
             SDL_PutAudioStreamData(stream, buffer_.data(), static_cast<int>(frames * 2 * static_cast<std::size_t>(channels)));
             return;
@@ -1043,6 +1050,7 @@ private:
     double offset_ = 0;   // device samples minus emulated samples
     bool anchored_ = false;
     std::vector<int16_t> buffer_, front_, rear_buffer_;
+    std::vector<int32_t> live_effects_, live_music_;
     SDL_AudioStream* stream_ = nullptr; // (with the callback)
     SDL_AudioStream* rear_ = nullptr;   // two outputs: the rear pair's
     int mode_ = 0;                      // SpeakerSetup::mode
@@ -4390,9 +4398,8 @@ int main(int argc, char** argv) {
 
     // A restart: the boards from power on, the settings kept.
     // (`while_off`: done with the boards switched off, before they start again.)
-    uint64_t live_game_generation = 0;
     auto reset_game = [&](const std::function<void()>& while_off = {}) {
-        ++live_game_generation;
+        shared.live.reset_pictures();
         shared.live_single_ready = false;
         shared.live_ready_boards = 0;
         shared.live_direct_views = 0;
@@ -7766,7 +7773,51 @@ int main(int argc, char** argv) {
     std::array<std::chrono::steady_clock::time_point, net::kDirectSeats> direct_preview_at{};
     std::array<bool, net::kDirectSeats> direct_preview_dirty{};
     uint64_t direct_preview_room = 0;
-    uint64_t live_generation = 0;
+    tools::LiveSettings live_session_settings;
+    auto save_live_settings = [&](tools::LiveSettings next) {
+        if (!next.save(live_settings_file)) {
+            shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
+            return false;
+        }
+        live_settings = std::move(next);
+        shared.live.set_mix(live_settings.mix);
+        shared.live.set_joystick(live_settings.joystick);
+        return true;
+    };
+    shared.live.set_mix(live_settings.mix);
+    shared.live.set_joystick(live_settings.joystick);
+
+    struct LiveMusicPicker {
+        std::mutex mutex;
+        bool open = false;
+        std::optional<std::string> path;
+
+        static void SDLCALL picked(void* data, const char* const* files, int) {
+            std::unique_ptr<std::shared_ptr<LiveMusicPicker>> holder(
+                static_cast<std::shared_ptr<LiveMusicPicker>*>(data));
+            auto& result = **holder;
+            std::lock_guard guard(result.mutex);
+            if (files && files[0]) result.path = files[0];
+            result.open = false;
+        }
+    };
+    auto live_music_picker = std::make_shared<LiveMusicPicker>();
+    std::future<std::shared_ptr<const tools::LiveMusicSamples>> live_music_decode;
+    std::string live_music_candidate, live_music_status;
+    bool live_music_selected = false;
+    auto load_live_music_file = [&](std::string path, bool selected) {
+        live_music_selected = selected;
+        live_music_candidate = std::move(path);
+        live_music_status = "Loading music...";
+        live_music_decode = std::async(std::launch::async, tools::load_live_music,
+                                       utf8_path(live_music_candidate), tools::LiveStream::kAudioRate);
+    };
+    if (!live_settings.music_file.empty()) load_live_music_file(live_settings.music_file, false);
+
+    std::future<std::shared_ptr<tools::LiveArt>> live_art_reload;
+    auto last_art_profiles = settings.live_art;
+    bool live_ending = false;
+    bool live_failure_reported = false;
     auto live_next_report = std::chrono::steady_clock::now();
     auto source_wait = [&]() -> std::string {
         if (direct_room) {
@@ -7789,13 +7840,14 @@ int main(int argc, char** argv) {
             if ((shared.live_ready_boards & board_mask) != board_mask) return "Waiting for game pictures";
             return {};
         }
-        return shared.live_single_ready ? std::string{} : "Enter the single-player game first";
+        return shared.live_single_ready ? std::string{} : "Waiting for the single-player game";
     };
     auto finish_live_record = [&] {
         auto token = std::move(live_token), id = std::move(live_id);
         live_token.clear();
         live_id.clear();
         live_recorded = false;
+        live_ending = true;
         live_check = LiveCheck::finish;
         live_request = std::async(std::launch::async, [token = std::move(token), id = std::move(id)] {
             net::voice_service::live_request("stop", id, token);
@@ -7803,13 +7855,76 @@ int main(int argc, char** argv) {
         });
     };
     const auto clear_live_watching_link = [&] {
-        if (!live_settings.clear_watching_link(live_settings_file)) shared.say("COULD NOT SAVE CLEARED WATCHING LINK", 5);
+        if (live_settings.watch_url == live_session_settings.watch_url && !live_settings.watch_url.empty()) {
+            auto next = live_settings;
+            next.watch_url.clear();
+            save_live_settings(std::move(next));
+        }
     };
     const auto stop_live_from_menu = [&] {
         if (!shared.live.running()) return;
         shared.live.stop();
         clear_live_watching_link();
         menu.refresh();
+    };
+    auto live_audio_page = [&] {
+        ui::MenuPage page{"Stream audio", "Changes take effect on the broadcast immediately.", {}};
+        const auto toggle = [&](const char* label, const char* help, bool tools::LiveMix::* field) {
+            page.items.push_back({label, help, [&, field] { return live_settings.mix.*field ? "On" : "Off"; },
+                [&, field](int) {
+                    auto next = live_settings;
+                    next.mix.*field = !(next.mix.*field);
+                    save_live_settings(std::move(next));
+                }});
+        };
+        const auto slider = [&](const char* label, const char* help, int tools::LiveMix::* field, int maximum) {
+            const auto apply = [&, field, maximum](int level) {
+                auto next = live_settings;
+                next.mix.*field = std::clamp(level, 0, maximum);
+                if (next.mix != live_settings.mix) save_live_settings(std::move(next));
+            };
+            ui::MenuItem item{label, help, [&, field] { return std::to_string(live_settings.mix.*field) + "%"; },
+                [&, field, apply](int step) { apply(live_settings.mix.*field + step * 10); }};
+            item.slider_max = maximum;
+            item.slider_mark = maximum > 100 ? 100 : -1;
+            item.level = [&, field] { return live_settings.mix.*field; };
+            item.set = [apply](int level) { apply((level + 2) / 5 * 5); };
+            page.items.push_back(std::move(item));
+        };
+        toggle("Game effects and character voices", "Hits, voices and other arcade sound effects.",
+               &tools::LiveMix::effects);
+        slider("Game effects volume", "Volume of arcade effects and character voices.",
+               &tools::LiveMix::effects_volume, 200);
+        page.items.push_back({"Background music", "Original arcade music, silence or a local audio file.",
+            [&] { return tools::kLiveMusicLabels[static_cast<std::size_t>(live_settings.mix.music)]; },
+            [&](int step) {
+                auto next = live_settings;
+                const auto mode = static_cast<int>(next.mix.music);
+                next.mix.music = static_cast<tools::LiveMusic>((mode + (step < 0 ? 2 : 1)) % 3);
+                save_live_settings(std::move(next));
+            }});
+        page.items.push_back({"Choose custom music", "Select a local MP3 or WAV. The current track plays until the new file is ready.",
+            [&] {
+                if (!live_music_status.empty()) return live_music_status;
+                return live_settings.music_file.empty() ? std::string("No file selected")
+                    : path_utf8(utf8_path(live_settings.music_file).filename());
+            }, {}, [&] {
+                auto& picker = *live_music_picker;
+                {
+                    std::lock_guard guard(picker.mutex);
+                    if (picker.open || live_music_decode.valid()) return;
+                    picker.open = true;
+                }
+                static constexpr SDL_DialogFileFilter filters[] = {{"Music files", "mp3;wav"}};
+                auto* callback_state = new std::shared_ptr<LiveMusicPicker>(live_music_picker);
+                SDL_ShowOpenFileDialog(&LiveMusicPicker::picked, callback_state, window, filters, 1, nullptr, false);
+            }});
+        slider("Custom music volume", "Volume of the selected MP3 or WAV.",
+               &tools::LiveMix::music_volume, 100);
+        toggle("Include room voice", "Lets viewers hear the other players in the room.", &tools::LiveMix::room_voice);
+        toggle("Include my microphone", "Lets viewers hear your microphone when you transmit in the room.", &tools::LiveMix::microphone);
+        page.items.push_back(back_item());
+        return page;
     };
     auto live_options_page = [&] {
         ui::MenuPage page{"Live settings", live_settings.needs_reentry
@@ -7827,11 +7942,11 @@ int main(int argc, char** argv) {
         }
         page.items.push_back({"YouTube", "", {}, {}, {}, true});
         auto field = [&](const char* name, std::string tools::LiveSettings::* member, bool secret) {
-            ui::MenuItem item{name, "", [&, member, secret] {
+            ui::MenuItem item{name, "Changes take effect the next time you start a broadcast.", [&, member, secret] {
                 const auto& value = live_settings.*member;
                 return secret && !value.empty() ? std::string("From saved key") : value;
             }, {}, [&, name, member, secret] {
-                if (voice_account.access_token().empty() || shared.live.running() || live_request.valid()) return;
+                if (voice_account.access_token().empty()) return;
                 ui::MenuPage input{name, "", {}};
                 input.text = std::make_shared<ui::TextInput>();
                 input.text->password = secret;
@@ -7841,13 +7956,12 @@ int main(int argc, char** argv) {
                     if (voice_account.access_token().empty()) { menu.pop(); return; }
                     auto next = live_settings;
                     next.*member = value;
-                    if (next.save(live_settings_file)) live_settings = std::move(next);
-                    else shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
+                    save_live_settings(std::move(next));
                     menu.pop();
                 };
                 menu.push(std::move(input));
             }};
-            item.disabled_when = [&] { return voice_account.access_token().empty() || shared.live.running() || live_request.valid(); };
+            item.disabled_when = [&] { return voice_account.access_token().empty(); };
             page.items.push_back(std::move(item));
         };
         field("Stream URL", &tools::LiveSettings::url, false);
@@ -7856,22 +7970,35 @@ int main(int argc, char** argv) {
         ui::MenuItem resolution{"Stream resolution", "Output resolution for the next broadcast.",
             [&] { return std::string(tools::kLiveQualities[static_cast<std::size_t>(live_settings.quality)]); },
             {}, [&] {
-                if (voice_account.access_token().empty() || shared.live.running() || live_request.valid()) return;
+                if (voice_account.access_token().empty()) return;
                 ui::MenuPage resolutions{"Stream resolution", "Choose the resolution for your next broadcast.", {}};
                 for (std::size_t q = 0; q < tools::kLiveQualities.size(); ++q)
                     resolutions.items.push_back({tools::kLiveQualities[q], "", {}, {}, [&, q] {
                         if (voice_account.access_token().empty()) { menu.pop(); return; }
                         auto next = live_settings;
                         next.quality = static_cast<tools::LiveQuality>(q);
-                        if (next.save(live_settings_file)) live_settings = std::move(next);
-                        else shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
+                        save_live_settings(std::move(next));
                         menu.pop();
                     }});
                 resolutions.items.push_back(back_item());
                 menu.push(std::move(resolutions));
             }};
-        resolution.disabled_when = [&] { return voice_account.access_token().empty() || shared.live.running() || live_request.valid(); };
+        resolution.disabled_when = [&] { return voice_account.access_token().empty(); };
         page.items.push_back(std::move(resolution));
+        page.items.push_back({"Stream layout", "The game view changes immediately. Multiplayer room views keep their grid.",
+            [&] { return live_settings.wide ? "Follow game widescreen" : "Arcade"; }, [&](int) {
+                auto next = live_settings;
+                next.wide = !next.wide;
+                save_live_settings(std::move(next));
+            }});
+        page.items.push_back({"Show virtual joystick", "Overlay the joystick and button presses on the broadcast.",
+            [&] { return live_settings.joystick ? "On" : "Off"; }, [&](int) {
+                auto next = live_settings;
+                next.joystick = !next.joystick;
+                save_live_settings(std::move(next));
+            }});
+        page.items.push_back({"Stream audio", "Choose what the audience hears.", {}, {},
+                              [&] { menu.push(live_audio_page()); }});
         for (std::size_t index = 0; index < settings.live_art.size(); ++index) {
             page.items.push_back({tools::kLiveArtLabels[index], "Choose artwork for this position.", {}, {}, [&, index] {
                 if (voice_account.access_token().empty()) return;
@@ -7889,61 +8016,79 @@ int main(int argc, char** argv) {
         page.items.push_back(back_item());
         return page;
     };
+    auto live_confirm_reason = [&] {
+        std::string reason;
+        const auto append = [&](const char* text) {
+            if (!reason.empty()) reason += "  ";
+            reason += text;
+        };
+        if (voice_account.access_token().empty()) append("Sign in under Player account.");
+        if (!live_settings.valid_url()) append(live_settings.url.empty() ? "Enter the Stream URL." : "Stream URL must use rtmps://.");
+        if (!live_settings.valid_key()) append(live_settings.key.empty() ? "Enter the Stream key." : "Check the Stream key format.");
+        if (live_settings.watch_url.empty()) append("Enter a Watching link.");
+        if (live_request.valid() || shared.live.state() == tools::LiveStream::State::stopping)
+            append("Wait for the current broadcast request to finish.");
+        return reason;
+    };
     auto start_live = [&] {
-        if (!source_wait().empty() || live_request.valid() || shared.live.running() ||
-            shared.live.state() == tools::LiveStream::State::stopping ||
-            live_settings.destination().empty() || live_settings.watch_url.empty()) return;
+        if (!live_confirm_reason().empty() || shared.live.running()) return;
+        live_session_settings = live_settings;
         live_token = voice_account.access_token();
-        if (live_token.empty()) return;
-        live_generation = live_game_generation;
+        live_failure_reported = false;
         live_status = "Checking watching link";
         live_check = LiveCheck::reserve;
         live_request = std::async(std::launch::async, net::voice_service::live_request,
-                                  "reserve", live_settings.watch_url, live_token);
-        menu.close();
-    };
-    auto live_confirm_reason = [&]() -> std::string {
-        if (voice_account.access_token().empty()) return "Sign in under Player account";
-        if (live_settings.destination().empty() || live_settings.watch_url.empty())
-            return "Enter the push settings and a new watching link";
-        return source_wait();
+                                  "reserve", live_session_settings.watch_url, live_token);
+        menu.pop();
+        menu.refresh();
     };
     std::string shown_live_reason;
     auto live_confirm_page = [&] {
         auto page = tools::confirm_live_stream(start_live, [&] { menu.pop(); });
         shown_live_reason = live_confirm_reason();
-        if (!shown_live_reason.empty()) page.items.front().help = shown_live_reason;
+        if (!shown_live_reason.empty()) {
+            page.note = shown_live_reason;
+            page.items.front().help = shown_live_reason;
+            page.items.back().help = shown_live_reason;
+        }
         page.items.front().disabled_when = [&] { return !live_confirm_reason().empty(); };
         return page;
     };
     auto tick_live = [&](std::chrono::steady_clock::time_point now) {
-        const bool source_changed = live_generation != live_game_generation || !source_wait().empty() ||
-                                    voice_account.access_token() != live_token;
-        if (!live_id.empty() && source_changed && shared.live.running()) shared.live.stop();
+        const bool signed_out = voice_account.access_token() != live_token;
+        if (!live_id.empty() && signed_out && shared.live.running()) shared.live.stop();
         if (live_request.valid() && live_request.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             const auto result = live_request.get();
             if (live_check == LiveCheck::reserve) {
                 live_status.clear();
                 if (!result.ok()) {
                     if (result.http_status == 409) clear_live_watching_link();
+                    live_status = "Could not start broadcast";
                     shared.say(result.error, 5);
                 } else {
                     live_id = result.room_id;
-                    if (source_changed) finish_live_record();
+                    if (signed_out) finish_live_record();
                     else {
-                        shared.live_direct_views = direct_running && direct_room ? direct_room->view().seats : 0;
+                        shared.live_direct_views = 0;
                         direct_preview_dirty.fill(true);
                         live_next_report = now;
-                        shared.live.start(live_settings.destination(), live_settings.quality, live_art_directory, settings.live_art);
+                        last_art_profiles = settings.live_art;
+                        shared.live.start(live_session_settings.destination(), live_session_settings.quality, live_art_directory, settings.live_art);
                     }
                 }
-            } else if (live_check != LiveCheck::finish) {
+            } else if (live_check == LiveCheck::finish) {
+                live_ending = false;
+            } else {
                 if (result.ok()) live_recorded = true;
                 else if (result.http_status == 401 || result.http_status == 403 || result.http_status == 409) {
                     shared.live.stop();
                     shared.say(result.error, 5);
                 }
             }
+        }
+        if (shared.live.state() == tools::LiveStream::State::failed && !live_failure_reported) {
+            live_failure_reported = true;
+            shared.say("LIVE ENCODER OR STREAM CONNECTION FAILED", 5);
         }
         if (live_id.empty() || live_request.valid()) return;
         const auto state = shared.live.state();
@@ -8020,18 +8165,18 @@ int main(int argc, char** argv) {
                            [&] {
                                using State = tools::LiveStream::State;
                                if (!live_status.empty()) return live_status;
+                               if (live_ending) return std::string("Stopping");
                                switch (shared.live.state()) {
                                case State::connecting: return std::string("Connecting");
                                case State::streaming: return std::string("Live");
                                case State::stopping: return std::string("Stopping");
                                case State::failed: return std::string("Failed");
                                case State::idle:
-                                   return live_settings.destination().empty() || live_settings.watch_url.empty()
+                                   return !live_confirm_reason().empty()
                                        ? std::string("Open Live settings") : std::string("Off");
                                }
                                return std::string{};
                            }, {}, [&] {
-                               if (voice_account.access_token().empty()) return;
                                if (shared.live.running()) {
                                    ui::MenuPage page{"Live stream", "Live stream service provided by DIY Game Lab.",
                                        {{"Stop live stream", "Stop the broadcast and clear the watching link.", {}, {}, [&] {
@@ -8040,11 +8185,10 @@ int main(int argc, char** argv) {
                                        }}, back_item()}};
                                    page.initial_selection = 1;
                                    menu.push(std::move(page));
-                               } else if (!live_request.valid() && shared.live.state() != tools::LiveStream::State::stopping) {
+                               } else {
                                    menu.push(live_confirm_page());
                                }
                            }});
-        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
         p.items.push_back({"Live settings", "Live stream service provided by DIY Game Lab. Set YouTube details, stream resolution and broadcast artwork.", {}, {},
                            [&] { if (!voice_account.access_token().empty()) menu.push(live_options_page()); }});
         p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
@@ -8833,11 +8977,41 @@ int main(int argc, char** argv) {
         if (shared.live.running() && (!room_voice || !settings.voice_chat || mute))
             shared.live.clear_room_voice();
 #ifdef SPIKEOUT_GPU
+        std::optional<std::string> picked_music;
+        {
+            std::lock_guard guard(live_music_picker->mutex);
+            picked_music.swap(live_music_picker->path);
+        }
+        if (picked_music && !live_music_decode.valid()) load_live_music_file(std::move(*picked_music), true);
+        if (live_music_decode.valid() && live_music_decode.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto track = live_music_decode.get();
+            if (track) {
+                auto next = live_settings;
+                if (live_music_selected) next.mix.music = tools::LiveMusic::custom;
+                next.music_file = live_music_candidate;
+                if ((next.music_file == live_settings.music_file && next.mix == live_settings.mix) ||
+                    save_live_settings(std::move(next))) {
+                    shared.live.set_music(std::move(track));
+                    live_music_status.clear();
+                } else live_music_status = "Could not save music selection";
+            } else {
+                live_music_status = "Could not load MP3 or WAV";
+                if (shared.live.running()) shared.say("COULD NOT LOAD CUSTOM STREAM MUSIC", 5);
+            }
+            if (menu.top_name() == "Stream audio") menu.refresh();
+        }
+        if (live_art_reload.valid() && live_art_reload.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            shared.live.set_art(live_art_reload.get());
+        if (shared.live.running() && !live_art_reload.valid() && last_art_profiles != settings.live_art) {
+            last_art_profiles = settings.live_art;
+            live_art_reload = std::async(std::launch::async, [live_art_directory, profiles = last_art_profiles] {
+                return std::make_shared<tools::LiveArt>(live_art_directory, profiles);
+            });
+        }
         if (!live_test_port) {
             if (direct_running && direct_room) {
                 const auto room = direct_room->view();
-                const bool requested = menu.top_name() == "Start live stream?" || !live_id.empty() ||
-                    (live_request.valid() && live_check == LiveCheck::reserve);
+                const bool requested = room.my_seat == 0 && shared.live.running();
                 if (room.id != direct_preview_room || !requested) {
                     direct_previews = {};
                     direct_preview_at = {};
@@ -8852,8 +9026,15 @@ int main(int argc, char** argv) {
                         direct_preview_at[seat] = now;
                         direct_preview_dirty[seat] = true;
                     }
+                }
+                const auto views = requested && source_wait().empty() ? static_cast<std::size_t>(room.seats) : 0;
+                if (shared.live_direct_views.exchange(views) != views) {
+                    shared.live.reset_pictures();
+                    direct_preview_dirty.fill(true);
+                }
+                for (std::size_t seat = 1; seat < views; ++seat) {
                     const auto& preview = direct_previews[seat];
-                    if (!shared.live.running() || !direct_preview_dirty[seat] || preview.empty()) continue;
+                    if (!direct_preview_dirty[seat] || preview.empty()) continue;
                     std::vector<uint32_t> pixels(kWidth * kHeight);
                     for (int y = 0; y < kHeight; ++y) for (int x = 0; x < kWidth; ++x) {
                         const auto pixel = preview[3 + (y / 2) * (kWidth / 2) + x / 2];
@@ -8866,9 +9047,21 @@ int main(int argc, char** argv) {
                     direct_preview_dirty[seat] = false;
                 }
             }
+            tick_live(now);
             if (menu.top_name() == "Start live stream?" && shown_live_reason != live_confirm_reason())
                 menu.replace(live_confirm_page());
-            tick_live(now);
+
+            static auto previous_live_state = tools::LiveStream::State::idle;
+            static std::string previous_live_status;
+            static bool previous_live_ending = false;
+            const auto state = shared.live.state();
+            if (state != previous_live_state || live_status != previous_live_status || live_ending != previous_live_ending) {
+                previous_live_state = state;
+                previous_live_status = live_status;
+                previous_live_ending = live_ending;
+                if (menu.top_name() == "Live settings") menu.replace(live_options_page());
+                else if (menu.is_open() && menu.depth() == 1) menu.refresh();
+            }
         }
 #endif
         if (live_test_port && shown_number[0] >= 120) {
@@ -8980,7 +9173,7 @@ int main(int argc, char** argv) {
             static std::array<ui::HudPlayer, net::kMaxSeats> last_players;
             static std::size_t last_views = 0, last_shown = 0;
             if (shared.live.running() && menu_ready) {
-                const auto size = tools::LiveStream::output(live_settings.quality);
+                const auto size = tools::LiveStream::output(live_test_port ? live_settings.quality : live_session_settings.quality);
                 const std::size_t views = direct_running ? std::max<std::size_t>(1, shared.live_direct_views.load()) :
                     (shared.one_board_frame == ~0ull ? shared.boards : 1);
                 if (views != last_views || shown_seat != last_shown || players != last_players) {
@@ -10196,6 +10389,44 @@ int main(int argc, char** argv) {
             pictures_shown = 0;
         }
 #ifdef SPIKEOUT_GPU
+        if (on_gpu) {
+            using Scene = tools::LiveStream::Scene;
+            static auto previous_scene = Scene::waiting;
+            static auto requested_scene = Scene::waiting;
+            static auto next_broadcast_frame = now;
+            auto scene = Scene::waiting;
+            if (shared.live.running()) {
+                const auto& name = menu.top_name();
+                const bool privacy = menu.entering_text() || name == "Live settings" ||
+                    menu.has_page("Player account") || menu.has_page("Log in to GitHub") ||
+                    menu.has_page("ROM set") || menu.has_page("Report a problem");
+                if (privacy) scene = Scene::privacy;
+                else if (menu.is_open()) scene = Scene::menu;
+                else {
+                    const bool room_grid = shared.live_direct_views > 1 ||
+                        (netgame && shared.boards > 1 && shared.one_board_frame == ~0ull);
+                    if (!source_wait().empty() || (!room_grid && live_settings.wide)) scene = Scene::wide;
+                    else scene = Scene::game;
+                }
+                shared.live.set_scene(scene);
+            }
+            if (scene != previous_scene) {
+                requested_scene = Scene::waiting; // Discard a readback from a page that has already closed.
+                next_broadcast_frame = now;
+                previous_scene = scene;
+            }
+            presenter->cancel_broadcast_request();
+            std::vector<uint32_t> broadcast;
+            int broadcast_width = 0, broadcast_height = 0;
+            if (presenter->take_broadcast(broadcast, broadcast_width, broadcast_height) && requested_scene == scene &&
+                (scene == Scene::menu || scene == Scene::wide))
+                shared.live.window_picture(scene, std::move(broadcast), broadcast_width, broadcast_height);
+            if ((scene == Scene::menu || scene == Scene::wide) && now >= next_broadcast_frame &&
+                presenter->request_broadcast(scene == Scene::menu)) {
+                requested_scene = scene;
+                next_broadcast_frame = now + std::chrono::milliseconds(32);
+            }
+        }
         if (on_gpu && shared.gpu_3d && real3d_gpu) {
             if (textures && !gpu_frame.bottom.empty()) {
                 bool between = false;
