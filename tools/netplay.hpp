@@ -46,7 +46,7 @@ inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
 // the recompiled game (its functions), and the protocol.
 // The network board too (`link`, null for the simulated one): its options
 // change what the game does, so two machines must have the same.
-inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3::CommBoardOptions* link) {
+inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3::CommBoardOptions* link, uint64_t course_tag = 0) {
     uint64_t h = 0xCBF29CE484222325ull;
     auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001B3ull; };
     auto mixd = [&](double v) {
@@ -55,6 +55,7 @@ inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3
         mix(bits);
     };
     mix(net::kProtocol), mix(functions);
+    if (course_tag) mix(course_tag);
     mix(link != nullptr);
     if (link) {
         mix(link->comm_ram_xor), mix(link->host_sees_other_bank), mix(link->cpu_hz), mix(link->irq5_hz);

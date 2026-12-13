@@ -88,6 +88,9 @@
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
 #include "games/spikeofe_hooks.hpp"
+#ifdef SPIKEOUT_TEST_COURSE
+#include "games/spikeofe_test_course.hpp"
+#endif
 #include "games/spikeofe_models.hpp"
 #include "recomp/context.hpp"
 #include "recomp/frame_timing.hpp"
@@ -398,6 +401,9 @@ struct Shared {
     bool net_save_key = false; // --net-save-key: F9 in network play saves every cabinet (spikeout-net-<frame>.state), for gamerun
     bool real_netboard = true;
     bool room_mikhail = false;
+#ifdef SPIKEOUT_TEST_COURSE
+    bool test_course = false;
+#endif
     std::atomic<bool> mikhail_account{false};
     bool old_link = false; // --net-old-link: the link before the ring model (docs/fidelity.md)
     bool fog_over_nothing = false; // --fog-over-nothing: scroll fog with no 3D too, as Supermodel (docs/fidelity.md)
@@ -1176,6 +1182,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     m3::games::install_spikeout_hooks(c);
     c.mikhail_enabled = (!networked && !shared.direct) || shared.room_mikhail;
     c.mikhail_linked = linked;
+#ifdef SPIKEOUT_TEST_COURSE
+    m3::games::TestCourse test_course;
+    if (shared.test_course && !shared.direct) test_course.install(c, true, linked);
+#endif
     recomp::FrameTiming timing;
     c.set_scheduler(&timing);
     const bool track_damage = networked && !shared.spectating && index == shown;
@@ -1510,9 +1520,19 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
                                  tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
         model_names.refresh(bus.ram());
+#ifdef SPIKEOUT_TEST_COURSE
+        const auto room = test_course.render_room(bus);
+        builder.set_test_room(room);
+#endif
         builder.build(bus.real3d(), gpu_frame.scene);
         model_names.tag(gpu_frame.scene);
-        game_camera.read(bus.ram(), gpu_frame.scene); // (smooth motion's camera)
+#ifdef SPIKEOUT_TEST_COURSE
+        if (!room || !room->photo_transform) {
+            game_camera.read(bus.ram(), gpu_frame.scene);
+        }
+#else
+        game_camera.read(bus.ram(), gpu_frame.scene);
+#endif
         gpu_frame.extend = builder.extend();
         gpu_frame.bottom.assign(tilegen.bottom().begin(), tilegen.bottom().end());
         gpu_frame.top.assign(tilegen.top().begin(), tilegen.top().end());
@@ -1551,6 +1571,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto run_started = clock::now(), frame_ended = clock::now();
     double run_ms = 0, input_ms = 0, frame_ms = 0, end_ms = 0;
     timing.on_frame_end = [&] {
+#ifdef SPIKEOUT_TEST_COURSE
+        test_course.frame_end(bus, timing.frames());
+#endif
         if (track_damage)
             damage.publish_before(timing.frames(), [&](uint64_t frame) {
                 return !shared.rollback || shared.rollback->settled(frame);
@@ -1568,6 +1591,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         // (and catching up with the others, run on from a state: nobody looks; the sound still plays, so the music goes on)
         // (watching: shown, catching up unpaced all the same, so its seat comes as soon as this PC is fast enough)
         const bool unseen = quiet || (shared.catching_up && !shared.watching) || shared.to_seat; // (and on to our cabinet's frame: still the loading screen)
+#ifdef SPIKEOUT_TEST_COURSE
+        if (!unseen) test_course.update_photo_camera(bus, timing.frames(), ring_place);
+#endif
         bool paced_after = false; // (a picture: held after it is shown, below)
         // (tests: SPIKEOUT_EARLY_INPUTS=1, the old order: the picture held before it is shown, the inputs read after it)
         static const bool early_inputs = std::getenv("SPIKEOUT_EARLY_INPUTS") != nullptr;
@@ -1668,6 +1694,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         const bool christmas_decorations = shared.christmas_decorations;
         real3d.set_santa_hats(christmas_decorations,
                              christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
+#ifdef SPIKEOUT_TEST_COURSE
+        real3d.set_test_room(test_course.render_room(bus));
+        if (!unseen) test_course.clear_photo_banner(tilegen);
+#endif
         const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
         if (live_drawn) {
             real3d.set_quads(shared.quads);
@@ -3317,6 +3347,9 @@ int main(int argc, char** argv) {
     std::string record_path, load_state;
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
+#ifdef SPIKEOUT_TEST_COURSE
+    bool test_course = true;
+#endif
     bool net_save_key = false; // --net-save-key
     Shared::OneBoard net_one_board = Shared::OneBoard::automatic; // --net-every-board, --net-one-board (Auto: the default)
     uint64_t net_rollback = 0; // --net-rollback N (tools::rollback; every board here: no one board then)
@@ -3348,6 +3381,10 @@ int main(int argc, char** argv) {
         else if (arg == "--mikhail") cli_mikhail = true;
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
+#ifdef SPIKEOUT_TEST_COURSE
+        else if (arg == "--test-course") test_course = true;
+        else if (arg == "--original-course") test_course = false;
+#endif
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
         else if (arg == "--net-one-board") net_one_board = Shared::OneBoard::always;
         else if (arg == "--net-every-board") net_one_board = Shared::OneBoard::never;
@@ -3931,6 +3968,9 @@ int main(int argc, char** argv) {
     shared.load_path = shared.last_state = load_state;
     shared.real_netboard = real_netboard;
     shared.old_link = old_link;
+#ifdef SPIKEOUT_TEST_COURSE
+    shared.test_course = test_course;
+#endif
     shared.net_save_key = net_save_key;
     shared.one_board = net_one_board;
     shared.rollback_frames = shared.rollback_wanted = net_rollback;
@@ -4210,7 +4250,11 @@ int main(int argc, char** argv) {
         shared.auto_board = std::make_unique<tools::net_frame::AutoBoard>(); // (Auto: measured anew, this start)
         shared.one_board_parts = {}, shared.one_board_wanted = false, shared.one_board_back = false, shared.one_board_frame = ~0ull;
         shared.backup_bases.clear(); // (every machine sent its whole first again)
-        if (shared.netplay && !shared.room_mikhail && shared.one_board != Shared::OneBoard::never && boards >= 2) { // (a spectator's too: by its power)
+        bool can_hand_over_boards = shared.one_board != Shared::OneBoard::never;
+#ifdef SPIKEOUT_TEST_COURSE
+        can_hand_over_boards = can_hand_over_boards && !shared.test_course;
+#endif
+        if (shared.netplay && !shared.room_mikhail && can_hand_over_boards && boards >= 2) { // (a spectator's too: by its power)
             shared.one_board_game = std::make_unique<tools::one_board::Game>();
             shared.one_board_game->set_turns(turns.get()); // (a shadow's hand-back waited for at the meetings)
             shared.one_board_wanted = shared.one_board == Shared::OneBoard::always;
@@ -4248,6 +4292,9 @@ int main(int argc, char** argv) {
     };
     // The boards' EEPROM and backup RAM from the last run (not for test runs).
     shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
+#ifdef SPIKEOUT_TEST_COURSE
+    if (shared.test_course) shared.saves_dir = data_folder + "test-course-saves/";
+#endif
     SDL_CreateDirectory(shared.saves_dir.c_str());
     SDL_CreateDirectory(shared.shots_dir.c_str());
     // F10's last save: the newest spikeout-<frame>.state saved before (issue 27: after a restart it said none yet, the
@@ -4448,7 +4495,11 @@ int main(int argc, char** argv) {
     const std::size_t own_boards = boards; // (--boards: what runs when not in a network game)
     m3::CommBoardOptions link; // (as run_game makes the boards')
     if (shared.old_link) link.use_old_link();
-    uint64_t build = tools::build_id(roms, tools::game_functions().size(), shared.real_netboard ? &link : nullptr);
+    uint64_t course_tag = 0;
+#ifdef SPIKEOUT_TEST_COURSE
+    if (shared.test_course) course_tag = m3::games::TestCourse::network_tag();
+#endif
+    uint64_t build = tools::build_id(roms, tools::game_functions().size(), shared.real_netboard ? &link : nullptr, course_tag);
     // Tests (the owner, 2026-11-14: start near a report's moment, not half an hour of play before it):
     // SPIKEOUT_TEST_NET_STATE=FILE, a linked state (gamerun --save-state's) this window's network game starts from when
     // it hosts, as gamerun --net-host --load-state; in the build id the same way (tools/net_record.hpp), so gamerun
@@ -5063,6 +5114,9 @@ int main(int argc, char** argv) {
         if (netgame->host && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", address.str()});
         if (!real_netboard) extra.insert(extra.end(), {"--netboard", "sim"});
         if (old_link) extra.push_back("--net-old-link");
+#ifdef SPIKEOUT_TEST_COURSE
+        if (shared.test_course) extra.push_back("--test-course");
+#endif
         if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
         if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
         bots.launch(path_utf8(bot_program->program), rom_in_use, id, owner, address, count,

@@ -53,6 +53,9 @@ public:
 
     // Draws the scene; pixels are 0xAARRGGBB, alpha 0 where nothing was drawn.
     void render(const Real3d& mem);
+#ifdef SPIKEOUT_TEST_COURSE
+    void set_test_room(std::optional<Real3dSceneBuilder::TestRoom> room) { builder_.set_test_room(room); }
+#endif
     void render_preview(const Real3d& mem, const Real3dScene::Viewport& viewport,
                         std::span<const Real3dSceneBuilder::PreviewModel> models);
     std::span<const uint32_t> image() const { return color_; }

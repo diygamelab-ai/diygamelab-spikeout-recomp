@@ -64,6 +64,20 @@ void TilegenRenderer::redraw(const Bus& bus) {
     scroll_still_ = still;
 }
 
+void TilegenRenderer::clear_top_rows(int first, int end) {
+    first = std::clamp(first, 0, kHeight);
+    end = std::clamp(end, first, kHeight);
+    std::fill(top_.begin() + first * kWidth, top_.begin() + end * kWidth, 0u);
+    if (!broadcast_top_.empty())
+        std::fill(broadcast_top_.begin() + first * kWidth, broadcast_top_.begin() + end * kWidth, 0u);
+    if (extend_ > 0) {
+        const int stride = 2 * extend_;
+        std::fill(top_side_.begin() + first * stride, top_side_.begin() + end * stride, 0u);
+        std::fill(top_own_.begin() + first * stride, top_own_.begin() + end * stride, 0u);
+        std::fill(top_real_.begin() + first, top_real_.begin() + end, uint8_t{0});
+    }
+}
+
 void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
                                 const TileSides* sides) {
     if (line < 0 || line >= kHeight) return;

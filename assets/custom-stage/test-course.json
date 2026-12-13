@@ -1,0 +1,41 @@
+{
+  "corridor": {
+    "bounds": [-2, 30, 28, 90],
+    "floor": -1.15,
+    "gate": [11, 15],
+    "wave_line": 80,
+    "decor": {
+      "house_z": 57.5,
+      "tree_offset": [4.0, 0.0],
+      "tree_half_extent": 1.5,
+      "house_half_extent": [2.4, 2.4]
+    },
+    "platform": [25, 36, 6, 3],
+    "mirror_platform": true,
+    "encounters": [
+      [
+        {"id": 1088, "type": 22, "health": 64, "position": [13, -0.5, 39]}
+      ],
+      [
+        {"id": 1089, "type": 22, "health": 72, "position": [8, -0.5, 84]},
+        {"id": 1090, "type": 22, "health": 72, "position": [18, -0.5, 85]}
+      ]
+    ]
+  },
+  "boss": {
+    "bounds": [5, 29, 23, 51],
+    "floor": -0.5,
+    "gate": [11, 17],
+    "encounters": [
+      [
+        {"id": 1091, "type": 22, "health": 64, "position": [11, 0, 39]},
+        {"id": 1092, "type": 22, "health": 64, "position": [15, 0, 40]}
+      ],
+      [
+        {"id": 1093, "type": 120, "health": 600, "position": [8.5, 0, 44], "boss": true, "spawn_kind": 6},
+        {"id": 1094, "type": 120, "health": 600, "position": [14, 0, 46.5], "boss": true, "spawn_kind": 6},
+        {"id": 1095, "type": 120, "health": 600, "position": [19.5, 0, 44], "boss": true, "spawn_kind": 6}
+      ]
+    ]
+  }
+}

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -107,6 +108,15 @@ struct Real3dScene {
     std::vector<Viewport> viewports;
     std::vector<Polygon> polygons;
     std::vector<Vertex> vertices;
+#ifdef SPIKEOUT_TEST_COURSE
+    struct NightSky {
+        size_t viewport;
+        // Direction at the viewport's top-left, with the changes over its
+        // full width and height. Camera translation has no effect on the sky.
+        std::array<float, 4> origin, across, down;
+    };
+    std::optional<NightSky> night_sky;
+#endif
 
     // Each model drawn, in drawing order, with what smooth motion needs to
     // find it again in the next frame and move it between the two: its
@@ -240,6 +250,43 @@ struct Real3dScene {
 
 class Real3dSceneBuilder {
 public:
+#ifdef SPIKEOUT_TEST_COURSE
+    struct TestRoom {
+        struct Tree { float x, z, scale, elevation = 0; };
+        struct Platform {
+            float left = 0, far = 0, stair_run = 0, rise = 0;
+            static constexpr float tread = 0.5f;
+            constexpr Tree tree(float wall_x, float wall_z, bool mirrored = false) const {
+                return mirrored ? Tree{wall_x + 1.52f, wall_z + 1.9f, 0.5f, rise}
+                                : Tree{wall_x - 1.15f, wall_z + 1.15f, 0.5f, rise};
+            }
+        };
+        struct Decor {
+            float tree_z = 0, house_z = 0, tree_x_offset = 0;
+            constexpr std::array<Tree, 2> trees(float x_min, float z_min, float x_max, float z_max) const {
+                const float corner_inset = house_z != 0 ? 1.9f : 1.3f;
+                return {{{(x_min + x_max) * 0.5f + tree_x_offset,
+                          tree_z != 0 ? tree_z : (z_min + z_max) * 0.5f, 1.0f},
+                         {x_min + corner_inset, z_min + corner_inset, 0.5f}}};
+            }
+        };
+        float left, near, right, far, floor, gate_left, gate_right;
+        Mat4 view;
+        bool corridor;
+        bool gate_ready, gate_open;
+        std::optional<Mat4> photo_transform;
+        Platform platform;
+        Decor decor;
+        bool mirror_platform = false;
+        bool hide_gate_arrow = false;
+        struct PhotoSubject {
+            std::array<float, 3> position;
+            float weight;
+        };
+        std::optional<PhotoSubject> photo_subject{};
+    };
+    void set_test_room(std::optional<TestRoom> room) { test_room_ = room; }
+#endif
     // Decodes the frame in `mem` into `scene` (its old contents replaced).
     void build(const Real3d& mem, Real3dScene& scene);
 
@@ -295,6 +342,11 @@ private:
         float alpha = 1; // its nodes' fade (level of detail), times each polygon's
         float scale = 1; // its node's model scale: normals are divided by it
     };
+#ifdef SPIKEOUT_TEST_COURSE
+    void place_photo_passenger();
+    void draw_test_room(size_t viewport);
+    std::optional<TestRoom> test_room_;
+#endif
     struct Attribs {
         int tex_x = 0, tex_y = 0, page = 0;
         bool no_culling = false;

@@ -211,6 +211,9 @@
 // its models are found in the frame before's (smooth motion's matching: by
 // viewport, address and culling-node path).
 #include "games/games.hpp"
+#ifdef SPIKEOUT_TEST_COURSE
+#include "games/spikeofe_test_course.hpp"
+#endif
 #include "games/spikeofe_camera.hpp"
 #include "games/spikeofe_models.hpp"
 #include "ppc/disasm.hpp"
@@ -348,6 +351,9 @@ struct TeammateRoom {
 };
 
 struct Options {
+#ifdef SPIKEOUT_TEST_COURSE
+    bool test_course = false;
+#endif
     bool mikhail = false;
     int friendly_fire_seat = -1;
     bool friendly_fire_dealt = false;
@@ -665,6 +671,9 @@ private:
 
 struct Machine {
     tools::FriendlyFireCapture friendly_fire;
+#ifdef SPIKEOUT_TEST_COURSE
+    m3::games::TestCourse test_course;
+#endif
     Machine(std::size_t i, const m3::RomSet& roms, std::span<const recomp::FunctionEntry> functions)
         : index(i), bus(roms), c(bus, functions), sound(roms),
           screen(m3::TilegenRenderer::kWidth * m3::TilegenRenderer::kHeight) {
@@ -2010,6 +2019,18 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                             o.friendly_fire_dealt ? (hit.thrown_weapon ? ",weapon" : ",enemy") : "");
             });
         const uint64_t frame = m.timing.frames();
+#ifdef SPIKEOUT_TEST_COURSE
+        if (o.test_course) {
+            m.test_course.frame_end(m.bus, frame);
+            m.test_course.update_photo_camera(m.bus, frame, m.index);
+            m.test_course.clear_photo_banner(m.tilegen);
+            const auto room = m.test_course.render_room(m.bus);
+            m.real3d.set_test_room(room);
+#ifdef SPIKEOUT_GPU
+            m.builder.set_test_room(room);
+#endif
+        }
+#endif
         tools::one_board::Game::end_frame(m.ob); // (--one-board: the other cabinets' frames end with this board's)
         if (!o.dump_3d.empty() && frame == o.dump_3d_frame && m.index == (o.netplay ? o.local_seat : 0)) { // --dump-3d
             const std::vector<uint8_t> dump = m.bus.real3d().frame_dump(m3::games::kSpikeoutFinalEdition.security_key);
@@ -4973,6 +4994,9 @@ int gamerun_main(int argc_given, char** argv_given) {
         else if (arg == "--net-count-match" && i + 1 < argc) o.count_matched = std::string(argv[++i]) != "off";
         else if (arg == "--net-cut-through" && i + 1 < argc) o.cut_through = std::string(argv[++i]) != "off";
         else if (arg == "--net-old-link") o.old_link = true;
+#ifdef SPIKEOUT_TEST_COURSE
+        else if (arg == "--test-course") o.test_course = true;
+#endif
         else if (arg == "--net-irq5-phase" && i + 1 < argc) o.irq5_phase = std::strtod(argv[++i], nullptr);
         else if (arg == "--net-slave-irq5-per-frame" && i + 1 < argc) o.slave_irq5_per_frame = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (arg == "--link-byte-cycles" && i + 1 < argc) o.link_cycles_per_byte = std::strtod(argv[++i], nullptr);
@@ -5526,6 +5550,12 @@ int gamerun_main(int argc_given, char** argv_given) {
             std::fprintf(stderr, "gamerun: network play starts from power-on or a linked state (no --replay or --save-state)\n");
             return 2;
         }
+#ifdef SPIKEOUT_TEST_COURSE
+        if (o.test_course) {
+            o.net_one_board = 0;
+            o.net_auto_board = false;
+        }
+#endif
         if (o.net_one_board && (o.one_board >= 0 || o.one_board_shadow || o.one_board_camera)) {
             std::fprintf(stderr, "gamerun: --net-one-board hands every other board over itself (of the --one-board options, --one-board-auto "
                                  "only)\n");
@@ -5542,7 +5572,11 @@ int gamerun_main(int argc_given, char** argv_given) {
         }
         // (--load-state: every machine starts from the same linked state, its own copy; the state is part of the
         // build, so machines with different ones can't join each other)
-        uint64_t build = tools::build_id(roms, functions.size(), o.real_netboard ? &link : nullptr);
+        uint64_t course_tag = 0;
+#ifdef SPIKEOUT_TEST_COURSE
+        if (o.test_course) course_tag = m3::games::TestCourse::network_tag();
+#endif
+        uint64_t build = tools::build_id(roms, functions.size(), o.real_netboard ? &link : nullptr, course_tag);
         if (o.load_state) {
             const std::vector<uint8_t> bytes = tools::read_file(o.load_state);
             build = tools::net_record::build_with_state(build, bytes); // (the window's SPIKEOUT_TEST_NET_STATE the same)
@@ -6147,6 +6181,10 @@ int gamerun_main(int argc_given, char** argv_given) {
         }
         if (linked.ring) machines.back()->linked = &linked;
         machines.back()->inputs = machines.back()->ob.inputs = &inputs;
+#ifdef SPIKEOUT_TEST_COURSE
+        if (o.test_course && !g_direct_room)
+            machines.back()->test_course.install(machines.back()->c, true, ring != nullptr);
+#endif
         set_up(*machines.back(), o, game, ring.get(), turns);
 #ifdef SPIKEOUT_GPU
         if (o.renderer != Options::Renderer::Software || o.gpu_time_scale) {

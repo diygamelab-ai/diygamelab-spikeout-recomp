@@ -29,6 +29,7 @@
 #include <vector>
 
 struct SDL_GPUBuffer;
+struct SDL_GPUCommandBuffer;
 struct SDL_GPUCopyPass;
 struct SDL_GPUGraphicsPipeline;
 struct SDL_GPUSampler;
@@ -100,6 +101,15 @@ private:
     };
 
     void build(const m3::Real3dScene& scene);
+#ifdef SPIKEOUT_TEST_COURSE
+    bool prepare_course_wall();
+    void upload_course_wall(SDL_GPUCopyPass* copy);
+    SDL_GPUTransferBuffer* course_wall_upload_ = nullptr;
+    void upload_night_sky(SDL_GPUCommandBuffer* cmd);
+    SDL_GPUGraphicsPipeline* night_sky_pipeline_ = nullptr;
+    SDL_GPUSampler* night_sky_sampler_ = nullptr;
+    SDL_GPUTexture* night_sky_texture_ = nullptr;
+#endif
     bool upload(SDL_GPUBuffer*& buffer, SDL_GPUTransferBuffer*& transfer, uint32_t& capacity, const void* data,
                 uint32_t size, uint32_t usage, SDL_GPUCopyPass* copy);
 

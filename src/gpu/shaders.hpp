@@ -24,6 +24,9 @@ extern const ShaderCode present_vert, present_frag;
 extern const ShaderCode scene_vert, scene_frag, scene_opaque_frag, scene_quads_frag, scene_opaque_quads_frag;
 extern const ShaderCode scene_quads_bounded_frag, scene_opaque_quads_bounded_frag;
 extern const ShaderCode background_fog_frag, composite_frag, screen_frag;
+#ifdef SPIKEOUT_TEST_COURSE
+extern const ShaderCode course_night_sky_frag;
+#endif
 } // namespace shaders
 
 } // namespace gpu

@@ -84,7 +84,7 @@ public:
     // that has it (shared by the emitters of all files).
     // `block_sites`: every block start found so far, with the first function
     // that has it (save states resume at any block).
-    // `hooks`: blocks whose start calls c.hook(pc).
+    // `hooks`: instruction addresses that call c.hook(pc).
     Emitter(const analysis::CodeImage& image, const analysis::Analysis& an, const std::set<uint32_t>& compiled,
             LiftStats& stats, std::map<uint32_t, uint32_t>& resume_sites, std::map<uint32_t, uint32_t>& block_sites,
             const std::set<uint32_t>& hooks)
@@ -143,8 +143,8 @@ private:
         const uint32_t cycles = ppc::block_cycles(code);
         stats_.cycles += cycles;
         line("c.tick(" + hex(b.start) + ", " + std::to_string(cycles) + ");");
-        if (hooks_.contains(b.start)) line("c.hook(" + hex(b.start) + ");");
         for (uint32_t pc = b.start; pc < b.end; pc += 4) {
+            if (hooks_.contains(pc)) line("c.hook(" + hex(pc) + ");");
             const uint32_t raw = image_.read32(pc).value_or(0);
             const Instruction in = ppc::decode(raw);
             ++stats_.instructions;

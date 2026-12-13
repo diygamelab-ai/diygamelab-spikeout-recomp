@@ -1,5 +1,10 @@
 #include "runtime/real3d_render.hpp"
 
+#ifdef SPIKEOUT_TEST_COURSE
+#include "runtime/course_night_sky.hpp"
+#include "runtime/course_wall_textures.hpp"
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -254,6 +259,27 @@ void Real3dRenderer::set_up(const Real3dScene::Polygon& poly) {
 // taking every n-th line give the same picture as one, with the work spread
 // evenly.
 void Real3dRenderer::raster(int first, int step) {
+#ifdef SPIKEOUT_TEST_COURSE
+    if (const auto& sky = scene_.night_sky) {
+        const auto image = course_night_sky::pixels();
+        const auto& vp = scene_.viewports[sky->viewport];
+        for (int y = first; y < kHeight; y += step) {
+            const float py = static_cast<float>(y) + 0.5f - vp.y;
+            if (py < 0 || py >= vp.height) continue;
+            const float t = py / vp.height;
+            for (int x = 0; x < kWidth; ++x) {
+                const float px = static_cast<float>(x) + 0.5f - vp.x;
+                if (px < 0 || px >= vp.width) continue;
+                const float s = px / vp.width;
+                std::array<float, 3> ray;
+                for (size_t i = 0; i < ray.size(); ++i)
+                    ray[i] = sky->origin[i] + s * sky->across[i] + t * sky->down[i];
+                color_[static_cast<size_t>(y * kWidth + x)] = image.empty() ? course_night_sky::kFallback
+                                                                          : course_night_sky::sample(image, ray);
+            }
+        }
+    }
+#endif
     enum class Pass { Opaque, Trans0, Trans1 };
     static constexpr const char* kPassName[3] = {"opaque pass", "translucency layer 0", "translucency layer 1"};
     auto to8 = [](float c) { return static_cast<uint32_t>(std::clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f); };
@@ -538,7 +564,16 @@ std::array<float, 4> Real3dRenderer::sample(const Triangle& T, float u, float v,
         const Taps a = axis_taps(u * scale, sw, T.wrap_u), b = axis_taps(v * scale, sh, T.wrap_v);
         const uint32_t bx = (2048u - (2048u >> l)) + (T.tx >> l);
         const uint32_t by = T.page_y + (1024u - (1024u >> l)) + ((T.ty & 1023u) >> l);
-        auto texel = [&](uint32_t x, uint32_t y) { return decode[mem_->texel(bx + x, by + y)]; };
+        auto texel = [&](uint32_t x, uint32_t y) {
+#ifdef SPIKEOUT_TEST_COURSE
+            namespace wall = course_wall_textures;
+            if (T.page_y == wall::kFirstRow) {
+                const uint32_t offset = T.tx + 2 * (wall::kTile - (wall::kTile >> l));
+                return decode[wall::texels()[y * wall::kWidth + offset + x]];
+            }
+#endif
+            return decode[mem_->texel(bx + x, by + y)];
+        };
         uint32_t p00 = texel(a.i0, b.i0), p10 = texel(a.i1, b.i0), p01 = texel(a.i0, b.i1), p11 = texel(a.i1, b.i1);
         if (T.contour) { // cut-out texels take the colour of more opaque neighbours, so edges don't darken
             auto spread = [](uint32_t from, uint32_t& to) {

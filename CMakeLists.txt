@@ -16,6 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SPIKEOUT_BUILD_TESTS "Build unit tests" ON)
+option(SPIKEOUT_TEST_COURSE "Include the experimental test course" OFF)
 option(SPIKEOUT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -299,6 +300,43 @@ endif()
 # What recompiled code runs against (CPU state, bus, function table).
 # Linking it brings in spikeout_fp for the generated code.
 add_library(recomp_runtime src/recomp/context.cpp src/recomp/frame_timing.cpp src/games/spikeofe_hooks.cpp)
+if(SPIKEOUT_TEST_COURSE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(night_sky_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-stage/night-sky-008.bgra.zst")
+    set(night_sky_header "${CMAKE_CURRENT_BINARY_DIR}/generated/course_night_sky_data.hpp")
+    add_custom_command(
+        OUTPUT "${night_sky_header}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-course-sky.py"
+                "${night_sky_asset}" "${night_sky_header}"
+        DEPENDS tools/embed-course-sky.py "${night_sky_asset}"
+        VERBATIM)
+    target_sources(m3runtime PRIVATE src/runtime/course_night_sky.cpp "${night_sky_header}")
+    set(wall_texture_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-stage/holiday-wall.rgb5.zst")
+    set(wall_texture_header "${CMAKE_CURRENT_BINARY_DIR}/generated/course_wall_texture_data.hpp")
+    add_custom_command(
+        OUTPUT "${wall_texture_header}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-course-sky.py"
+                "${wall_texture_asset}" "${wall_texture_header}" kWallTextureData
+        DEPENDS tools/embed-course-sky.py "${wall_texture_asset}"
+        VERBATIM)
+    target_sources(m3runtime PRIVATE src/runtime/course_wall_textures.cpp "${wall_texture_header}")
+    target_include_directories(m3runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated" "${zstd_SOURCE_DIR}/lib")
+    target_link_libraries(m3runtime PRIVATE libzstd_static)
+    set(test_course_header "${CMAKE_CURRENT_BINARY_DIR}/generated/test_course_data.hpp")
+    add_custom_command(
+        OUTPUT "${test_course_header}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-custom-area.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-stage/test-course.json" all "${test_course_header}" --header
+        DEPENDS tools/prepare-custom-area.py assets/custom-stage/test-course.json
+        VERBATIM)
+    target_sources(recomp_runtime PRIVATE src/games/spikeofe_test_course.cpp "${test_course_header}")
+    target_include_directories(recomp_runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(recomp_runtime PUBLIC SPIKEOUT_TEST_COURSE)
+    target_compile_definitions(m3runtime PUBLIC SPIKEOUT_TEST_COURSE)
+endif()
 target_include_directories(recomp_runtime PUBLIC src)
 target_link_libraries(recomp_runtime PUBLIC ppc m3runtime spikeout_fp PRIVATE spikeout_warnings)
 
@@ -472,6 +510,9 @@ if(SPIKEOUT_GPU)
     # named file_define..._stage (scene.frag@OPAQUE -> scene_opaque_frag).
     set(shaders present.vert present.frag scene.vert scene.frag scene.frag@OPAQUE scene.frag@QUADS
         scene.frag@OPAQUE@QUADS scene.frag@QUADS@BOUNDED scene.frag@OPAQUE@QUADS@BOUNDED background_fog.frag composite.frag screen.frag)
+    if(SPIKEOUT_TEST_COURSE)
+        list(APPEND shaders course_night_sky.frag)
+    endif()
     file(GLOB shader_includes ${shader_dir}/*.glsl)
     set(shader_sources)
     foreach(entry ${shaders})
@@ -487,6 +528,9 @@ if(SPIKEOUT_GPU)
             string(TOLOWER ${define} lower)
             set(name ${name}_${lower})
         endforeach()
+        if(SPIKEOUT_TEST_COURSE AND shader STREQUAL "scene.frag")
+            list(APPEND defines -DCOURSE_WALL)
+        endif()
         set(name ${name}_${stage})
         set(spv ${shader_out}/${name}.spv)
         set(metal_spv ${shader_out}/${name}_metal.spv) # (with METAL: Metal's binding numbers)

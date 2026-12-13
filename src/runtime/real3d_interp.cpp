@@ -221,6 +221,17 @@ bool interpolate(const Real3dScene& a, const Real3dScene& b, float t, Real3dScen
     }
     s.blended = moves.size();
     if (s.blended * 2 < s.models) return done(false); // a cut: the newer scene as it is
+#ifdef SPIKEOUT_TEST_COURSE
+    if (a.night_sky && out.night_sky && a.night_sky->viewport == out.night_sky->viewport) {
+        const auto& previous = *a.night_sky;
+        auto& sky = *out.night_sky;
+        for (size_t i = 0; i < 3; ++i) {
+            sky.origin[i] = std::lerp(previous.origin[i], sky.origin[i], t);
+            sky.across[i] = std::lerp(previous.across[i], sky.across[i], t);
+            sky.down[i] = std::lerp(previous.down[i], sky.down[i], t);
+        }
+    }
+#endif
 
     // Models not found (another model each frame: a flipbook's, a wheel's
     // blur, a bird's wings, a gate's pieces) move as the one found nearest

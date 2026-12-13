@@ -2,6 +2,10 @@
 
 #include "gpu/present.hpp"
 #include "gpu/shaders.hpp"
+#ifdef SPIKEOUT_TEST_COURSE
+#include "runtime/course_night_sky.hpp"
+#include "runtime/course_wall_textures.hpp"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -68,6 +72,11 @@ struct FogUniform {
     float base[4], spot[4], ellipse[4];
     float scale, extend, pad[2];
 };
+#ifdef SPIKEOUT_TEST_COURSE
+struct SkyUniform {
+    std::array<float, 4> origin, across, down, viewport;
+};
+#endif
 
 constexpr SDL_GPUTextureFormat kColourFormat = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; // 0xAARRGGBB in a word
 
@@ -167,13 +176,22 @@ bool Real3dGpu::open(Device& device, int scale, int extend) {
     depth_copy_ = texture(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, w, h, target);
     depth_ = texture(depth_format, w, h, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
     trans_depth_ = texture(depth_format, w, h, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
-    texture_ram_ = texture(SDL_GPU_TEXTUREFORMAT_R16_UINT, m3::Real3d::kTextureWidth, m3::Real3d::kTextureHeight,
-                           SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    Uint32 texture_height = m3::Real3d::kTextureHeight;
+#ifdef SPIKEOUT_TEST_COURSE
+    texture_height += m3::course_wall_textures::kHeight;
+#endif
+    texture_ram_ = texture(SDL_GPU_TEXTUREFORMAT_R16_UINT, m3::Real3d::kTextureWidth, texture_height, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     if (!colour_ || !layers_[0] || !layers_[1] || !output_ || !display_ || !depth_copy_ || !depth_ || !trans_depth_ ||
         !texture_ram_) {
         error_ = SDL_GetError();
         return false;
     }
+#ifdef SPIKEOUT_TEST_COURSE
+    if (!prepare_course_wall()) {
+        error_ = SDL_GetError();
+        return false;
+    }
+#endif
 
     SDL_GPUSamplerCreateInfo sampler{};
     sampler.min_filter = sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -210,6 +228,15 @@ bool Real3dGpu::open(Device& device, int scale, int extend) {
         device.shader(shaders::scene_quads_bounded_frag, Device::Stage::Fragment, trans_quad_resources);
     SDL_GPUShader* fog_fs = device.shader(shaders::background_fog_frag, Device::Stage::Fragment, R{.uniform_buffers = 1});
     SDL_GPUShader* composite_fs = device.shader(shaders::composite_frag, Device::Stage::Fragment, R{.samplers = 3});
+#ifdef SPIKEOUT_TEST_COURSE
+    SDL_GPUShader* sky_fs =
+        device.shader(shaders::course_night_sky_frag, Device::Stage::Fragment, R{.samplers = 1, .uniform_buffers = 1});
+    sampler.min_filter = sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+    sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler.max_lod = 3.0f;
+    night_sky_sampler_ = SDL_CreateGPUSampler(d, &sampler);
+#endif
 
     // Pipelines.
     SDL_GPUVertexBufferDescription vb{};
@@ -276,12 +303,18 @@ bool Real3dGpu::open(Device& device, int scale, int extend) {
         return SDL_CreateGPUGraphicsPipeline(d, &info);
     };
     const std::initializer_list<SDL_GPUShader*> all_shaders = {
+#ifdef SPIKEOUT_TEST_COURSE
+        sky_fs,
+#endif
         fullscreen,        scene_vs,         opaque_fs, trans_fs, opaque_quads_fs, trans_quads_fs,
         opaque_bounded_fs, trans_bounded_fs, fog_fs,   composite_fs};
     if (std::all_of(all_shaders.begin(), all_shaders.end(), [](SDL_GPUShader* s) { return s != nullptr; })) {
         const auto ge = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL, gt = SDL_GPU_COMPAREOP_GREATER;
         const SDL_GPUTextureFormat r32 = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
         fog_ = pipeline(fullscreen, fog_fs, {kColourFormat}, false, false, ge, false);
+#ifdef SPIKEOUT_TEST_COURSE
+        night_sky_pipeline_ = pipeline(fullscreen, sky_fs, {kColourFormat}, false, false, ge, false);
+#endif
         // Opaque: as near as what is there wins (the software renderer's test);
         // translucent: only nearer. By [kind * 2 + decal].
         SDL_GPUShader* const opaque_fss[kKinds] = {opaque_fs, opaque_quads_fs, opaque_bounded_fs};
@@ -316,6 +349,12 @@ Real3dGpu::~Real3dGpu() {
     if (!device_ || !device_->get()) return;
     SDL_GPUDevice* d = device_->get();
     SDL_WaitForGPUIdle(d);
+#ifdef SPIKEOUT_TEST_COURSE
+    if (night_sky_pipeline_) SDL_ReleaseGPUGraphicsPipeline(d, night_sky_pipeline_);
+    if (night_sky_sampler_) SDL_ReleaseGPUSampler(d, night_sky_sampler_);
+    if (night_sky_texture_) SDL_ReleaseGPUTexture(d, night_sky_texture_);
+    if (course_wall_upload_) SDL_ReleaseGPUTransferBuffer(d, course_wall_upload_);
+#endif
     for (SDL_GPUGraphicsPipeline* p : {fog_, composite_, composite_shown_})
         if (p) SDL_ReleaseGPUGraphicsPipeline(d, p);
     for (SDL_GPUGraphicsPipeline* p : opaque_)
@@ -525,6 +564,78 @@ bool Real3dGpu::upload(SDL_GPUBuffer*& buffer, SDL_GPUTransferBuffer*& transfer,
     return true;
 }
 
+#ifdef SPIKEOUT_TEST_COURSE
+bool Real3dGpu::prepare_course_wall() {
+    namespace wall = m3::course_wall_textures;
+    const auto atlas = wall::texels();
+    SDL_GPUDevice* d = device_->get();
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = static_cast<Uint32>(atlas.size_bytes());
+    course_wall_upload_ = SDL_CreateGPUTransferBuffer(d, &info);
+    if (!course_wall_upload_) return false;
+    void* data = SDL_MapGPUTransferBuffer(d, course_wall_upload_, false);
+    if (!data) return false;
+    std::memcpy(data, atlas.data(), atlas.size_bytes());
+    SDL_UnmapGPUTransferBuffer(d, course_wall_upload_);
+    return true;
+}
+
+void Real3dGpu::upload_course_wall(SDL_GPUCopyPass* copy) {
+    namespace wall = m3::course_wall_textures;
+    SDL_GPUTextureTransferInfo source{};
+    source.transfer_buffer = course_wall_upload_;
+    SDL_GPUTextureRegion target{};
+    target.texture = texture_ram_;
+    target.y = wall::kFirstRow;
+    target.w = wall::kWidth;
+    target.h = wall::kHeight;
+    target.d = 1;
+    SDL_UploadToGPUTexture(copy, &source, &target, false);
+}
+
+void Real3dGpu::upload_night_sky(SDL_GPUCommandBuffer* cmd) {
+    if (night_sky_texture_ || !night_sky_pipeline_ || !night_sky_sampler_) return;
+    namespace sky = m3::course_night_sky;
+    const auto pixels = sky::pixels();
+    if (pixels.empty()) return;
+    SDL_GPUDevice* d = device_->get();
+    SDL_GPUTransferBufferCreateInfo transfer_info{};
+    transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transfer_info.size = static_cast<Uint32>(pixels.size_bytes());
+    auto* transfer = SDL_CreateGPUTransferBuffer(d, &transfer_info);
+    if (!transfer) return;
+    if (void* memory = SDL_MapGPUTransferBuffer(d, transfer, false)) {
+        std::memcpy(memory, pixels.data(), pixels.size_bytes());
+        SDL_UnmapGPUTransferBuffer(d, transfer);
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = kColourFormat;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        info.width = sky::kWidth;
+        info.height = sky::kHeight;
+        info.layer_count_or_depth = 1;
+        info.num_levels = 4;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        night_sky_texture_ = SDL_CreateGPUTexture(d, &info);
+        if (night_sky_texture_) {
+            SDL_GPUTextureTransferInfo source{};
+            source.transfer_buffer = transfer;
+            SDL_GPUTextureRegion target{};
+            target.texture = night_sky_texture_;
+            target.w = sky::kWidth;
+            target.h = sky::kHeight;
+            target.d = 1;
+            auto* copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_UploadToGPUTexture(copy, &source, &target, false);
+            SDL_EndGPUCopyPass(copy);
+            SDL_GenerateMipmapsForGPUTexture(cmd, night_sky_texture_);
+        }
+    }
+    SDL_ReleaseGPUTransferBuffer(d, transfer);
+}
+#endif
+
 void Real3dGpu::render(const m3::Real3dScene& scene, std::span<const uint16_t> texture_ram, uint64_t texture_version,
                        std::vector<uint32_t>* pixels) {
     if (!composite_) return;
@@ -583,6 +694,11 @@ void Real3dGpu::render(const m3::Real3dScene& scene, std::span<const uint16_t> t
                 to.h = m3::Real3d::kTextureHeight;
                 to.d = 1;
                 SDL_UploadToGPUTexture(copy, &from, &to, true);
+#ifdef SPIKEOUT_TEST_COURSE
+                // A whole upload can cycle the texture. Fill the appended
+                // course rows in whichever backing texture was selected.
+                upload_course_wall(copy);
+#endif
                 texture_version_ = texture_version;
                 changed_rows_.clear();
             }
@@ -614,6 +730,9 @@ void Real3dGpu::render(const m3::Real3dScene& scene, std::span<const uint16_t> t
             }
         }
         SDL_EndGPUCopyPass(copy);
+#ifdef SPIKEOUT_TEST_COURSE
+        if (scene.night_sky) upload_night_sky(cmd);
+#endif
         const auto recording = clock::now();
         cost_.upload_ms = std::chrono::duration<double, std::milli>(recording - uploading).count();
 
@@ -626,6 +745,10 @@ void Real3dGpu::render(const m3::Real3dScene& scene, std::span<const uint16_t> t
         // The background fog, in an empty picture.
         {
             SDL_GPUColorTargetInfo t = colour_target(colour_, true);
+#ifdef SPIKEOUT_TEST_COURSE
+            if (scene.night_sky && !night_sky_texture_)
+                t.clear_color = {0.10f, 0.13f, 0.16f, 1};
+#endif
             SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &t, 1, nullptr);
             SDL_BindGPUGraphicsPipeline(pass, fog_);
             const m3::Real3dScene::BackgroundFog fog = scene.background_fog();
@@ -665,6 +788,21 @@ void Real3dGpu::render(const m3::Real3dScene& scene, std::span<const uint16_t> t
                 u.extend = static_cast<float>(extend_);
                 fill(scroll, u);
             }
+#ifdef SPIKEOUT_TEST_COURSE
+            if (scene.night_sky && night_sky_texture_) {
+                const auto& sky = *scene.night_sky;
+                const auto& rect = scene.viewports[sky.viewport];
+                const float e = static_cast<float>(extend_);
+                const SkyUniform uniform{sky.origin, sky.across, sky.down,
+                                        {(rect.x + e) * s, rect.y * s, 1 / (rect.width * s), 1 / (rect.height * s)}};
+                const SDL_GPUTextureSamplerBinding binding{night_sky_texture_, night_sky_sampler_};
+                set_full_view(pass);
+                SDL_BindGPUGraphicsPipeline(pass, night_sky_pipeline_);
+                SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+                SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, sizeof uniform);
+                SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+            }
+#endif
             SDL_EndGPURenderPass(pass);
         }
 

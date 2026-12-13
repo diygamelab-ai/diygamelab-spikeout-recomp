@@ -43,6 +43,7 @@ public:
     void draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
                    const TileSides* sides = nullptr);
     void draw_line(const Bus& bus, int line);
+    void clear_top_rows(int first, int last);
     // The frame drawn again, whole, from the layers as they are (the window's menu: the picture shape or the
     // Widescreen HUD changed, the game held); its scroll counts as they were (not a frame more).
     void redraw(const Bus& bus);

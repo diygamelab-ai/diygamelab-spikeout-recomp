@@ -168,7 +168,19 @@ constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795C
                                0x00035F58u, 0x00035F68u, 0x00039CDCu, 0x00075CA0u, 0x00075F58u, 0x0004AC2Cu,
                                0x00073360u, 0x0005A2E4u, 0x00072CCCu, 0x0007352Cu, 0x000735C4u, 0x000588A8u,
                                0x0004B7CCu, 0x0004B89Cu, 0x0004B8E8u, 0x0005B374u,
-                               kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt};
+                               kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt
+#ifdef SPIKEOUT_TEST_COURSE
+                               , 0x00059C7Cu // the native Area entry, before it consumes r3
+                               , 0x0004B494u // the arcade link's late-join check
+                               , 0x0005B248u // the Area task accepts linked entry requests
+                               , 0x0005B5C8u // linked fighter time and Continue packets
+                               , 0x0005B5FCu // decrement of a linked fighter time
+                               , 0x0005B95Cu // the Area task stages a continuing fighter
+                               , 0x0005BB44u // the Area task restores a continuing fighter
+                               , 0x0005A224u // reconstructing the received players and enemies
+                               , 0x00051008u // fighter contact with a collision wall
+#endif
+};
 
 } // namespace
 

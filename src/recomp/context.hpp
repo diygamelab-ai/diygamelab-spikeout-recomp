@@ -238,12 +238,12 @@ public:
         hook_user_ = user;
     }
     void observe_hook(uint32_t pc, Hook fn, void* user) {
-        observed_pc_ = pc;
-        observer_ = fn;
-        observer_user_ = user;
+        observers_.push_back({pc, fn, user});
     }
     void hook(uint32_t pc) {
-        if (pc == observed_pc_ && observer_ && scheduler_) observer_(*this, pc, observer_user_);
+        if (scheduler_)
+            for (const auto& observer : observers_)
+                if (pc == observer.pc && observer.fn) observer.fn(*this, pc, observer.user);
         if (hook_) hook_(*this, pc, hook_user_);
     }
 
@@ -369,9 +369,8 @@ private:
     std::function<void(uint32_t)> snapshot_;
     Hook hook_ = nullptr;
     void* hook_user_ = nullptr;
-    uint32_t observed_pc_ = 0;
-    Hook observer_ = nullptr;
-    void* observer_user_ = nullptr;
+    struct Observer { uint32_t pc; Hook fn; void* user; };
+    std::vector<Observer> observers_;
     std::vector<uint32_t> resume_;
     std::array<uint32_t, 4096> return_stack_{};
     size_t return_depth_ = 0;

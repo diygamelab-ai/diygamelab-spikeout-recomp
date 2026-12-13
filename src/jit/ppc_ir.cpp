@@ -413,8 +413,8 @@ private:
         const uint32_t cycles = ppc::block_cycles(code);
         stats_.cycles += cycles;
         tick(bl.start, cycles);
-        if (ls_->in->hooks.contains(bl.start)) call_void("spk_hook", {k(bl.start)});
         for (uint32_t pc = bl.start; pc < bl.end; pc += 4) {
+            if (ls_->in->hooks.contains(pc)) call_void("spk_hook", {k(pc)});
             const Instruction in = code[(pc - bl.start) / 4];
             ++stats_.instructions;
             reopen();
