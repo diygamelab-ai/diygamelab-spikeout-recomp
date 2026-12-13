@@ -1911,6 +1911,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         }
         if (networked) { // this player's inputs in (and out), then every board's for the next frame from the table
             const uint64_t frame = timing.frames();
+            tools::net_frame::retire_cabinets(shared.netplay, *shared.inputs, shared.rollback.get(), bus, index, frame);
             // Every board's state, asked for: saved at the end of a frame
             // every board is yet to finish (the last to save sends it: start_games).
             // One board a PC: another machine's shadow of this player's board wants its state at the end of this frame
@@ -2304,7 +2305,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             tools::net_frame::Read read;
             read.guess = shared.rollback && frame >= shared.rollback_from && (!one_board || one_board->may_guess(frame));
             read.ahead = shared.rollback_frames, read.quiet_ahead = tools::rollback::quiet_ahead(shared.rollback_depth);
-            read.keep = shared.rollback ? shared.rollback_depth + 2 : 0;
+            read.keep = shared.rollback ? shared.rollback_depth + 2 : 2;
             if (shared.net_rec.open()) read.keep = std::max<uint64_t>(read.keep, 16); // (the recording reads them a little later)
             if (index == shown) shared.input_wait_frame = frame + 1, shared.input_wait_from = waited.time_since_epoch().count();
             const auto got = tools::net_frame::read_inputs(*shared.inputs, index, frame, read);
@@ -7809,7 +7810,7 @@ int main(int argc, char** argv) {
                 const auto seats = netgame->session().seats();
                 for (uint8_t seat = 0; seat < net::kMaxSeats; ++seat) {
                     const auto& previous = bots.replacements()[seat];
-                    if (!previous || seats[seat].state != net::Session::SeatView::State::gone ||
+                    if (!previous || seats[seat].state != net::Session::SeatView::State::gone || seats[seat].retiring ||
                         seats[seat].name != previous->previous_name) continue;
                     fighters.items.push_back({"Resume " + std::to_string(seat + 1) + "P Bot",
                         "Sign in under Player Account to resume this Bot's fighter and game state.",
@@ -7855,7 +7856,8 @@ int main(int argc, char** argv) {
                             if (seats[seat].state == net::Session::SeatView::State::open && session.fresh_cabinet(seat))
                                 available = true;
                         if (!available) {
-                            shared.say("NO UNUSED CABINET FOR A BOT");
+                            const bool retiring = std::any_of(seats.begin(), seats.end(), [](const auto& seat) { return seat.retiring; });
+                            shared.say(retiring ? "WAIT FOR THE REMOVED FIGHTER TO LEAVE" : "NO OPEN CABINET FOR A BOT");
                             return;
                         }
                     }
@@ -9782,7 +9784,11 @@ int main(int argc, char** argv) {
             if (netgame->host && netgame->internet && netgame->ready) { // (a game in progress too: players join it)
                 tools::lobby_pump(netgame->lobby, netgame->session());
                 std::size_t taken = 0;
-                for (const std::string& name : netgame->session().players()) taken += name.empty() ? 0 : 1;
+                for (const auto& seat : netgame->session().seats()) {
+                    using State = net::Session::SeatView::State;
+                    if (seat.retiring || seat.state == State::me || seat.state == State::joining || seat.state == State::playing)
+                        ++taken;
+                }
                 // (and the game's stage and area, the owner's "which stage the game is in": stage_of, area_of)
                 const int stage = netgame->running ? shared.room_stage.load() : 0, area = netgame->running ? shared.room_area.load() : 0;
                 const int difficulty = shared.room_difficulty.load(); // (the room's, + 1: a coloured pill in the lists)
@@ -10059,7 +10065,7 @@ int main(int argc, char** argv) {
                         r.rollbacks = static_cast<int>(shared.inputs->wrongs_since(s, lately));
                     switch (v.state) {
                     case State::me: r.name = "YOU", r.look = ui::NetRow::Look::you; break;
-                    case State::open: r.status = hosting ? "WAITING" : "OPEN", r.look = ui::NetRow::Look::dim; break;
+                    case State::open: r.status = hosting && !netgame->running ? "WAITING" : "OPEN", r.look = ui::NetRow::Look::dim; break;
                     case State::joining: // (as far as the host knows it: its state received, then its catching up)
                         using Joining = net::Session::SeatView::Joining;
                         r.status = v.joining == Joining::receiving     ? "RECEIVING " + std::to_string(v.progress) + "%"
@@ -10070,7 +10076,7 @@ int main(int argc, char** argv) {
                         r.look = ui::NetRow::Look::fresh;
                         break;
                     case State::gone:
-                        r.status = !v.left ? "IDLE" : news ? "LEFT" : hosting ? "WAITING" : "OPEN";
+                        r.status = v.retiring ? "CLEARING" : !v.left ? "IDLE" : news ? "LEFT" : hosting ? "WAITING" : "OPEN";
                         if (v.left && !news) r.name.clear();
                         r.look = ui::NetRow::Look::dim;
                         break;

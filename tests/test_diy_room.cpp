@@ -1,6 +1,7 @@
 #include "test.hpp"
 #include "net/direct.hpp"
 #include "net/session.hpp"
+#include "net/update.hpp"
 #include <chrono>
 #include <thread>
 using namespace net;
@@ -106,6 +107,8 @@ int main(){
  }
  {
   Session host({}, 42), removed({}, 42), remaining({}, 42);
+  host.set_diy_version(kVersion);
+  remaining.set_diy_version(kVersion);
   CHECK(host.host("host", 3));
   CHECK(removed.join(info(host), "Bot"));
   CHECK(until([&] { return removed.greeted(); }));
@@ -133,28 +136,61 @@ int main(){
   CHECK(until([&] { return remaining.inputs_known(0) == 55 && remaining.inputs_known(1) >= 55 &&
                            host.inputs_known(2) == 55; }));
   CHECK(!host.fresh_cabinet(1));
-  CHECK(!host.reserve_bot_replacement(1, "wrong Bot"));
-  const uint64_t token = host.reserve_bot_replacement(1, "Bot");
-  CHECK(token);
   CHECK(!host.reserve_bot_replacement(1, "Bot"));
 
-  Session ordinary({}, 42), wrong({}, 42), replacement({}, 42);
-  CHECK(ordinary.join(info(host), "ordinary"));
-  wrong.set_bot_replacement_token(token ^ 2);
-  CHECK(wrong.join(info(host), "wrong token", Session::JoinMode::replace_bot));
-  CHECK(until([&] { return !ordinary.join_refusal().empty() && !wrong.join_refusal().empty(); }));
-  CHECK(host.seats()[1].state == Session::SeatView::State::gone);
+  // A departing fighter must be absent from the host's game and its old
+  // cabinet must reach attract mode before a fresh occupant is admitted.
+  Session early({}, 42), replacement({}, 42);
+  CHECK(early.join(info(host), "early"));
+  CHECK(until([&] { return !early.join_refusal().empty(); }));
+  host.retired_cabinets(0, 55, 0b0010);
+  CHECK(!host.fresh_cabinet(1));
+  remaining.retired_cabinets(1, 55, 0b0010); // only the host can reopen the seat
+  CHECK(!host.fresh_cabinet(1));
+  host.retired_cabinets(1, 55, 0b0010);
+  CHECK(host.fresh_cabinet(1));
+  CHECK(until([&] { return remaining.seats()[1].state == Session::SeatView::State::open; }));
 
-  replacement.set_diy_version("0.2.37");
-  replacement.set_bot_replacement_token(token);
-  CHECK(replacement.join(info(host), "new Bot", Session::JoinMode::replace_bot));
+  replacement.set_diy_version(kVersion);
+  CHECK(replacement.join(info(host), "new Bot", Session::JoinMode::fresh_cabinet));
   CHECK(until([&] { return host.state_wanted(); }));
   host.send_state(40, std::vector<uint8_t>(5000, 0x51));
   CHECK(until([&] { return replacement.running() && remaining.seats()[1].name == "new Bot"; }));
   CHECK_EQ(replacement.session_id(), host.session_id());
   CHECK_EQ(replacement.seats()[1].state, Session::SeatView::State::me);
-  CHECK_EQ(host.seats()[1].diy_version, std::string("0.2.37"));
+  CHECK(replacement.fresh_cabinet(1));
+  CHECK_EQ(host.seats()[1].diy_version, std::string(kVersion));
   CHECK_EQ(host.seats()[2].name, std::string("remaining"));
+ }
+ {
+  // A mixed Original room keeps the protocol-16 idle takeover path.
+  Session host({}, 42), removed({}, 42), legacy({}, 42), replacement({}, 42);
+  host.set_diy_version(kVersion);
+  removed.set_diy_version(kVersion);
+  CHECK(host.host("mixed room", 3));
+  CHECK(removed.join(info(host), "leaving"));
+  CHECK(until([&] { return removed.greeted(); }));
+  CHECK(legacy.join(info(host), "legacy"));
+  CHECK(until([&] { return host.ready_players() == 3; }));
+  host.start(StartInfo{});
+  CHECK(until([&] { return removed.running() && legacy.running(); }));
+  for (uint64_t frame = 0; frame < 20; ++frame) {
+    host.local_input(frame, {});
+    removed.local_input(frame, {});
+    legacy.local_input(frame, {});
+  }
+  CHECK(until([&] { return host.inputs_known(1) == 20 && legacy.inputs_known(1) == 20; }));
+  CHECK(host.remove_player(1, host.damage_players()[1].player));
+  CHECK(until([&] {
+      return host.seats()[1].state == Session::SeatView::State::gone &&
+             legacy.seats()[1].state == Session::SeatView::State::gone;
+  }));
+  CHECK(!host.seats()[1].retiring);
+  CHECK(!legacy.seats()[1].retiring);
+  CHECK(replacement.join(info(host), "new player"));
+  CHECK(until([&] { return host.state_wanted(); }));
+  host.send_state(19, std::vector<uint8_t>(128, 0x51));
+  CHECK(until([&] { return replacement.running() && legacy.seats()[1].name == "new player"; }));
  }
  {
   DirectRoom host(42), removed(42), remaining(42), replacement(42);

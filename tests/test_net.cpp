@@ -40,7 +40,7 @@ struct Seen {
             inputs[seat].push_back({frame, in});
             changed.notify_all();
         };
-        cb.idle = [this](uint8_t seat, uint64_t frame) {
+        cb.idle = [this](uint8_t seat, uint64_t frame, uint64_t) {
             std::lock_guard g(lock);
             idle[seat] = frame;
             changed.notify_all();

@@ -1342,6 +1342,24 @@ TEST_CASE("input table: a held cabinet taken, its frames already run held are ch
     CHECK_EQ(t.wrong_from(), 111u);   // (gone back for: before, never)
 }
 
+TEST_CASE("input table: a cabinet handover keeps completed retirement inputs closed") {
+    tools::InputTable t(2);
+    using In = tools::InputTable::Inputs;
+    const In normal{}, retiring{0xFF, 0xDF, 0xFF, 0xFF};
+    t.set(1, 100, normal);
+    t.hold_from(1, 101, retiring);
+    t.hold_until(1, 103, true);
+    t.set(1, 101, retiring);
+    t.set(1, 102, retiring);
+    t.set(1, 103, normal);
+
+    t.hold_until(1, 120); // new player's scheduled takeover
+    t.hold_until(1, ~0ull); // takeover postponed again
+    CHECK_EQ(t.get(1, 102)->bank1, 0xDF);
+    CHECK_EQ(t.get(1, 103)->bank1, 0xFF);
+    CHECK(!t.get(1, 104));
+}
+
 TEST_CASE("arcade settings: the EEPROM checksum and both copies, as the game writes them") {
     // The game's EEPROM after its test menu: the defaults, then the
     // difficulty raised a step (the checksum and the count of saves change).

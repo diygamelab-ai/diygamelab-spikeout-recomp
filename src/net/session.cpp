@@ -9,6 +9,7 @@
 #include <monocypher.h>
 #include "net/pace.hpp"
 #include "net/test_line.hpp"
+#include "net/update.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,7 +74,9 @@ enum Message : uint8_t { kWelcome = 1, kRoster = 2, kStart = 3, kSuspect = 4, kH
                         // moved later before the room gets there, so nobody waits for it (Session::postpone_seat). Asked of
                         // the authority with the frame it was given and a new meeting (as kTake's); kRetaken to everyone
                         // (the seat, the frame it was given, the new one; the same: refused, too near)
-                        kPostpone = 34, kRetaken = 35 };
+                        kPostpone = 34, kRetaken = 35,
+                        // Optional DIY messages. Protocol 16's existing messages keep their layouts.
+                        kVacated = 36, kRetireSeat = 37 };
 
 // Spectators (docs/netplay.md, "Spectators"): each talks to the room's host only, sending as kWatcherBase + its
 // number; the players never wait for them, nor count them. They take every seat's inputs from the host and run each
@@ -581,6 +584,7 @@ struct Session::Impl {
     // seat still connected) as it makes its own, and sent as anyone's, so
     // every machine has the same; up to `until`, where a player taking it
     // carries on.
+    enum class Removal : uint8_t { none, retiring, ready };
     struct Seat {
         bool open = false;
         uint64_t from = 0;
@@ -588,6 +592,11 @@ struct Session::Impl {
         // (a player vanished: its last input held for its first kDropHeld frames, as every machine's guess had it, then
         // none (fill_open; InputTable::hold_from's last_frames the same). A parting player's end was told ahead: none at once)
         bool hold_last = false;
+        Removal removal = Removal::none;
+        bool fighter_gone = false, cabinet_ready = false;
+        uint64_t retire_from = 0;
+        bool joinable() const { return open && !until && removal != Removal::retiring; }
+        bool fresh() const { return joinable() && (from == 0 || removal == Removal::ready); }
     };
     std::array<Seat, kMaxSeats> cabinets;
     // A game joined in progress (or a machine put back in step): its start
@@ -1973,7 +1982,7 @@ struct Session::Impl {
         else if (type == kGoodbye && !said_bye[from]) on_bye(from);
         else if (type == kUrgent) { // (a drop's message, as its own datagram: send_urgent)
             std::vector<uint8_t> m = r.bytes();
-            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kWantBoard || m[0] == kShareAt || m[0] == kAside)) on_message(from, m);
+            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kRetireSeat || m[0] == kWantBoard || m[0] == kShareAt || m[0] == kAside)) on_message(from, m);
         } else if (type == kNodeData && cb.node) { // (a node, as its own datagram: Session::send_node)
             const uint64_t seq = r.u64();
             std::vector<uint8_t> node = r.bytes();
@@ -2017,14 +2026,16 @@ struct Session::Impl {
         if (std::any_of(removed_players.begin(), removed_players.end(), [&](const auto& entry) {
                 return entry.first == player || entry.second.same_place(from);
             })) return refuse("Removed from this room by the host.");
+        if (std::any_of(cabinets.begin(), cabinets.end(), [](const Seat& c) { return c.removal == Removal::retiring; }))
+            return refuse("A removed player's cabinet is clearing. Try joining again when it is open.");
         if (watch) return on_watch_join(from, player, name, std::move(where), country);
         uint8_t seat = kNoSeat; // (a game in progress: a cabinet no player has)
         const auto now = Clock::now();
         for (uint8_t s = 0; s < seats && seat == kNoSeat; ++s) {
             const auto& reservation = bot_reservations[s];
             const uint64_t reserved = reservation.expires > now ? reservation.token : 0;
-            if (s != my_seat && !peers[s].present && (!started || (cabinets[s].open && !cabinets[s].until)) &&
-                (!fresh || cabinets[s].from == 0) && reserved == token) seat = s;
+            if (s != my_seat && !peers[s].present && (!started || cabinets[s].joinable()) &&
+                (!fresh || cabinets[s].fresh()) && reserved == token) seat = s;
         }
         if (seat == kNoSeat) {
             if (replacing) return refuse("no Bot replacement is reserved");
@@ -2049,6 +2060,15 @@ struct Session::Impl {
         if (started) { // the start as it was, then every board as it is now (Callbacks::state_wanted)
             start_info.names[seat] = name;
             send_reliable(seat, start_message(start_info));
+            if (p.diy_version == kVersion) {
+                for (uint8_t s = 0; s < seats; ++s) {
+                    const auto& cabinet = cabinets[s];
+                    if (cabinet.removal != Removal::ready) continue;
+                    Writer open;
+                    open.u8(kVacated), open.u8(s), open.u64(cabinet.from), open.u64(streams[s].next());
+                    send_reliable(seat, open.out);
+                }
+            }
             p.wants_state = true;
             if (cb.state_wanted) cb.state_wanted();
         }
@@ -2081,11 +2101,12 @@ struct Session::Impl {
             const uint64_t last = c.until ? std::min(upto, *c.until - 1) : upto;
             while (st.next() >= c.from && st.next() <= last && (!c.until || st.next() < *c.until)) {
                 const uint64_t f = st.next();
-                const InputBytes in = c.hold_last && f < c.from + kDropHeld && !st.frames.empty() ? st.frames.back() : none;
+                const InputBytes in = c.removal == Removal::retiring && f >= c.retire_from ? kRetireCabinetInput :
+                                      c.hold_last && f < c.from + kDropHeld && !st.frames.empty() ? st.frames.back() : none;
                 st.frames.push_back(in);
                 if (cb.input) cb.input(s, f, in);
             }
-            if (c.until && st.next() >= *c.until) c.open = false; // (the player's from here)
+            settle_open(s);
         }
     }
 
@@ -2780,7 +2801,24 @@ struct Session::Impl {
         case kIdle: {
             const uint8_t s = r.u8();
             const uint64_t frame = r.u64();
-            if (r.ok() && s < seats && s != my_seat) set_idle(s, frame);
+            if (r.ok() && s < seats && s != my_seat) set_idle(s, frame, 0);
+            break;
+        }
+        case kRetireSeat: {
+            const uint8_t s = r.u8();
+            const uint64_t frame = r.u64(), retire_from = r.u64();
+            if (r.ok() && r.left() == 0 && from == host_seat && s < seats && s != my_seat && retire_from > frame)
+                set_idle(s, frame, retire_from);
+            break;
+        }
+        case kVacated: {
+            const uint8_t s = r.u8();
+            const uint64_t from_frame = r.u64(), neutral_from = r.u64();
+            if (!r.ok() || r.left() != 0 || from != host_seat || s >= seats ||
+                neutral_from < from_frame || cabinets[s].from != from_frame) break;
+            auto& cabinet = cabinets[s];
+            if (cabinet.removal == Removal::retiring) vacate(s, neutral_from);
+            else if (late && !started && cabinet.open) cabinet.removal = Removal::ready;
             break;
         }
         case kHash: {
@@ -2873,22 +2911,40 @@ struct Session::Impl {
 
     // A player dropped: its cabinet no player's from `frame` (its inputs
     // none from there, made by the authority: Seat), free to be taken again.
-    void set_idle(uint8_t s, uint64_t frame) {
-        if (peers[s].dropped) return;
+    void vacate(uint8_t s, uint64_t neutral_from) {
+        if (cb.vacated) cb.vacated(s, neutral_from);
+        cabinets[s].removal = Removal::ready;
+        gone_name[s].clear();
+        gone_country[s].clear();
+        said_bye[s] = false;
+        if (s < start_info.names.size()) start_info.names[s].clear();
+        if (late_start && s < late_start->names.size()) late_start->names[s].clear();
+        log("seat " + std::to_string(s + 1) + " retired its fighter and is open");
+    }
+
+    void set_idle(uint8_t s, uint64_t frame, uint64_t retire_from) {
+        const bool retiring = retire_from != 0;
+        if (peers[s].dropped || (retiring && cabinets[s].from == frame &&
+                                 cabinets[s].removal != Removal::none)) return;
         // (its cabinet open already from an earlier frame (its parting's, kParting): from there still. The drop's frame is
         // the furthest any machine has of its inputs, the authority's none since the parting among them: started again
         // from there, the frames between the authority's last and it were never made, and a spectator stood 0.5 s
         // (net-cases g16o, 2026-12-02: open from 5031, dropped "from 5063", made to 5055))
         const Seat& was = cabinets[s];
-        if (parting_end[s] && was.open && !was.until && was.from <= frame) frame = was.from;
+        if (!retiring && parting_end[s] && was.open && !was.until && was.from <= frame) frame = was.from;
         peers[s].connected = false, peers[s].dropped = true;
         events::add(events::Kind::idle, 0xFF, s, frame);
         drops[s].suspected = true;
-        cabinets[s] = Seat{true, frame, std::nullopt, !parting_end[s]};
+        cabinets[s] = Seat{true, frame, std::nullopt, !retiring && !parting_end[s]};
+        if (retiring) {
+            cabinets[s].removal = Removal::retiring;
+            cabinets[s].retire_from = retire_from;
+            bot_reservations[s] = {};
+        }
         log((peers[s].name.empty() ? "seat " + std::to_string(s + 1) : peers[s].name) + " dropped: idle from frame " +
             std::to_string(frame) +
             (drops[s].since == Clock::time_point{} ? std::string() : " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drops[s].since).count()) + " ms after it went quiet here)"));
-        if (cb.idle) cb.idle(s, frame);
+        if (cb.idle) cb.idle(s, frame, retire_from);
         // The seat free again (a new player may join it): this player is gone.
         Peer& p = peers[s];
         gone_name[s] = p.name, gone_country[s] = p.country;
@@ -3048,7 +3104,10 @@ struct Session::Impl {
     // authority (fill_open) and every other machine.
     void settle_open(uint8_t s) {
         Seat& c = cabinets[s];
-        if (c.open && c.until && streams[s].known && streams[s].next() >= *c.until) c.open = false;
+        if (c.open && c.until && streams[s].known && streams[s].next() >= *c.until) {
+            c.open = false;
+            c.removal = Removal::none;
+        }
     }
 
     // (a joiner or spectator: how much of the coming state the host's channel holds: in order, and the pieces beyond a gap)
@@ -3157,9 +3216,25 @@ struct Session::Impl {
             }
             d.announced = true;
             Writer w;
-            w.u8(kIdle), w.u8(s), w.u64(x);
+            uint64_t retire_from = 0;
+            // Use the arcade retirement only when every machine still simulating
+            // this room is on this release. Original peers keep the legacy idle
+            // and takeover path. Admission is held until the transition ends.
+            bool can_retire = d.forced && is_host && my_diy_version == kVersion && watcher_count() == 0;
+            for (uint8_t o = 0; o < seats && can_retire; ++o)
+                if (o != s && o != my_seat && peers[o].present && peers[o].diy_version != kVersion)
+                    can_retire = false;
+            if (can_retire) {
+                const auto one = Session::Status::Boards::one;
+                bool has_side_runs = my_status.boards == one;
+                for (uint8_t o = 0; o < seats; ++o)
+                    if (o != s && peers[o].present && peers[o].status.boards == one) has_side_runs = true;
+                retire_from = x + (has_side_runs ? kDropReplayHandover + 64 : 2);
+            }
+            w.u8(retire_from ? kRetireSeat : kIdle), w.u8(s), w.u64(x);
+            if (retire_from) w.u64(retire_from);
             send_all_urgent(w.out, s);
-            set_idle(s, x);
+            set_idle(s, x, retire_from);
         }
     }
 
@@ -3340,7 +3415,8 @@ struct Session::Impl {
         last_beacon = now;
         Writer w = header(kBeacon, session, my_seat);
         uint8_t taken = 1; // (ours, and the players present)
-        for (uint8_t s = 0; s < seats; ++s) taken = static_cast<uint8_t>(taken + (s != my_seat && peers[s].present ? 1 : 0));
+        for (uint8_t s = 0; s < seats; ++s)
+            if (s != my_seat && (peers[s].present || cabinets[s].removal == Removal::retiring)) ++taken;
         w.u64(build), w.str(game_name), w.u8(seats), w.u8(taken), w.u8(started ? 1 : 0), w.u16(socket.port());
         w.u8(static_cast<uint8_t>(watcher_count()));
         w.u8(stage), w.u8(area); // (the game's stage and area, Session::set_stage: shown in the list)
@@ -3478,7 +3554,7 @@ bool Session::join(const GameInfo& game, const std::string& name, JoinMode mode)
 bool Session::fresh_cabinet(uint8_t seat) const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
-    return seat < m.seats && m.cabinets[seat].open && m.cabinets[seat].from == 0 && !m.cabinets[seat].until;
+    return seat < m.seats && m.cabinets[seat].fresh();
 }
 
 uint64_t Session::reserve_bot_replacement(uint8_t seat, const std::string& previous_name) {
@@ -3486,7 +3562,7 @@ uint64_t Session::reserve_bot_replacement(uint8_t seat, const std::string& previ
     std::lock_guard guard(m.lock);
     if (!m.is_host || !m.started || m.leaving || seat >= m.seats || seat == m.my_seat ||
         m.authority() != m.my_seat || m.peers[seat].present || previous_name.empty() ||
-        m.gone_name[seat] != previous_name || !m.cabinets[seat].open || m.cabinets[seat].until ||
+        m.gone_name[seat] != previous_name || !m.cabinets[seat].joinable() ||
         m.bot_reservations[seat].expires > Clock::now()) return 0;
     std::random_device random;
     const uint64_t token = (static_cast<uint64_t>(random()) << 32 | random()) | 1;
@@ -3614,7 +3690,8 @@ void Session::start(StartInfo info) {
     m.begin(info);
 }
 
-void Session::local_input(uint64_t frame, const InputBytes& in) {
+void Session::local_input(uint64_t frame, const InputBytes& sampled) {
+    const InputBytes in = sampled == kRetireCabinetInput ? InputBytes{0xFF, 0xFF, 0xFF, 0xFF} : sampled;
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
     if (m.my_seat == kNoSeat || !m.started) return;
@@ -4516,6 +4593,7 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
         }
     } else if (!gone_name[s].empty() || said_bye[s]) {
         v.state = State::gone, v.name = gone_name[s], v.country = gone_country[s], v.left = said_bye[s];
+        v.retiring = cab.removal == Removal::retiring;
     } else {
         v.state = State::open;
         if (s < start_info.names.size() && !cab.open) v.name = start_info.names[s]; // (before the drop is known)
@@ -4639,6 +4717,35 @@ bool Session::remove_player(uint8_t seat, uint64_t player) {
         m.send_all(m.roster_message());
     }
     return true;
+}
+
+void Session::retired_cabinets(uint8_t board, uint64_t frame, uint8_t ready_mask) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.started || board >= m.seats || !m.is_host || m.authority() != m.my_seat) return;
+    for (uint8_t seat = 0; seat < m.seats; ++seat) {
+        auto& cabinet = m.cabinets[seat];
+        if (cabinet.removal != Impl::Removal::retiring || frame <= cabinet.retire_from) continue;
+        if (board == m.my_seat) cabinet.fighter_gone = (ready_mask & (1u << seat)) != 0;
+        if (board == seat) cabinet.cabinet_ready = (ready_mask & (1u << seat)) != 0;
+        if (!cabinet.fighter_gone || !cabinet.cabinet_ready) continue;
+        const uint64_t neutral_from = m.streams[seat].next();
+        Writer w;
+        w.u8(kVacated), w.u8(seat), w.u64(cabinet.from), w.u64(neutral_from);
+        m.send_all(w.out);
+        m.vacate(seat, neutral_from);
+    }
+}
+
+bool Session::retiring_cabinet() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.watch_mode) {
+        return std::any_of(m.watch_view.begin(), m.watch_view.end(), [](const auto& seat) { return seat.retiring; });
+    }
+    return std::any_of(m.cabinets.begin(), m.cabinets.end(), [](const auto& cabinet) {
+        return cabinet.removal == Impl::Removal::retiring;
+    });
 }
 
 bool Session::removed_by_host() const {

@@ -20,6 +20,7 @@
 #include "runtime/commboard.hpp"
 #include "input_table.hpp"
 #include "net/event_log.hpp" // (its lines in the network timeline too)
+#include "net/session.hpp"
 #include "remote_cabinet.hpp"
 #include "self_spoken.hpp"
 
@@ -209,6 +210,7 @@ public:
         // none came). Without them, a shadow is made from this board's state (exact where the other cabinet's work of
         // a count fits this board's frame: docs/netplay.md).
         std::function<void(std::size_t seat, uint64_t frame)> ask_board;
+        std::function<bool()> retiring_cabinet;
         // (network play: the frame to ask a seat's machine for its state at, at least `frame`: past where that machine
         // last said it was (a request it had passed already, told so with its frame). None: `frame`)
         std::function<uint64_t(std::size_t seat, uint64_t frame)> ask_at;
@@ -266,7 +268,7 @@ public:
     static constexpr uint64_t kJoinGiveUp = 1200; // (frames after an out cabinet's coin or start with no join: spoken again)
     static constexpr uint64_t kAskAhead = 30; // (frames: the other machine reaching it, its state on its way)
     // (frames from a gone player's last inputs to its board taken whole here, run on from its backup: seat_gone)
-    static constexpr uint64_t kGoneHandOver = 600;
+    static constexpr uint64_t kGoneHandOver = ::net::kDropReplayHandover;
     // (the calm frames before a hand-back; tests: ONEBOARD_CALM=N, a hand-back put where wanted)
     static inline const uint64_t kCalm = [] {
         const char* n = std::getenv("ONEBOARD_CALM");
@@ -607,9 +609,10 @@ public:
     // (`idle_from`: the frame its inputs are none from, agreed by every machine)
     void seat_gone(std::size_t seat, uint64_t idle_from) {
         Board& m = *boards_[settings_.stays];
-        std::lock_guard guard(lock_);
+        std::scoped_lock guard(m.cabinets_lock, lock_);
         if (departed_.count(seat) || lost_.count(seat) || !m.cabinets || !goes(seat)) return;
-        if (whole_here(seat)) { // (whole here as it went: on as it is, never handed back)
+        if (whole_here(seat) && m.cabinets->keep_shadow(seat)) {
+            no_guess_.erase(seat); // (whole here as it went: on as it is, never handed back)
             departed_.insert(seat);
             say("board %zu: board %zu's player gone, its board whole here: on from here\n", m.index, seat);
             return;
@@ -1270,6 +1273,7 @@ private:
                 joining = in && in->bank0 != 0xFF;
             }
         bool any_keeping = false;
+        const bool retiring = settings_.retiring_cabinet && settings_.retiring_cabinet();
         for (const std::size_t gone : settings_.going) {
             Board& other = *boards_[gone];
             if (!cab.making(gone) && !cab.shadowed(gone)) continue; // (its main board still there)
@@ -1323,7 +1327,7 @@ private:
             // (and never while every board is wanted whole here (a state for a joiner, Game::want_whole; this board whole):
             // a spoken cabinet was never asked back, the state waited for it for good and the joiner never came in,
             // net-cases -Players 4 g11o, 2026-12-02)
-            const bool wanted_whole = m.whole || m.whole_for_state;
+            const bool wanted_whole = m.whole || m.whole_for_state || retiring;
             const bool may_speak = rolling() && !wanted_whole && settings_.speakable && settings_.speakable(gone) && out_since && own_in_team && out_to_all &&
                                    frame >= out_since + kSpeakAfter && !its_buttons && !pressed && !open(gone) && !gone_player;
             if (may_speak && !cab.spoken(gone) && !cab.speak_asked(gone)) {
@@ -1374,7 +1378,7 @@ private:
                 // 8322, this board's view of it, the link's players, not until 8374). Not one speaking for itself.
                 const uint8_t own_mode = cab.own_game_mode(gone);
                 const bool own_out = own_mode != 0xFF && own_mode != 7 && !cab.spoken(gone) && !cab.speak_asked(gone);
-                const bool trouble = m.whole || m.whole_for_state || least <= 5 * 64 || !all_in_game || frame < m.mask_since + 60 ||
+                const bool trouble = wanted_whole || least <= 5 * 64 || !all_in_game || frame < m.mask_since + 60 ||
                                      joining || (own_out && !std::getenv("ONEBOARD_NO_OWN_MODE"));
                 std::lock_guard guard(lock_);
                 // (never of a machine whose player has gone: no answer can come, the room waited on it, net-cases g16o)
@@ -1402,7 +1406,7 @@ private:
             // The mask alone isn't enough: a gone player's character stays in the game, standing)
             const bool own_in = (mask & (0x80000000u >> settings_.stays)) != 0 && (!settings_.seated || settings_.seated(frame));
             const uint32_t its_mask = view(m, other).mask;
-            const bool calm = !m.whole && !m.whole_for_state && least > 15 * 64 && all_in_game &&
+            const bool calm = !wanted_whole && least > 15 * 64 && all_in_game &&
                               its_mask == mask && std::popcount(mask) >= 2 && own_in && !joining;
             uint64_t& calm_frames = calm_[gone];
             calm_frames = calm ? calm_frames + 1 : 0;

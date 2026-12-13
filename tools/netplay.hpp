@@ -221,7 +221,7 @@ public:
         };
         // (a quiet player: guessed as far as the long window meanwhile, standing still: the game goes on)
         cb.quiet = [this](uint8_t seat, bool quiet) { table_.set_quiet(seat, quiet); };
-        cb.idle = [this](uint8_t seat, uint64_t frame) { // (its inputs none from there come as anyone's)
+        cb.idle = [this](uint8_t seat, uint64_t frame, uint64_t retire_from) { // (its inputs none from there come as anyone's)
             // (and are none here at once: they come as far as the authority's own, and one board a PC reads the other
             // cabinets' a frame or so ahead of its own: with no input delay, a wait for frames made only as ours are)
             // (a player vanished: its last input held net::kDropHeld frames first, as the session fills it and as every
@@ -231,15 +231,22 @@ public:
                 std::lock_guard guard(lock_);
                 ended = seat < inputs_ended_.size() && inputs_ended_[seat];
             }
-            const uint64_t last_frames = ended ? 0 : ::net::kDropHeld;
-            table_.hold_from(seat, frame, {}, last_frames);
-            keeper_.hold_from(seat, frame, last_frames);
+            const uint64_t last_frames = ended || retire_from ? 0 : ::net::kDropHeld;
+            InputTable::Inputs held{};
+            if (retire_from) held.bank1 = ::net::kRetireCabinetInput[1];
+            const uint64_t hold_from = retire_from ? retire_from : frame;
+            table_.hold_from(seat, hold_from, held, last_frames);
+            keeper_.hold_from(seat, hold_from, last_frames, held);
             {
                 std::lock_guard guard(lock_);
                 gone_.push_back({seat, frame});
                 if (seat < absent_.size()) absent_[seat] = true;
             }
             changed_.notify_all(); // (a wait for its board ends)
+        };
+        cb.vacated = [this](uint8_t seat, uint64_t frame) {
+            table_.hold_until(seat, frame, true);
+            keeper_.hold_until(seat, frame, true);
         };
         cb.taken = [this](uint8_t seat, uint64_t frame) { // (a player's again: its board asked of its machine as any)
             {

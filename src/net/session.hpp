@@ -72,9 +72,17 @@ constexpr std::size_t kMaxWatchers = 4; // spectators a game (the owner's choice
 // it meanwhile (InputTable::kGuessHeld), so a drop costs no going back. Was none at once: every vanish went back ~90
 // frames and ran them again, a second's stand-still, net-cases g6vo, 2026-11-29
 constexpr uint64_t kDropHeld = 8;
+// A dropped board that runs on the side can be reconstructed from its last
+// backup in these frames. Give the reconstruction time to finish before
+// sending retirement inputs to the arcade.
+constexpr uint64_t kDropReplayHandover = 600;
 constexpr uint64_t kWatchLag = 120;     // frames a spectator runs behind the furthest inputs (about 2 s)
 
 using InputBytes = std::array<uint8_t, 4>; // bank 0, bank 1, controls, controls 2 (as tools::Recording::Inputs)
+
+// The I/O board supplies bank 1 bit 5 from the EEPROM, independently of
+// the input byte. Use it to carry an arcade retirement without pressing a switch.
+constexpr InputBytes kRetireCabinetInput{0xFF, 0xDF, 0xFF, 0xFF};
 
 struct RoomPlayer { uint8_t seat = 0; std::string name, diy_version; bool voice_capable = false; };
 
@@ -141,9 +149,10 @@ public:
         std::function<void(const StartInfo&)> started;
         // Seat `seat`'s inputs set at the end of `frame` (each frame once, in order).
         std::function<void(uint8_t seat, uint64_t frame, const InputBytes&)> input;
-        // Seat `seat` dropped: its inputs from `frame` on are none (its
-        // character stands idle; the cabinet is free to be taken again).
-        std::function<void(uint8_t seat, uint64_t frame)> idle;
+        // Seat `seat` dropped. An explicit host removal retires the fighter before the cabinet is opened again.
+        std::function<void(uint8_t seat, uint64_t frame, uint64_t retire_from)> idle;
+        // Host-supplied inputs return to neutral after the arcade retirement.
+        std::function<void(uint8_t seat, uint64_t frame)> vacated;
         // A player's machine not heard from for kQuietAfter (true), or heard again (false), in a game going on: with
         // rollback its inputs are guessed further meanwhile (standing still, as the drop will have them), so the
         // game runs on rather than waiting for the drop. From the session's own thread.
@@ -200,6 +209,9 @@ public:
     // The host's selected occupant must still own this seat when confirmed.
     bool remove_player(uint8_t seat, uint64_t player);
     bool removed_by_host() const;
+    // Confirm the arcade has removed the fighter on the host's board and its old cabinet is ready for Start.
+    void retired_cabinets(uint8_t board, uint64_t frame, uint8_t ready_mask);
+    bool retiring_cabinet() const;
     std::vector<RoomPlayer> room_players() const;
     // Join a game discovery (or the lobby) found, as `name`.
     enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3, replace_bot = 4 };
@@ -502,6 +514,7 @@ public:
         std::string name; // the player's (gone: the one who was)
         std::string country; // theirs, two lower-case letters ("" unknown)
         bool left = false; // gone after saying goodbye
+        bool retiring = false; // the host removed the player and the arcade is clearing its fighter
         int round_trip = -1; // ms (-1: not measured yet)
         Status status;       // as its machine last said (ours: set_status's)
         // How this machine reaches the player: on the same network (a private address: a LAN, a hotspot, this PC),

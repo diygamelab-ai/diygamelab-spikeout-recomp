@@ -432,6 +432,8 @@ struct Options {
     // Supermodel), of board 0 or this machine's in network play
     std::string dump_3d;
     uint64_t dump_3d_frame = 0;
+    uint8_t net_remove_seat = 0; // --net-remove-seat-at SEAT:FRAME (test a host removal)
+    uint64_t net_remove_frame = 0;
     uint64_t net_leave_at = 0; // --net-leave-at FRAME: this player leaves a little after FRAME, its board handed to the others first
     uint64_t net_vanish_at = 0; // --net-vanish-at FRAME: this machine gone at the end of FRAME without a word (a crash)
     uint64_t net_rollback = 0;   // --net-rollback N: rollback, the boards running up to N frames ahead on guessed inputs (tools::rollback)
@@ -769,6 +771,7 @@ struct Machine {
     LinkedState* linked = nullptr; // linked boards' --save-state / --load-state
     tools::InputTable* inputs = nullptr; // every board's inputs by frame
     bool inputs_started = false;
+    bool net_remove_sent = false; // test action is sent once even when its frame is replayed
     bool took_seat = false; // (network play: a game joined in progress, our cabinet asked for)
     bool reached_seat = false; // (and this machine at its frame: logged)
     uint64_t catch_log_frame = 0; // (GAMERUN_CATCH_LOG: the last second's start)
@@ -2614,6 +2617,8 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             m.peak = std::max(m.peak, std::abs(static_cast<int>(s)));
             m.energy += static_cast<double>(s) * s;
         }
+        if ((o.netplay || o.net_replay) && m.inputs)
+            tools::net_frame::retire_cabinets(o.netplay, *m.inputs, g_net_rb.get(), m.bus, m.index, frame);
         // (network play: each cabinet's link role written over its first frames as the window writes it (board 0 the
         // master, the others slaves), so gamerun and the window agree without --poke: a test's own pokes with other
         // values made a window joining before frame 3000 go out of step). A network game run again (--net-replay) too:
@@ -2927,6 +2932,13 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             else
                 tools::net_frame::JoinBases::board_frame_end(*o.netplay, m.index, o.local_seat, frame, *m.inputs, g_net_rb.get(), o.boards,
                                                              m.c, g_ring, board_walk);
+        }
+        if (o.netplay && m.index == o.local_seat && o.net_remove_seat && frame == o.net_remove_frame && !m.net_remove_sent) {
+            m.net_remove_sent = true;
+            auto& session = o.netplay->session();
+            const uint8_t seat = o.net_remove_seat - 1;
+            if (!session.remove_player(seat, session.damage_players()[seat].player))
+                throw std::runtime_error("the host could not remove the selected seat");
         }
         // --net-leave-at FRAME: this player leaving after a frame a little ahead, the others told; its board's state then
         // sent to all of them; the goodbye once they have it
@@ -3463,6 +3475,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             read.ahead = o.rb_sim_latency ? std::max<uint64_t>(12, o.rb_sim_latency + 4) : g_arrivals ? 12 : o.net_rollback; // (--net-arrivals: rollback's window, as network play's)
             read.quiet_ahead = tools::rollback::quiet_ahead(o.net_rollback_depth);
             read.keep = o.rb_frames ? o.rb_depth + 1 : g_arrivals ? 64 : o.rb_force_every || o.rb_sim_latency ? o.rb_force_depth + o.rb_sim_latency + 64 : g_net_rb ? std::max(o.net_rollback, o.net_rollback_depth) + 2 : o.one_board >= 0 ? 64 : 0;
+            if (o.netplay || o.net_replay) read.keep = std::max<uint64_t>(read.keep, 2);
             const auto got = tools::net_frame::read_inputs(*m.inputs, m.index, frame, read);
             if (o.netplay) { // (network play: the longest a frame waited for inputs, and how often over a frame, at the end)
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
@@ -4954,6 +4967,16 @@ int gamerun_main(int argc_given, char** argv_given) {
             }
             o.dump_3d = v.substr(0, at), o.dump_3d_frame = std::strtoull(v.c_str() + at + 1, nullptr, 0);
         }
+        else if (arg == "--net-remove-seat-at" && i + 1 < argc) {
+            unsigned seat = 0;
+            unsigned long long frame = 0;
+            if (std::sscanf(argv[++i], "%u:%llu", &seat, &frame) != 2 || seat < 1 || seat > net::kMaxSeats || !frame) {
+                std::fprintf(stderr, "gamerun: --net-remove-seat-at SEAT:FRAME\n");
+                return 1;
+            }
+            o.net_remove_seat = static_cast<uint8_t>(seat);
+            o.net_remove_frame = frame;
+        }
         else if (arg == "--net-leave-at" && i + 1 < argc) o.net_leave_at = std::strtoull(argv[++i], nullptr, 0);
         else if (arg == "--net-vanish-at" && i + 1 < argc) o.net_vanish_at = std::strtoull(argv[++i], nullptr, 0);
         else if (arg == "--net-rollback" && i + 1 < argc) o.net_rollback = std::strtoull(argv[++i], nullptr, 0);
@@ -5589,7 +5612,7 @@ int gamerun_main(int argc_given, char** argv_given) {
             std::printf("problem: %s at frame %llu: %s\n", kind.c_str(), static_cast<unsigned long long>(frame), what.c_str());
         });
         net::Session& session = netplay->session();
-        if (o.teammate_orders) session.set_diy_version(net::kVersion);
+        session.set_diy_version(net::kVersion);
         if (o.teammate_replacement_token) session.set_bot_replacement_token(o.teammate_replacement_token);
         session.set_cabinet(o.eeprom_bytes, {}); // (this process's cabinet: --eeprom FILE)
         const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(120);
