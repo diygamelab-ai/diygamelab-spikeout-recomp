@@ -3165,7 +3165,7 @@ struct NetGame : RoomVoice {
     std::unique_ptr<tools::NetPlay> play;
     net::LobbyClient lobby;
     std::thread worker;
-    std::atomic<bool> mikhail{false};
+    std::atomic<bool> mikhail{false}, christmas{false};
     bool host = false, internet = false, running = false;
     bool spectator = false; // (watching it: Session::watch)
     std::size_t listed_taken = 1; // (the host, on the internet: the players the lobby last heard of)
@@ -3348,7 +3348,7 @@ int main(int argc, char** argv) {
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
 #ifdef SPIKEOUT_TEST_COURSE
-    bool test_course = true;
+    bool test_course = true, cli_christmas_room = false;
 #endif
     bool net_save_key = false; // --net-save-key
     Shared::OneBoard net_one_board = Shared::OneBoard::automatic; // --net-every-board, --net-one-board (Auto: the default)
@@ -3382,8 +3382,8 @@ int main(int argc, char** argv) {
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
 #ifdef SPIKEOUT_TEST_COURSE
-        else if (arg == "--test-course") test_course = true;
-        else if (arg == "--original-course") test_course = false;
+        else if (arg == "--test-course") test_course = cli_christmas_room = true;
+        else if (arg == "--original-course") test_course = cli_christmas_room = false;
 #endif
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
         else if (arg == "--net-one-board") net_one_board = Shared::OneBoard::always;
@@ -4495,11 +4495,12 @@ int main(int argc, char** argv) {
     const std::size_t own_boards = boards; // (--boards: what runs when not in a network game)
     m3::CommBoardOptions link; // (as run_game makes the boards')
     if (shared.old_link) link.use_old_link();
-    uint64_t course_tag = 0;
+    const m3::CommBoardOptions* room_link = shared.real_netboard ? &link : nullptr;
+    uint64_t build = tools::build_id(roms, tools::game_functions().size(), room_link);
 #ifdef SPIKEOUT_TEST_COURSE
-    if (shared.test_course) course_tag = m3::games::TestCourse::network_tag();
+    uint64_t christmas_build = tools::build_id(roms, tools::game_functions().size(), room_link,
+                                               m3::games::TestCourse::network_tag());
 #endif
-    uint64_t build = tools::build_id(roms, tools::game_functions().size(), shared.real_netboard ? &link : nullptr, course_tag);
     // Tests (the owner, 2026-11-14: start near a report's moment, not half an hour of play before it):
     // SPIKEOUT_TEST_NET_STATE=FILE, a linked state (gamerun --save-state's) this window's network game starts from when
     // it hosts, as gamerun --net-host --load-state; in the build id the same way (tools/net_record.hpp), so gamerun
@@ -4510,6 +4511,9 @@ int main(int argc, char** argv) {
     if (test_net_state && *test_net_state) {
         test_state_file = tools::read_file(test_net_state);
         build = tools::net_record::build_with_state(build, test_state_file);
+#ifdef SPIKEOUT_TEST_COURSE
+        christmas_build = tools::net_record::build_with_state(christmas_build, test_state_file);
+#endif
         std::printf("spikeout: SPIKEOUT_TEST_NET_STATE: a hosted game starts from %s (%zu KB)\n", test_net_state,
                     test_state_file.size() / 1024);
     }
@@ -4871,6 +4875,11 @@ int main(int argc, char** argv) {
     };
     int net_seats = 2;      // a game offered: its players
     bool net_diy_only = false;
+#ifdef SPIKEOUT_TEST_COURSE
+    bool net_christmas = cli_christmas_room;
+#else
+    constexpr bool net_christmas = false;
+#endif
     bool net_listed = true; // on the internet: in the lobby's list, or by its code only
     int net_where = 0;      // a game offered: 0 this network, 1 the internet (listed), 2 the internet (private)
     int net_delay = cli_net_delay; // input delay in frames (-1: Auto, the default: from the furthest player, kept up in play)
@@ -4894,8 +4903,23 @@ int main(int argc, char** argv) {
         std::vector<net::Json> games;
         int total = 0, other_builds = 0;
     };
-    std::array<InternetRoomList, 2> internet_rooms; // standard and DIY fighter rules
-    const uint64_t diy_fighter_build = tools::mikhail_room_build(build);
+    struct NetworkRules {
+        uint64_t build;
+        bool mikhail;
+        bool christmas;
+    };
+    const std::vector<NetworkRules> network_rules{
+        {build, false, false}, {tools::mikhail_room_build(build), true, false},
+#ifdef SPIKEOUT_TEST_COURSE
+        {christmas_build, false, true}, {tools::mikhail_room_build(christmas_build), true, true},
+#endif
+    };
+    std::vector<InternetRoomList> internet_rooms(network_rules.size());
+    const auto find_rules = [&](uint64_t room_build) -> const NetworkRules* {
+        const auto it = std::find_if(network_rules.begin(), network_rules.end(),
+                                     [&](const NetworkRules& rules) { return rules.build == room_build; });
+        return it == network_rules.end() ? nullptr : &*it;
+    };
     auto take_internet_room_page = [](InternetRoomList& room, int wait_ms) {
         auto answer = room.browser->wait_for("games", wait_ms);
         if (!answer || (*answer)["t"].as_string() != "games") return false;
@@ -4916,9 +4940,10 @@ int main(int argc, char** argv) {
     int own_country = 0;
     const char* test_lobby_url = std::getenv("SPIKEOUT_TEST_LOBBY");
     const std::string lobby_url = test_lobby_url ? test_lobby_url : net::kLobbyUrl;
-    auto new_netgame = [&](bool use_mikhail) {
-        netgame = std::make_unique<NetGame>(use_mikhail ? diy_fighter_build : build);
-        netgame->mikhail = use_mikhail;
+    auto new_netgame = [&](const NetworkRules& rules) {
+        netgame = std::make_unique<NetGame>(rules.build);
+        netgame->mikhail = rules.mikhail;
+        netgame->christmas = rules.christmas;
         netgame->session().set_display_name(active_display_name());
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
@@ -4959,8 +4984,13 @@ int main(int argc, char** argv) {
         std::printf("spikeout: seat %zu's board kept as this computer's cabinet\n", shared.local + 1);
     };
     auto net_host = [&](bool internet) {
-        new_netgame(net_diy_only);
-        const uint64_t room_build = net_diy_only ? diy_fighter_build : build;
+        const auto& rules = *std::find_if(network_rules.begin(), network_rules.end(), [&](const NetworkRules& choice) {
+            return choice.christmas == net_christmas && choice.mikhail == net_diy_only;
+        });
+        new_netgame(rules);
+        const uint64_t room_build = rules.build;
+        std::printf("net: hosting %s course (build %s)\n",
+                    rules.christmas ? "Christmas" : "Original", tools::hex64(room_build).c_str());
         netgame->host = true;
         netgame->internet = internet;
         const std::string name = player_name(settings);
@@ -4993,30 +5023,33 @@ int main(int argc, char** argv) {
         });
     };
     auto net_join_nearby = [&](const net::GameInfo& game) {
-        new_netgame(game.build == diy_fighter_build);
+        const auto* rules = find_rules(game.build);
+        if (!rules) return;
+        new_netgame(*rules);
         if (netgame->session().join(game, player_name(settings))) netgame->set_status("Joining " + game.name + "...");
         else netgame->fail("Can't join: " + netgame->session().error());
         netgame->ready = true;
     };
     // Watching (a spectator: docs/netplay.md, "Spectators"): as joining, but no seat.
     auto net_watch_nearby = [&](const net::GameInfo& game) {
-        new_netgame(game.build == diy_fighter_build);
+        const auto* rules = find_rules(game.build);
+        if (!rules) return;
+        new_netgame(*rules);
         netgame->spectator = true;
         if (netgame->session().watch(game, player_name(settings))) netgame->set_status("Watching " + game.name + "...");
         else netgame->fail("Can't watch: " + netgame->session().error());
         netgame->ready = true;
     };
-    auto net_by_code = [&](const std::string& code, bool watch, std::optional<bool> listed_diy_rules = std::nullopt) {
-        const bool diy_rules = listed_diy_rules.value_or(false);
-        new_netgame(diy_rules);
-        const uint64_t room_build = diy_rules ? diy_fighter_build : build;
+    auto net_by_code = [&](const std::string& code, bool watch, const NetworkRules* listed = nullptr) {
+        const auto& rules = listed ? *listed : network_rules.front();
+        new_netgame(rules);
         netgame->internet = true;
         netgame->spectator = watch;
         netgame->code = code;
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, code, watch, name = player_name(settings), room_build, diy_fighter_build,
-                                 listed_diy_rules, lobby_url] {
+        g->worker = std::thread([g, code, watch, name = player_name(settings), room_build = rules.build,
+                                 listed, &network_rules, lobby_url] {
             const auto welcome = tools::lobby_hello(g->lobby, room_build, name, lobby_url);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string());
@@ -5025,26 +5058,30 @@ int main(int argc, char** argv) {
             std::string error;
             bool other_build = false;
             auto join = [&](uint64_t id) {
+                other_build = false;
                 return tools::lobby_join(g->lobby, g->session(), id, code, name, error, watch, 0,
                                          net::Session::JoinMode::any, {}, &other_build);
             };
             bool joined = join(room_build);
-            if (!joined && other_build && !listed_diy_rules.has_value()) {
-                // Room codes are shared across build IDs. The existing lobby
-                // accepts a new hello on this connection before the retry.
-                net::Json hello = net::Json::object();
-                hello.set("t", "hello"), hello.set("build", tools::hex64(diy_fighter_build));
-                hello.set("name", name), hello.set("version", net::kVersion);
-                g->lobby.send(hello);
-                const auto retry = g->lobby.wait_for("welcome", 10000);
-                if (!retry || (*retry)["t"].as_string() != "welcome" ||
-                    !g->session().set_build_before_join(diy_fighter_build))
-                    return g->fail("Couldn't check the room's DIY Game Lab fighter rules.");
-                g->mikhail = true;
-                joined = join(diy_fighter_build);
+            if (!listed) {
+                // A code can belong to any of this client's supported builds.
+                for (std::size_t i = 1; !joined && other_build && i < network_rules.size(); ++i) {
+                    const auto& candidate = network_rules[i];
+                    net::Json hello = net::Json::object();
+                    hello.set("t", "hello"), hello.set("build", tools::hex64(candidate.build));
+                    hello.set("name", name), hello.set("version", net::kVersion);
+                    g->lobby.send(hello);
+                    const auto retry = g->lobby.wait_for("welcome", 10000);
+                    if (!retry || (*retry)["t"].as_string() != "welcome" ||
+                        !g->session().set_build_before_join(candidate.build))
+                        return g->fail("Couldn't check the room's game rules.");
+                    g->mikhail = candidate.mikhail;
+                    g->christmas = candidate.christmas;
+                    joined = join(candidate.build);
+                }
             }
             if (!joined) {
-                if (other_build) error += ". " + std::string(net::kDiyRulesUpdate);
+                if (other_build) error += ". This room requires a compatible game build and ROM set.";
                 return g->fail(std::string(watch ? "Can't watch " : "Can't join ") + code + ": " + error);
             }
             g->set_status(std::string(watch ? "Watching " : "Joining ") + code + "...");
@@ -5115,7 +5152,7 @@ int main(int argc, char** argv) {
         if (!real_netboard) extra.insert(extra.end(), {"--netboard", "sim"});
         if (old_link) extra.push_back("--net-old-link");
 #ifdef SPIKEOUT_TEST_COURSE
-        if (shared.test_course) extra.push_back("--test-course");
+        if (netgame->christmas) extra.push_back("--test-course");
 #endif
         if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
         if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
@@ -5195,6 +5232,10 @@ int main(int argc, char** argv) {
         reset_game([&] {
             shared.netplay = netgame->play.get();
             shared.room_mikhail = netgame->mikhail;
+#ifdef SPIKEOUT_TEST_COURSE
+            shared.test_course = netgame->christmas;
+            shared.saves_dir = data_folder + (shared.test_course ? "test-course-saves/" : "saves/");
+#endif
             // (tests: SPIKEOUT_TEST_HOLD_INPUTS=N, this machine's inputs sent N frames' time late, as gamerun
             // --net-hold-inputs: the others go on on guesses meanwhile, with rollback)
             if (const char* hold = std::getenv("SPIKEOUT_TEST_HOLD_INPUTS"))
@@ -5352,6 +5393,10 @@ int main(int argc, char** argv) {
                 shared.spectating = false, shared.watched = 0;
                 shared.netplay = nullptr;
                 shared.inputs = nullptr;
+#ifdef SPIKEOUT_TEST_COURSE
+                shared.test_course = test_course;
+                shared.saves_dir = data_folder + (test_course ? "test-course-saves/" : "saves/");
+#endif
                 shared.catching_up = false; // (left before catching up: paced again)
                 boards = own_boards;
                 shared.boards = boards;
@@ -7110,8 +7155,10 @@ int main(int argc, char** argv) {
                    (playing ? ", " + playing_text(stage, area) + ")" : ")");
         };
         for (const net::GameInfo& g : nearby_games) {
-            const std::string text = label(g.name, g.taken, g.seats, "nearby", g.started, g.stage, g.area, g.difficulty);
-            if (g.build != build && g.build != diy_fighter_build) {
+            const auto* rules = find_rules(g.build);
+            const std::string name = rules && rules->christmas ? g.name + " · Christmas course" : g.name;
+            const std::string text = label(name, g.taken, g.seats, "nearby", g.started, g.stage, g.area, g.difficulty);
+            if (!rules) {
                 p.items.push_back({text, g.voice_only ? net::kDiyRulesUpdate : "Another version or ROM set: players need compatible builds and ROMs.", [] { return std::string(); }, {}, {}, true});
             } else {
                 ui::MenuItem it{text, g.taken >= g.seats ? "Full: watch it." : g.started ? kInProgress : "Join or watch this game (on this network).",
@@ -7120,7 +7167,7 @@ int main(int argc, char** argv) {
                                                 [&, g] { net_join_nearby(g), to_room(); },
                                                 [&, g] { net_watch_nearby(g), to_room(); });
                                 }};
-                if(!g.diy_version.empty())it.detail="DIY Game Lab "+g.diy_version+(g.build == diy_fighter_build ? " · DIY Game Lab only" : " · All compatible versions");
+                if(!g.diy_version.empty())it.detail="DIY Game Lab "+g.diy_version+(rules->mikhail ? " · DIY Game Lab only" : rules->christmas ? "" : " · All compatible versions");
                 for(const auto& player:g.roster)it.detail+=(it.detail.empty()?"":"  ·  ")+player.name+(player.diy_version.empty()?"":" (DIY "+player.diy_version+")");
                 it.watchers = g.watchers; // (an eye and the count)
                 p.items.push_back(std::move(it));
@@ -7134,19 +7181,21 @@ int main(int argc, char** argv) {
                 auto& room = internet_rooms[i];
                 if (!room.browser) {
                     room.browser = std::make_unique<net::LobbyClient>();
-                    room.browser->connect(tools::hex64(i ? diy_fighter_build : build), player_name(settings), lobby_url);
+                    room.browser->connect(tools::hex64(network_rules[i].build), player_name(settings), lobby_url);
                 }
                 if (!join_refreshing) room.browser->send(list);
             }
             if (!join_refreshing)
                 for (auto& room : internet_rooms) take_internet_room_page(room, 3000);
-            internet_total = std::max(internet_rooms[0].total, internet_rooms[1].total);
+            internet_total = 0;
+            for (const auto& room : internet_rooms) internet_total = std::max(internet_total, room.total);
             for (std::size_t i = 0; i < internet_rooms.size(); ++i) {
                 const auto& room = internet_rooms[i];
                 if (room.browser->failed()) lobby_note = "No internet lobby: " + room.browser->error();
-                const bool diy_rules = i != 0;
+                const auto* rules = &network_rules[i];
                 for (const net::Json& g : room.games) {
-                    const std::string name = g["name"].as_string();
+                    std::string name = g["name"].as_string();
+                    if (rules->christmas) name += " · Christmas course";
                     const std::string session = g["session"].as_string(); // (hex; none from an older lobby)
                     if (!session.empty() && std::any_of(nearby_games.begin(), nearby_games.end(), [&](const net::GameInfo& n) {
                             return tools::hex64(n.session) == session;
@@ -7162,14 +7211,14 @@ int main(int argc, char** argv) {
                                           static_cast<int>(g["area"].as_number(0)), static_cast<int>(g["difficulty"].as_number(0))),
                                     std::string(taken >= seats ? "Full: watch it." : playing ? kInProgress : "Join or watch this game (through the internet).") +
                                         " The speed (~) is an estimate, from how far away its host is; the real one shows in the game.",
-                                    {}, {}, [&, code, name, taken, seats, watchers, diy_rules] {
+                                    {}, {}, [&, code, name, taken, seats, watchers, rules] {
                                         game_choice(name, taken < seats, watchers < static_cast<int>(net::kMaxWatchers),
-                                                    [&, code, diy_rules] { net_by_code(code, false, diy_rules), to_room(); },
-                                                    [&, code, diy_rules] { net_by_code(code, true, diy_rules), to_room(); });
+                                                    [&, code, rules] { net_by_code(code, false, rules), to_room(); },
+                                                    [&, code, rules] { net_by_code(code, true, rules), to_room(); });
                                     }};
                     // Only use metadata actually returned by the author's lobby; absence remains unknown.
                     const std::string diy_version=g["diyVersion"].as_string();
-                    if(!diy_version.empty())it.detail="DIY Game Lab "+diy_version+(diy_rules ? " · DIY Game Lab only" : "");
+                    if(!diy_version.empty())it.detail="DIY Game Lab "+diy_version+(rules->mikhail ? " · DIY Game Lab only" : "");
                     for(const auto& player:g["roster"].items()){
                         const std::string player_name=player["name"].as_string(),version=player["diyVersion"].as_string();
                         if(!player_name.empty())it.detail+=(it.detail.empty()?"":"  ·  ")+player_name+(version.empty()?"":" (DIY "+version+")");
@@ -7182,7 +7231,8 @@ int main(int argc, char** argv) {
             }
         }
         if (p.items.empty()) p.items.push_back({"No games found yet", "", {}, {}, {}, true});
-        const int internet_others = std::max(0, internet_rooms[0].other_builds - internet_rooms[1].total);
+        int internet_others = internet_rooms.front().other_builds;
+        for (std::size_t i = 1; i < internet_rooms.size(); ++i) internet_others -= internet_rooms[i].total;
         if (internet_others > 0) {
             // Games the lobby has on other versions: not listed, but said, so a player whose friends updated knows why.
             std::string help = "Their players have another version of the game (this is " + std::string(net::kVersion) +
@@ -7231,6 +7281,9 @@ int main(int argc, char** argv) {
                 [&diy_only](int) { diy_only = !diy_only; }};
     };
     auto host_page = [&] {
+#ifdef SPIKEOUT_TEST_COURSE
+        net_christmas = cli_christmas_room;
+#endif
         ui::MenuPage p{"Host a game", "", {}};
         p.items.push_back({"Players", "How many cabinets your game has (one for each player).",
                            [&] { return std::to_string(net_seats); },
@@ -7244,6 +7297,11 @@ int main(int argc, char** argv) {
                                                                                                        : "Internet (private)");
                                },
                                [&](int d) { net_where = (net_where + d + 3) % 3; }});
+#ifdef SPIKEOUT_TEST_COURSE
+        p.items.push_back({"Course", "Christmas course requires players with matching Christmas course data.",
+                           [&] { return std::string(net_christmas ? "Christmas course" : "Original"); },
+                           [&](int) { net_christmas = !net_christmas; }});
+#endif
         p.items.push_back(who_can_join(net_diy_only,
             "DIY Game Lab only enables extra fighters and requires matching fighter rules."));
         p.items.push_back({"Start hosting", "Offer the game; it starts when you choose (players can also join it later).", {}, {},
