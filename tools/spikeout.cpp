@@ -7025,6 +7025,10 @@ int main(int argc, char** argv) {
         return p;
     };
 
+    const auto can_remove_network_player = [&] {
+        return netgame && netgame->session().hosting() &&
+               (!netgame->running || netgame->session().authority_here());
+    };
     auto lobby_page = [&] {
         ui::MenuPage p{"Network game", "", {}};
         p.items.push_back({"Status", "", [&] { return netgame ? netgame->get_status() : std::string("Left"); }, {}, {}, true});
@@ -7066,11 +7070,13 @@ int main(int argc, char** argv) {
                                },
                                {}, {}, true});
         const bool started = netgame && netgame->running;
-        if (netgame && netgame->session().hosting() && (!started || netgame->session().authority_here())) {
+        // An internet host opens this page before its worker starts the session.
+        // Show the row from the host intent and check authority live when used.
+        if ((!started && netgame && netgame->host) || can_remove_network_player()) {
             p.items.push_back({"Remove player", "Sign in under Player Account to remove a player or Bot. Other players stay in the game.",
-                               [&] { return player_signed_in() ? "": "Sign in required"; }, {},
-                               [&] { if (require_player_sign_in()) menu.push(network_remove_page()); }});
-            p.items.back().disabled_when = [&] { return !player_signed_in(); };
+                               [&] { return can_remove_network_player() ? player_signed_in() ? "" : "Sign in required" : "Room not ready"; }, {},
+                               [&] { if (can_remove_network_player() && require_player_sign_in()) menu.push(network_remove_page()); }});
+            p.items.back().disabled_when = [&] { return !can_remove_network_player() || !player_signed_in(); };
         }
         if (netgame && netgame->host && !started) // (once it has started, nothing to start)
             p.items.push_back({"Start game",
