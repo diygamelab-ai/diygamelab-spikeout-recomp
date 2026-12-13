@@ -4290,12 +4290,19 @@ int main(int argc, char** argv) {
         shared.live.clear_room_voice();
         if (drain_damage_on_stop) drain_damage_on_stop();
     };
-    // The boards' EEPROM and backup RAM from the last run (not for test runs).
-    shared.saves_dir = data_folder + "saves/", shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
+    // Select and prepare the save directory before starting boards that may write to it.
+    const auto set_saves_dir = [&](bool christmas) {
+        shared.saves_dir = data_folder + (christmas ? "test-course-saves/" : "saves/");
+        if (!SDL_CreateDirectory(shared.saves_dir.c_str()))
+            std::fprintf(stderr, "spikeout: can't create save directory %s: %s\n",
+                         shared.saves_dir.c_str(), SDL_GetError());
+    };
 #ifdef SPIKEOUT_TEST_COURSE
-    if (shared.test_course) shared.saves_dir = data_folder + "test-course-saves/";
+    set_saves_dir(shared.test_course);
+#else
+    set_saves_dir(false);
 #endif
-    SDL_CreateDirectory(shared.saves_dir.c_str());
+    shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
     SDL_CreateDirectory(shared.shots_dir.c_str());
     // F10's last save: the newest spikeout-<frame>.state saved before (issue 27: after a restart it said none yet, the
     // files still there), unless --load-state named one; not the undo file nor a network game's (F10 doesn't load
@@ -5234,7 +5241,7 @@ int main(int argc, char** argv) {
             shared.room_mikhail = netgame->mikhail;
 #ifdef SPIKEOUT_TEST_COURSE
             shared.test_course = netgame->christmas;
-            shared.saves_dir = data_folder + (shared.test_course ? "test-course-saves/" : "saves/");
+            set_saves_dir(shared.test_course);
 #endif
             // (tests: SPIKEOUT_TEST_HOLD_INPUTS=N, this machine's inputs sent N frames' time late, as gamerun
             // --net-hold-inputs: the others go on on guesses meanwhile, with rollback)
@@ -5395,7 +5402,7 @@ int main(int argc, char** argv) {
                 shared.inputs = nullptr;
 #ifdef SPIKEOUT_TEST_COURSE
                 shared.test_course = test_course;
-                shared.saves_dir = data_folder + (test_course ? "test-course-saves/" : "saves/");
+                set_saves_dir(test_course);
 #endif
                 shared.catching_up = false; // (left before catching up: paced again)
                 boards = own_boards;
