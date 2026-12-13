@@ -6,13 +6,13 @@
 
 ## 繁體中文
 
-DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。現行版本是 [DIY Game Lab v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43)，以[原作者 v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1) 為基礎。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
+DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。現行版本是 [DIY Game Lab v0.2.52](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.52)，以[原作者 v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1) 為基礎。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
 
-<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.43 暫停選單，包括 Network play、Player account、Friends、Sound、Controls 和 Bot settings" width="440">
+<img src="docs/images/diy-menu-0.2.52/pause-menu.jpg" alt="0.2.52 暫停選單，顯示 Decorations、Live stream 和 Live settings" width="440">
 
 ### 1. 下載、安裝與便攜模式
 
-1. 在 [DIY Game Lab 發行頁面](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases) 選擇已發佈的 Mac（Apple 晶片）或 Windows x64 ZIP。也可以按文末的指引從原始碼建置。
+1. 在 [DIY Game Lab 發行頁面](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases) 選擇已發佈的 Mac（Apple 晶片，macOS 26.0 或以上）或 Windows 10／11 x64 ZIP。也可以按文末的指引從原始碼建置。
 2. 解壓縮整個 ZIP。Mac 開啟 `Spikeout Local Multiplayer.app`，Windows 開啟 `spikeout.exe`。首次啟動時選擇自行準備的 `spikeofe.zip` ROM。
 3. Windows 可以將整個解壓縮目錄複製到另一臺電腦。預設使用當前 Windows 帳戶的 AppData 保存玩家資料。如果希望設定、存檔和快取隨程式目錄一起移動，請在程式旁新建一個空白的 `portable.txt`，然後啟動。已有的 AppData 資料不會自動遷移。
 
@@ -34,21 +34,24 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 <img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link 畫面，提供 Host a room 與 Join by code" width="440">
 
-普通遊戲連接無需 DIY Game Lab 帳戶。Network Play 使用遊戲協定 16，加入前請確認雙方的遊戲版本相容。
+預設的 **Original** 普通房無需 DIY Game Lab 帳戶，沿用協定 16，可與原作者 v0.2.1 互相開房、加入及開局。
 
 | 設定 | 用途 |
 | --- | --- |
 | **Players** | 設定房間座位數，範圍為 2 至 4。真人與電腦隊友共用這些座位。 |
 | **Where** | **This network** 在區域網路內發現房間。**Internet (listed)** 將房間列在線上大廳。**Internet (private)** 透過房間代碼邀請玩家。 |
-| **Who can join** | 預設的 **All compatible versions** 允許相容版本加入。**Voice-capable versions** 只允許支援當前模式語音功能的版本加入。此設定只檢查客戶端是否支援語音。 |
+| **Course** | **Original** 使用原版路線。選擇 **Christmas course** 後，房間只接受支援相同聖誕地圖的版本。 |
+| **Who can join** | 預設的 **All compatible versions** 允許相容版本加入。**DIY Game Lab only** 要求相同角色規則，並開放在房內使用 Mikhail。 |
 | **Network play → Player name** | 設定與原作者版相容的對局暱稱。好友申請使用註冊時設定的帳戶名稱。 |
 | **Network play → Display name (optional)** | 登入 Player Account 後，可另設中文、日文、法文等對局顯示名，適用於 Network Play 和 Arcade Link。使用 DIY Game Lab 版的訪客也能看到其他玩家的多語言顯示名。原作者版會顯示 **Player name**。留空時使用 **Player name**。 |
 
-<img src="docs/images/diy-menu/network-play.jpg" alt="0.2.43 Network play 選單分開顯示 Player name 和 Display name (optional)" width="520">
+<img src="docs/images/diy-menu-0.2.52/network-play.jpg" alt="0.2.52 Network play 選單分開顯示 Player name 和 Display name (optional)" width="520">
 
 #### 房主管理
 
-登入 Player Account 的房主可透過 **Your room → Remove player** 移除真人或 Bot。Network Play 可在局中操作，其他玩家可繼續。移除 Bot 後可在 **Bot settings → Open Bot** 開新 Bot，接手同一機位、原有角色和對局狀態。Arcade Link 支援開局前移除。
+Network Play 房主首次打開房間頁即會看到 **Remove player**。登入 **Player Account** 後，等其他真人或 Bot 入座，再選擇要移除的對象。開局後可透過 **Your room → Remove player** 操作，其餘玩家可繼續。同版本房可由新玩家中途補位。有舊版玩家同房時，沿用原有席位接管流程。Arcade Link 支援開局前移除。
+
+<img src="docs/images/diy-menu-0.2.52/remove-player.jpg" alt="Network Play 房主首次打開等候室時已看到 Remove player" width="640">
 
 ### 4. 電腦隊友（Bot）
 
@@ -121,16 +124,37 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 | **Sound → Sound effects / Music** | 分別調整音效或音樂，最高 200%。隊伍語音使用獨立的 **Voice volume**。 |
 | **DIY Game Lab 標誌與版本** | 應用圖示隨發行包提供。遊戲自動顯示當前版本，無需手動開啟。 |
 
-### 8. 友軍傷害紀錄與 YouTube 直播
+### 8. 友軍傷害紀錄與直播
 
 - 登入後在暫停選單選擇 **Friendly fire**，可查看本機記錄的友軍命中和擊倒，並按玩家查看最近對局。
-- 登入後在 **Live settings** 設定 YouTube 直播、解像度及自訂直播素材。設定完成後用 **Live stream** 開始。多視窗直播控制支援獨立玩家視窗與房間畫面。
-- 右邊玩家 HUD 可完整顯示最多 32 字元的帳戶標籤。角色頭像下方改善了長名及多語言名稱的顯示，咪高峰與語音提示移到 **SUPER ATTACK** 旁。
-- 此版本修正 Network Play 選單的滑鼠和觸控選取，為 **Your room** 補回 **Back**，並在重新準備遊戲時沿用已選 ROM。亦整合了原作者 v0.2.1 的寬螢幕雷達、Arcade Link 離房與按鈕標籤修正，以及單板模式加入和連線報告改善。
+- Mac 與 Windows 發行包均附 FFmpeg。登入 **Player Account** 後，在 **Live settings** 填寫 **Stream URL**、**Stream key** 和 **Watching link**，再用 **Live stream** 從主選單開播。進房、選角、對戰和回到選單都可沿用同一場直播。
+- 直播期間可調整版面、搖桿、插畫和獨立混音。背景音樂可用原版、關閉或選擇本機 MP3／WAV。房間語音和自己的麥克風可各自開關，預設關閉。解像度、推流地址、金鑰和觀看連結的改動在下次開播生效。
 
-### 9. 在遊戲內更新
+<img src="docs/images/diy-menu-0.2.52/live-stream.jpg" alt="主選單開啟 Live stream 後，遊戲列出開播前要完成的項目" width="640">
 
-1. 如果舊版本不支援 DIY Game Lab 遊戲內更新，請手動下載並解壓 [v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43)。
+### 9. Mikhail、聖誕帽與聖誕地圖
+
+- **Mikhail** 支援選角、Continue、收劍／拔劍、四種玩家配色及 Bot。登入 **Player Account** 後，在選角畫面將游標移過原有角色格的外側，即可翻到 Mikhail 那一頁。加入 Mikhail Bot 也要登入。連線時由房主在 **Who can join** 選擇 **DIY Game Lab only**。
+- **聖誕帽** 預設開啟。可在 **Decorations → Christmas Decorations** 切換。設定在每部裝置獨立保存，無需登入。
+- **聖誕地圖** 新增兩個區域。單人遊戲可在原版 Area 3 攻擊背後欄杆一次進入。連線遊戲先在 **Network play → Host a game → Course** 選擇 **Christmas course**，玩家要使用支援相同地圖的版本。普通房和聖誕房的重播分開存放在 `saves/` 和 `test-course-saves/`。
+
+<img src="docs/images/diy-menu-0.2.52/mikhail.jpg" alt="可玩角色 Mikhail 戴上聖誕帽" width="640">
+
+<img src="docs/images/diy-menu-0.2.52/decorations.jpg" alt="Decorations 選單中的 Christmas Decorations 開關" width="480">
+
+<img src="docs/images/diy-menu-0.2.52/course-setting.jpg" alt="Host a game 畫面選擇 Christmas course" width="480">
+
+<img src="docs/images/diy-menu-0.2.52/christmas-course.jpg" alt="角色進入聖誕地圖，在聖誕裝飾旁作戰" width="640">
+
+### 10. 回報問題
+
+開啟 **Game → Report a problem**，選擇 **What happened** 填寫問題。用 **Log in to GitHub** 登入 GitHub 帳戶後，選擇 **Send to GitHub**。報告會公開在 DIY Game Lab 的 GitHub Issues，文字 log 會放在留言。也可直接選 **Save as a zip**，把完整診斷檔案存到本機，無需登入。 [DIY Game Lab 問題回報頁](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/issues)
+
+<img src="docs/images/diy-menu-0.2.52/report.jpg" alt="Report a problem 選單，列出 GitHub 登入、傳送及本機 ZIP 選項" width="640">
+
+### 11. 在遊戲內更新
+
+1. 如果舊版本不支援 DIY Game Lab 遊戲內更新，請手動下載並解壓 [v0.2.52](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.52)。
 2. 在 **Game → Check for updates** 開啟啟動時檢查。當有新版本時，暫停選單會顯示 **Version … is out**。
 3. 離開連線房間後，選擇 **Install now**。下載和驗證完成後，選擇 **Restart as version …**。如果需要回到上一版，開啟 **Game → Go back to version …**。
 
@@ -140,13 +164,13 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 ## English
 
-DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). The current [DIY Game Lab v0.2.43 release](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43) is based on [upstream v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
+DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). The current [DIY Game Lab v0.2.52 release](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.52) is based on [upstream v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
 
-<img src="docs/images/diy-menu/pause-menu.jpg" alt="0.2.43 pause menu showing Network play, Player account, Friends, Sound, Controls and Bot settings" width="440">
+<img src="docs/images/diy-menu-0.2.52/pause-menu.jpg" alt="0.2.52 pause menu showing Decorations, Live stream and Live settings" width="440">
 
 ### 1. Download, installation and portable mode
 
-1. Choose a published Mac (Apple silicon) or Windows x64 ZIP from the [DIY Game Lab Releases page](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases). You can also build from source using the guides at the end of this page.
+1. Choose a published Mac (Apple silicon, macOS 26.0 or later) or Windows 10/11 x64 ZIP from the [DIY Game Lab Releases page](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases). You can also build from source using the guides at the end of this page.
 2. Extract the entire ZIP. Open `Spikeout Local Multiplayer.app` on Mac or `spikeout.exe` on Windows. Select your own `spikeofe.zip` ROM on first launch.
 3. On Windows, you can copy the entire extracted folder to another PC. Player data uses the current Windows account's AppData by default. To keep settings, saves and caches with the program, create an empty `portable.txt` beside the executable before launching. Existing AppData files are not moved automatically.
 
@@ -168,21 +192,24 @@ DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / 
 
 <img src="docs/images/diy-menu/arcade-link.jpg" alt="Arcade link menu with Host a room and Join by code" width="440">
 
-Ordinary game connections work without a DIY Game Lab account. Network Play uses game protocol 16. Check that both builds are compatible before joining.
+The default **Original** rooms use protocol 16 and let DIY Game Lab v0.2.52 and upstream v0.2.1 host, join and start games together. A DIY Game Lab account is optional for ordinary play.
 
 | Setting | Purpose |
 | --- | --- |
 | **Players** | Sets the room size from 2 to 4. Human players and Bots share these seats. |
 | **Where** | **This network** advertises the room on the LAN. **Internet (listed)** lists it in the online lobby. **Internet (private)** lets you share the room code with invited players. |
-| **Who can join** | **All compatible versions**, the default, allows compatible builds to join. **Voice-capable versions** requires voice support for the current mode. This setting checks only the client's voice capability. |
+| **Course** | **Original** uses the arcade route. **Christmas course** requires clients with matching Christmas map data. |
+| **Who can join** | **All compatible versions**, the default, allows compatible builds to join. **DIY Game Lab only** requires matching fighter rules and enables Mikhail in that room. |
 | **Network play → Player name** | Sets your match nickname for compatibility with the upstream build. Friend requests use the account name chosen at registration. |
 | **Network play → Display name (optional)** | Sign in to set a separate display name in Chinese, Japanese, French or other languages for Network Play and Arcade Link. Guests using the DIY Game Lab build can see other players’ multilingual names. Upstream builds display **Player name**. An empty display name also uses **Player name**. |
 
-<img src="docs/images/diy-menu/network-play.jpg" alt="0.2.43 Network play menu with separate Player name and optional Display name settings" width="520">
+<img src="docs/images/diy-menu-0.2.52/network-play.jpg" alt="0.2.52 Network play menu with separate Player name and optional Display name settings" width="520">
 
 #### Host controls
 
-Signed-in hosts can remove people or Bots under **Your room → Remove player**. In Network Play, hosts can do this mid-match while the remaining players continue. After removing a Bot, use **Bot settings → Open Bot** to let a replacement take over the same cabinet, fighter and match state. In Arcade Link, remove players or Bots before starting.
+A Network Play host sees **Remove player** when first opening the waiting room. Sign in to **Player Account**, wait for a player or Bot to take a seat, then select whom to remove. During a match, open **Your room → Remove player**. The remaining players can continue. A new player can take the freed seat in same-version rooms. Rooms with older clients use the original seat takeover flow. Arcade Link supports removal before the game starts.
+
+<img src="docs/images/diy-menu-0.2.52/remove-player.jpg" alt="Remove player visible on the host’s first Network Play waiting-room screen" width="640">
 
 ### 4. Bot teammates
 
@@ -255,16 +282,37 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 | **Sound → Sound effects / Music** | Adjusts effects or music separately, up to 200%. Team voice has its own **Voice volume** setting. |
 | **DIY Game Lab logo and version** | The app icon comes with the release package. The game shows its current version automatically. |
 
-### 8. Friendly-fire history and YouTube streaming
+### 8. Friendly-fire history and streaming
 
 - After signing in, open **Friendly fire** in the pause menu to view locally recorded friendly hits and knockouts, including recent match results by player.
-- After signing in, use **Live settings** to configure YouTube streaming, resolution and custom broadcast artwork. Start the broadcast with **Live stream**. The multi-window controls support independent player windows and room views.
-- The right-side HUD shows full account labels of up to 32 characters. The name below the fighter portrait fits long and multilingual names more comfortably. The microphone and voice status sit beside **SUPER ATTACK**.
-- This release fixes mouse and touch selection in Network Play, restores **Back** in **Your room**, and reuses the selected ROM when preparing the game again. It also includes upstream v0.2.1 fixes for the widescreen radar, Arcade Link room departures and button labels, one-board joining and connection reports.
+- Both Windows and Mac packages include FFmpeg. Sign in to **Player Account**, then enter a **Stream URL**, **Stream key** and **Watching link** under **Live settings**. Use **Live stream** to start from the main menu. The same stream can continue through room menus, character select and matches.
+- While live, change the layout, joystick, artwork and independent audio mix. Choose original music, silence or a local MP3/WAV track. Room voice and your microphone have separate switches, both off by default. Changes to the resolution, stream URL, key and watching link apply the next time you start a stream.
 
-### 9. In-game updates
+<img src="docs/images/diy-menu-0.2.52/live-stream.jpg" alt="Live stream opened from the main menu, showing what is needed to start" width="640">
 
-1. If your older build cannot install DIY Game Lab updates, download and extract [v0.2.43](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.43) manually.
+### 9. Mikhail, Santa hats and the Christmas course
+
+- **Mikhail** supports character selection, Continue, drawing and sheathing his sword, four player colours and Bots. Sign in to **Player Account**, then move past the outside edge of the character grid to reach Mikhail. Adding a Mikhail Bot also requires signing in. For online play, the host selects **DIY Game Lab only** under **Who can join**.
+- **Santa hats** are on by default. Toggle them under **Decorations → Christmas Decorations**. Each device remembers its own setting and no account is needed.
+- **Christmas course** adds two areas. In solo play, hit the back railing once in the original Area 3 to enter. For Network Play, select **Christmas course** under **Host a game → Course**. Players need a build with matching course data. Original and Christmas room replays go to `saves/` and `test-course-saves/`, respectively.
+
+<img src="docs/images/diy-menu-0.2.52/mikhail.jpg" alt="Playable Mikhail wearing a Santa hat" width="640">
+
+<img src="docs/images/diy-menu-0.2.52/decorations.jpg" alt="Christmas Decorations switch in the Decorations menu" width="480">
+
+<img src="docs/images/diy-menu-0.2.52/course-setting.jpg" alt="Host a game menu with Christmas course selected" width="480">
+
+<img src="docs/images/diy-menu-0.2.52/christmas-course.jpg" alt="A fighter in combat among the decorations in the Christmas course" width="640">
+
+### 10. Reporting a problem
+
+Open **Game → Report a problem** and fill in **What happened**. Use **Log in to GitHub**, then choose **Send to GitHub**. Your report is published on DIY Game Lab's GitHub Issues, with text logs in the comments. Choose **Save as a zip** to keep the full diagnostics locally without signing in. [DIY Game Lab GitHub Issues](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/issues)
+
+<img src="docs/images/diy-menu-0.2.52/report.jpg" alt="Report a problem menu with GitHub sign-in, submission and local ZIP options" width="640">
+
+### 11. In-game updates
+
+1. If your older build cannot install DIY Game Lab updates, download and extract [v0.2.52](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases/tag/v0.2.52) manually.
 2. Turn on **Game → Check for updates** to check at startup. When an update is available, the pause menu shows **Version … is out**.
 3. Leave any online room before selecting **Install now**. After the download and verification finish, choose **Restart as version …**. To return to the previous version, open **Game → Go back to version …**.
 
