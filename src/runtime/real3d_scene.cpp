@@ -299,10 +299,78 @@ void Real3dSceneBuilder::build(const Real3d& mem, Real3dScene& scene) {
                     model.polygon_count = static_cast<uint32_t>(scene.polygons.size()) - model.first_polygon;
                     scene.models.push_back(model);
                 }
+#ifdef SPIKEOUT_TEST_COURSE
+                if (test_room_ && scene.viewports[v].priority == 3 &&
+                    scene.viewport_info[v].addr == 0x800000)
+                    draw_test_radar(v);
+#endif
             }
 }
 
 #ifdef SPIKEOUT_TEST_COURSE
+void Real3dSceneBuilder::draw_test_radar(size_t viewport) {
+    const auto& vp = scene_->viewports[viewport];
+    // Start changes the radar to a small viewport inside the yellow frame.
+    // Its normal full-screen viewport carries the floating, unframed map.
+    if (vp.width < 495 || vp.height < 383 || test_room_->radar_open) return;
+    const auto& room = *test_room_;
+    if (!(room.right > room.left && room.far > room.near)) return;
+    constexpr float width = 116, height = 100;
+    const float scale = std::min(width / (room.right - room.left), height / (room.far - room.near));
+    const float map_w = (room.right - room.left) * scale, map_h = (room.far - room.near) * scale;
+    const float x0 = 320 + (width - map_w) * 0.5f + hud_by_;
+    const float y0 = 270 + (height - map_h) * 0.5f;
+    const auto point = [&](float x, float z) {
+        return std::pair{x0 + (x - room.left) * scale, y0 + (room.far - z) * scale};
+    };
+    const auto rect = [&](float x1, float y1, float x2, float y2,
+                          std::array<float, 3> rgb, float alpha, float distance) {
+        if (x2 <= x1 || y2 <= y1) return;
+        const auto vertex = [&](float x, float y) {
+            return Real3dScene::Vertex{(vp.left + (x - vp.x) / vp.width * (vp.right - vp.left)) * distance,
+                                       (vp.top - (y - vp.y) / vp.height * (vp.top - vp.bottom)) * distance,
+                                       -distance, 0, 0, 0, 0, 0, 0};
+        };
+        Real3dScene::Polygon polygon{};
+        polygon.r = rgb[0]; polygon.g = rgb[1]; polygon.b = rgb[2];
+        polygon.alpha = alpha;
+        polygon.poly_alpha = alpha < 1;
+        polygon.viewport = static_cast<uint16_t>(viewport);
+        polygon.priority = vp.priority;
+        polygon.vertex_count = 4;
+        polygon.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+        scene_->vertices.insert(scene_->vertices.end(),
+                                 {vertex(x1, y2), vertex(x2, y2), vertex(x2, y1), vertex(x1, y1)});
+        scene_->polygons.push_back(polygon);
+    };
+    const std::array<float, 3> floor{0.13f, 0.83f, 0.19f};
+    const std::array<float, 3> wall{0.07f, 0.56f, 0.12f};
+    rect(x0, y0, x0 + map_w, y0 + map_h, floor, 0.37f, 5.0f);
+    if (room.corridor && room.platform.rise > 0) {
+        const auto [edge, deck] = point(room.platform.left, room.platform.far);
+        rect(edge, deck, x0 + map_w, y0 + map_h, wall, 0.52f, 4.9f);
+        if (room.mirror_platform) {
+            const auto [other, ignored] = point(room.left + room.right - room.platform.left, room.platform.far);
+            (void)ignored;
+            rect(x0, deck, other, y0 + map_h, wall, 0.52f, 4.9f);
+        }
+    }
+    rect(x0, y0, x0 + map_w, y0 + 1.5f, wall, 0.66f, 4.8f);
+    rect(x0, y0 + map_h - 1.5f, x0 + map_w, y0 + map_h, wall, 0.66f, 4.8f);
+    rect(x0, y0, x0 + 1.5f, y0 + map_h, wall, 0.66f, 4.8f);
+    rect(x0 + map_w - 1.5f, y0, x0 + map_w, y0 + map_h, wall, 0.66f, 4.8f);
+    const auto [gate_l, gate_y] = point(room.gate_left, room.far);
+    const auto [gate_r, unused] = point(room.gate_right, room.far);
+    (void)unused;
+    rect(gate_l, gate_y, gate_r, gate_y + 2, {1.0f, 0.78f, 0.18f}, 1.0f, 4.6f);
+    for (const auto& mark : room.radar_markers) {
+        const auto [x, y] = point(mark.x, mark.z);
+        rect(x - 2, y - 2, x + 2, y + 2,
+             mark.player ? std::array{0.12f, 0.43f, 1.0f} : std::array{1.0f, 0.12f, 0.10f},
+             1.0f, 4.5f);
+    }
+}
+
 void Real3dSceneBuilder::place_photo_passenger() {
     using Point = std::array<float, 3>;
     const auto& room = *test_room_;
@@ -497,7 +565,9 @@ void Real3dSceneBuilder::draw_test_room(size_t viewport) {
     }
 
     const auto [left, near, right, far, y, gate_left, gate_right, view, corridor, gate_ready, gate_open,
-                photo_transform, platform, decor, mirror_platform, hide_gate_arrow, photo_subject] = room;
+                photo_transform, platform, decor, mirror_platform, hide_gate_arrow, radar_open, photo_subject, radar_markers] = room;
+    (void)radar_markers;
+    (void)radar_open;
     const float top = y + 5.0f;
     // Cap all four stretches at the terrace height. The collision grid
     // still has full-height perimeter walls and owns the operable gate.

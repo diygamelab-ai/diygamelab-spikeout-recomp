@@ -1521,7 +1521,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                                  tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
         model_names.refresh(bus.ram());
 #ifdef SPIKEOUT_TEST_COURSE
-        const auto room = test_course.render_room(bus);
+        const auto room = test_course.render_room(bus, tilegen);
         builder.set_test_room(room);
 #endif
         builder.build(bus.real3d(), gpu_frame.scene);
@@ -1703,7 +1703,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         real3d.set_santa_hats(christmas_decorations,
                              christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
 #ifdef SPIKEOUT_TEST_COURSE
-        real3d.set_test_room(test_course.render_room(bus));
+        real3d.set_test_room(test_course.render_room(bus, tilegen));
         if (!unseen) {
             test_course.clear_photo_banner(tilegen);
         }

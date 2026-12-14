@@ -36,10 +36,11 @@ public:
                        int width, int offset_x = 0,
                        bool composed = false) const;
     bool active() const { return section_ != 0; }
-    std::optional<Real3dSceneBuilder::TestRoom> render_room(Bus& bus) const;
+    std::optional<Real3dSceneBuilder::TestRoom> render_room(Bus& bus, const TilegenRenderer& tilegen) const;
 
 private:
     const TestCourseLayout* layout() const;
+    bool native_map_open(const TilegenRenderer& tilegen) const;
     uint8_t area_id(uint8_t section) const;
     void enter(recomp::Context& context);
     void check_side_gate_hit(recomp::Context& context) const;

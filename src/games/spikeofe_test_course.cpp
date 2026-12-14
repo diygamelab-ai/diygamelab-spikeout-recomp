@@ -363,6 +363,15 @@ void TestCourse::clear_photo_banner(TilegenRenderer& tilegen) const {
     tilegen.clear_top_rows(96, 172);
 }
 
+bool TestCourse::native_map_open(const TilegenRenderer& tilegen) const {
+    const auto top = tilegen.top();
+    const auto border_colour = [](uint32_t p) {
+        return ((p >> 16) & 255u) > 160 && ((p >> 8) & 255u) > 80 && (p & 255u) < 80;
+    };
+    return border_colour(top[230 * TilegenRenderer::kWidth + 343]) &&
+           border_colour(top[377 * TilegenRenderer::kWidth + 400]);
+}
+
 void TestCourse::paint_native_map(Bus& bus, const TilegenRenderer& tilegen, std::span<uint32_t> pixels,
                                   int width, int offset_x, bool composed) const {
     const auto* room = layout();
@@ -372,12 +381,7 @@ void TestCourse::paint_native_map(Bus& bus, const TilegenRenderer& tilegen, std:
     // The arcade draws this yellow frame only while its in-game map is open.
     // Read the finished 2D layer, not the Start input: the frame persists
     // after the button is released and also follows save-state restoration.
-    const auto top = tilegen.top();
-    const auto border_colour = [](uint32_t p) {
-        return ((p >> 16) & 255u) > 160 && ((p >> 8) & 255u) > 80 && (p & 255u) < 80;
-    };
-    if (!border_colour(top[230 * TilegenRenderer::kWidth + 343]) ||
-        !border_colour(top[377 * TilegenRenderer::kWidth + 400])) return;
+    if (!native_map_open(tilegen)) return;
 
     // Keep the arcade's frame and draw the authored Area inside it. The map
     // uses the same world coordinates as collision and the live actors.
@@ -559,7 +563,7 @@ Mat4 TestCourse::photo_view(const TestCourseLayout& room, const Mat4& native_vie
     return view;
 }
 
-std::optional<Real3dSceneBuilder::TestRoom> TestCourse::render_room(Bus& bus) const {
+std::optional<Real3dSceneBuilder::TestRoom> TestCourse::render_room(Bus& bus, const TilegenRenderer& tilegen) const {
     const auto* room = layout();
     if (!room) return std::nullopt;
     // The game writes this world-to-eye matrix after updating its camera.
@@ -571,6 +575,17 @@ std::optional<Real3dSceneBuilder::TestRoom> TestCourse::render_room(Bus& bus) co
     Real3dSceneBuilder::TestRoom scene{room->left, room->near, room->right, room->far, room->floor,
                                       room->gate_left, room->gate_right, view, section_ == kCorridor,
                                       gate_ready_, leaving_, {}, room->platform, room->decor, room->mirror_platform};
+    scene.radar_open = native_map_open(tilegen);
+    const auto radar_marker = [&](uint32_t base, bool player) {
+        if (!bus.read8(base) || !bus.read16(base + 0x3F02)) return;
+        const float x = std::bit_cast<float>(bus.read32(base + 0x10));
+        const float z = std::bit_cast<float>(bus.read32(base + 0x18));
+        if (std::isfinite(x) && std::isfinite(z) && x >= room->left && x <= room->right &&
+            z >= room->near && z <= room->far)
+            scene.radar_markers.push_back({x, z, player});
+    };
+    for (uint32_t i = 0; i < 16; ++i) radar_marker(0x1B0000 + i * 0x4000, false);
+    for (uint32_t i = 0; i < 4; ++i) radar_marker(0x1A0000 + i * 0x4000, true);
     if (section_ == kCorridor && photo_.blend_frames) {
         const Mat4 world = inverse_view(view);
         scene.view = photo_view(*room, view, world);

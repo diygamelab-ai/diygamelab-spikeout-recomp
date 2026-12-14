@@ -2027,7 +2027,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             m.test_course.frame_end(m.bus, frame);
             m.test_course.update_photo_camera(m.bus, frame, m.index);
             m.test_course.clear_photo_banner(m.tilegen);
-            const auto room = m.test_course.render_room(m.bus);
+            const auto room = m.test_course.render_room(m.bus, m.tilegen);
             m.real3d.set_test_room(room);
 #ifdef SPIKEOUT_GPU
             m.builder.set_test_room(room);

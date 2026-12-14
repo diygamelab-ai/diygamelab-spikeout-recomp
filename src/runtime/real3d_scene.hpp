@@ -279,11 +279,14 @@ public:
         Decor decor;
         bool mirror_platform = false;
         bool hide_gate_arrow = false;
+        bool radar_open = false;
         struct PhotoSubject {
             std::array<float, 3> position;
             float weight;
         };
         std::optional<PhotoSubject> photo_subject{};
+        struct RadarMarker { float x, z; bool player; };
+        std::vector<RadarMarker> radar_markers;
     };
     void set_test_room(std::optional<TestRoom> room) { test_room_ = room; }
 #endif
@@ -345,6 +348,7 @@ private:
 #ifdef SPIKEOUT_TEST_COURSE
     void place_photo_passenger();
     void draw_test_room(size_t viewport);
+    void draw_test_radar(size_t viewport);
     std::optional<TestRoom> test_room_;
 #endif
     struct Attribs {
