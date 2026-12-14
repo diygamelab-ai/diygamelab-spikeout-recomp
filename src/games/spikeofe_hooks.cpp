@@ -1158,6 +1158,72 @@ struct FighterOverlay {
         }
     }
 };
+
+// The arcade HUD uses compact block letters with a black pixel edge and a
+// left-to-right pink/red ramp. Keep this independent of the select-screen art.
+std::array<uint8_t, 7> arcade_name_glyph(char ch) {
+    switch (ch) {
+    case 'A': return {14, 17, 17, 31, 17, 17, 17};
+    case 'B': return {30, 17, 17, 30, 17, 17, 30};
+    case 'C': return {14, 17, 16, 16, 16, 17, 14};
+    case 'D': return {30, 17, 17, 17, 17, 17, 30};
+    case 'E': return {31, 16, 16, 30, 16, 16, 31};
+    case 'F': return {31, 16, 16, 30, 16, 16, 16};
+    case 'G': return {14, 17, 16, 23, 17, 17, 14};
+    case 'H': return {17, 17, 17, 31, 17, 17, 17};
+    case 'I': return {31, 4, 4, 4, 4, 4, 31};
+    case 'J': return {7, 2, 2, 2, 18, 18, 12};
+    case 'K': return {17, 18, 20, 24, 20, 18, 17};
+    case 'L': return {16, 16, 16, 16, 16, 16, 31};
+    case 'M': return {17, 27, 21, 21, 17, 17, 17};
+    case 'N': return {17, 25, 21, 19, 17, 17, 17};
+    case 'O': return {14, 17, 17, 17, 17, 17, 14};
+    case 'P': return {30, 17, 17, 30, 16, 16, 16};
+    case 'Q': return {14, 17, 17, 17, 21, 18, 13};
+    case 'R': return {30, 17, 17, 30, 20, 18, 17};
+    case 'S': return {15, 16, 16, 14, 1, 1, 30};
+    case 'T': return {31, 4, 4, 4, 4, 4, 4};
+    case 'U': return {17, 17, 17, 17, 17, 17, 14};
+    case 'V': return {17, 17, 17, 17, 17, 10, 4};
+    case 'W': return {17, 17, 17, 21, 21, 21, 10};
+    case 'X': return {17, 17, 10, 4, 10, 17, 17};
+    case 'Y': return {17, 17, 10, 4, 4, 4, 4};
+    case 'Z': return {31, 1, 2, 4, 8, 16, 31};
+    default: return {};
+    }
+}
+
+TilegenRenderer::NativeArtPatch arcade_name_patch(std::string_view title, int x, int y, int width = 55) {
+    TilegenRenderer::NativeArtPatch patch{x, y, width, 16, {}};
+    patch.pixels.resize(static_cast<size_t>(patch.width) * patch.height);
+    auto& pixels = patch.pixels;
+    const int text_width = static_cast<int>(title.size()) * 7 - 1;
+    for (size_t letter = 0; letter < title.size(); ++letter) {
+        const auto glyph = arcade_name_glyph(title[letter]);
+        for (int dy = 0; dy < 9; ++dy)
+            for (int dx = 0; dx < 6; ++dx)
+                if (glyph[static_cast<size_t>(dy * 7 / 9)] & (16 >> (dx * 5 / 6))) {
+                    const int px = 2 + static_cast<int>(letter) * 7 + dx, py = 2 + dy;
+                    if (px < patch.width - 1 && py < patch.height - 1)
+                        pixels[static_cast<size_t>(py) * patch.width + px] = 1;
+                }
+    }
+    const auto ink = pixels;
+    for (int py = 1; py < patch.height - 1; ++py)
+        for (int px = 1; px < patch.width - 1; ++px) {
+            const size_t at = static_cast<size_t>(py) * patch.width + px;
+            if (ink[at]) {
+                const int shade = std::clamp((px - 2) * 155 / std::max(1, text_width - 1), 0, 155);
+                const uint32_t gb = static_cast<uint32_t>(215 - shade);
+                pixels[at] = 0xFFFF0000u | gb << 8 | gb;
+            } else if (ink[at - patch.width] || ink[at + patch.width] || ink[at - 1] || ink[at + 1] ||
+                       ink[at - patch.width - 1] || ink[at - patch.width + 1] ||
+                       ink[at + patch.width - 1] || ink[at + patch.width + 1]) {
+                pixels[at] = 0xFF080808;
+            }
+        }
+    return patch;
+}
 } // namespace
 
 std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
@@ -1179,27 +1245,7 @@ std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Contex
     const uint32_t seat = (local - kPlayerBase) / kPlayerStride;
     if (!mikhail_seat(c, seat) || !(c.read32(0x104018) & 1) || c.read16(0x10400A) != 0x0709) return {};
 
-    TilegenRenderer::NativeArtPatch name{43, 8, 55, 15, {}};
-    name.pixels.resize(static_cast<size_t>(name.width) * name.height);
-    constexpr int source_w = static_cast<int>(kMikhailNameMask[0].size());
-    constexpr int source_h = static_cast<int>(std::size(kMikhailNameMask));
-    constexpr int text_x = 2, text_y = 3, text_w = 51, text_h = 9;
-    for (int y = 0; y < text_h; ++y)
-        for (int x = 0; x < text_w; ++x) {
-            const int sx = x * source_w / text_w, sy = y * source_h / text_h;
-            const char digit = kMikhailNameMask[sy][sx];
-            const int coverage = digit <= '9' ? digit - '0' : digit - 'a' + 10;
-            if (coverage >= 4) name.pixels[static_cast<size_t>(y + text_y) * name.width + x + text_x] = 0xFFE8E8EC;
-        }
-    // A one-pixel dark edge matches the arcade letters without an opaque panel.
-    const auto glyph = name.pixels;
-    for (int y = 1; y + 1 < name.height; ++y)
-        for (int x = 1; x + 1 < name.width; ++x) {
-            const size_t at = static_cast<size_t>(y) * name.width + x;
-            if (glyph[at]) continue;
-            if (glyph[at - name.width] || glyph[at + name.width] || glyph[at - 1] || glyph[at + 1])
-                name.pixels[at] = 0xFF101018;
-        }
+    auto name = arcade_name_patch("MIKHAIL", 43, 6);
 
     TilegenRenderer::NativeArtPatch face{11, 18, 27, 37, {}};
     face.pixels.assign(static_cast<size_t>(face.width) * face.height, 0xFF16171D);
