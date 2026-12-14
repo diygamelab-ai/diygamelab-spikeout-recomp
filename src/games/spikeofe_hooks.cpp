@@ -37,6 +37,7 @@
 #include "games/spikeofe_hooks.hpp"
 
 #include "games/mikhail_name_mask.hpp"
+#include "games/native_character_art.hpp"
 #include "recomp/context.hpp"
 #include "runtime/real3d_render.hpp"
 #include "runtime/tile_sides.hpp"
@@ -46,6 +47,7 @@
 #include <atomic>
 #include <bit>
 #include <string_view>
+#include <optional>
 #include <cstdlib>
 
 namespace m3::games {
@@ -1159,50 +1161,6 @@ struct FighterOverlay {
     }
 };
 
-// Keep the original HUD glyph and box-filter sampling, with only the glyph
-// itself in the native TileGen layer. TileGen and the screen shader use
-// premultiplied alpha, so its soft edge blends with the game behind it.
-TilegenRenderer::NativeArtPatch native_mikhail_name_patch(uint8_t costume) {
-    constexpr std::array<uint32_t, 4> kInk{0xFFE8E8EC, 0xFFFF9B9B, 0xFF9CD9FF, 0xFFB0ED9B};
-    constexpr int source_w = static_cast<int>(kMikhailNameMask[0].size());
-    constexpr int source_h = static_cast<int>(std::size(kMikhailNameMask));
-    constexpr int text_x = 2, text_y = 3, text_w = 47, text_h = 8;
-    TilegenRenderer::NativeArtPatch patch{43, 8, 55, 15, {}};
-    patch.pixels.resize(static_cast<size_t>(patch.width) * patch.height);
-    std::array<uint8_t, 55 * 15> alpha{};
-    for (int dy = 0; dy < text_h; ++dy) {
-        const int top = dy * source_h / text_h;
-        const int bottom = std::max(top + 1, (dy + 1) * source_h / text_h);
-        for (int dx = 0; dx < text_w; ++dx) {
-            const int left = dx * source_w / text_w;
-            const int right = std::max(left + 1, (dx + 1) * source_w / text_w);
-            int coverage = 0;
-            for (int sy = top; sy < bottom; ++sy)
-                for (int sx = left; sx < right; ++sx) {
-                    const char digit = kMikhailNameMask[sy][sx];
-                    coverage += digit <= '9' ? digit - '0' : digit - 'a' + 10;
-                }
-            const int maximum = 15 * (right - left) * (bottom - top);
-            alpha[static_cast<size_t>(text_y + dy) * patch.width + text_x + dx] =
-                static_cast<uint8_t>((coverage * 255 + maximum / 2) / maximum);
-        }
-    }
-    for (int y = 1; y < patch.height - 1; ++y)
-        for (int x = 1; x < patch.width - 1; ++x) {
-            const size_t at = static_cast<size_t>(y) * patch.width + x;
-            const uint32_t a = alpha[at];
-            if (a) {
-                uint32_t pixel = a << 24;
-                for (int channel = 0; channel < 24; channel += 8)
-                    pixel |= (((kInk[costume] >> channel) & 255u) * a / 255u) << channel;
-                patch.pixels[at] = pixel;
-            } else if (alpha[at - patch.width] > 70 || alpha[at + patch.width] > 70 ||
-                       alpha[at - 1] > 70 || alpha[at + 1] > 70) {
-                patch.pixels[at] = 0xB8000000u; // a narrow shadow, without a rectangular backing
-            }
-        }
-    return patch;
-}
 } // namespace
 
 std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
@@ -1216,29 +1174,27 @@ std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
     return atlases;
 }
 
-// Character art is supplied per fighter here; the TileGen replacement itself
-// needs no knowledge of Mikhail, White, or any future playable character.
+namespace {
+std::optional<NativeCharacterArtSpec> mikhail_native_art(recomp::Context& c, uint32_t seat) {
+    if (!c.mikhail_enabled || !mikhail_seat(c, seat)) return std::nullopt;
+    constexpr std::array<uint32_t, 4> kInk{0xFFE8E8EC, 0xFFFF9B9B, 0xFF9CD9FF, 0xFFB0ED9B};
+    const auto costume = mikhail_costume(c, seat);
+    return NativeCharacterArtSpec{std::span{kMikhailNameMask}, kInk[costume],
+                                  mikhail_portrait(c, costume), kPortraitSize, kPortraitSize, 18};
+}
+
+// Add a provider here when a new playable fighter has its own identity and
+// portrait source. All providers share the TileGen art builder and layout.
+constexpr std::array kNativeArtProviders{&mikhail_native_art};
+} // namespace
+
 std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c) {
     const uint32_t local = c.read32(kLocalPlayer);
-    if (!c.mikhail_enabled || !is_player(local)) return {};
+    if (!is_player(local) || !(c.read32(0x104018) & 1) || c.read16(0x10400A) != 0x0709) return {};
     const uint32_t seat = (local - kPlayerBase) / kPlayerStride;
-    if (!mikhail_seat(c, seat) || !(c.read32(0x104018) & 1) || c.read16(0x10400A) != 0x0709) return {};
-
-    const auto costume = mikhail_costume(c, seat);
-    auto name = native_mikhail_name_patch(costume);
-
-    TilegenRenderer::NativeArtPatch face{11, 18, 27, 37, {}};
-    face.pixels.assign(static_cast<size_t>(face.width) * face.height, 0xFF16171D);
-    const auto& picture = mikhail_portrait(c, costume);
-    constexpr int crop = 18, portrait_h = 31;
-    for (int y = 0; y < portrait_h; ++y)
-        for (int x = 0; x < face.width; ++x) {
-            const int sx = crop + x * (kPortraitSize - 2 * crop) / face.width;
-            const int sy = crop + y * (kPortraitSize - 2 * crop) / portrait_h;
-            const uint32_t pixel = picture[static_cast<size_t>(sy) * kPortraitSize + sx];
-            if (pixel >> 24) face.pixels[static_cast<size_t>(y + 3) * face.width + x] = pixel | 0xFF000000u;
-        }
-    return {std::move(name), std::move(face)};
+    for (const auto provider : kNativeArtProviders)
+        if (const auto art = provider(c, seat)) return make_native_character_art(*art);
+    return {};
 }
 
 void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift, bool santa_hats) {

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.60
+    VERSION 0.2.61
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -299,7 +299,8 @@ endif()
 
 # What recompiled code runs against (CPU state, bus, function table).
 # Linking it brings in spikeout_fp for the generated code.
-add_library(recomp_runtime src/recomp/context.cpp src/recomp/frame_timing.cpp src/games/spikeofe_hooks.cpp)
+add_library(recomp_runtime src/recomp/context.cpp src/recomp/frame_timing.cpp src/games/spikeofe_hooks.cpp
+    src/games/native_character_art.cpp)
 if(SPIKEOUT_TEST_COURSE)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(night_sky_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-stage/night-sky-008.bgra.zst")
