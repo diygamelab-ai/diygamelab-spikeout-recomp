@@ -78,6 +78,30 @@ void TilegenRenderer::clear_top_rows(int first, int end) {
     }
 }
 
+void TilegenRenderer::clear_top_rect(int left, int top, int right, int bottom) {
+    left = std::clamp(left, 0, kWidth);
+    right = std::clamp(right, left, kWidth);
+    top = std::clamp(top, 0, kHeight);
+    bottom = std::clamp(bottom, top, kHeight);
+    for (int y = top; y < bottom; ++y) {
+        std::fill(top_.begin() + y * kWidth + left, top_.begin() + y * kWidth + right, 0u);
+        if (!broadcast_top_.empty())
+            std::fill(broadcast_top_.begin() + y * kWidth + left,
+                      broadcast_top_.begin() + y * kWidth + right, 0u);
+        if (!hud_.empty()) {
+            const size_t wide_row = static_cast<size_t>(y) * (kWidth + 2 * extend_);
+            for (int x = left; x < right; ++x) {
+                const size_t home = static_cast<size_t>(y * kWidth + x);
+                if (!hud_home_[home]) continue;
+                hud_[wide_row + extend_ + x - hud_by_] = 0;
+                hud_[wide_row + extend_ + x + hud_by_] = 0;
+                hud_home_[home] = 0;
+                hud_under_[home] = 0;
+            }
+        }
+    }
+}
+
 void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
                                 const TileSides* sides) {
     if (line < 0 || line >= kHeight) return;
@@ -437,7 +461,18 @@ void TilegenRenderer::composite(std::span<uint32_t> out, std::span<const uint32_
                 p = 0xFF000000u | mix(16) | mix(8) | mix(0);
             }
         }
-        if (top[i]) p = top[i];
+        if (top[i]) {
+            const uint32_t t = top[i], a = t >> 24;
+            if (a == 255) p = t;
+            else {
+                const auto over = [&](int shift) {
+                    const uint32_t source = (t >> shift) & 255u; // premultiplied
+                    const uint32_t below = ((p >> shift) & 255u) * (255u - a) / 255u;
+                    return (source + below) << shift;
+                };
+                p = 0xFF000000u | over(16) | over(8) | over(0);
+            }
+        }
         out[i] = p;
     }
 }

@@ -363,7 +363,18 @@ void TestCourse::clear_photo_banner(TilegenRenderer& tilegen) const {
     tilegen.clear_top_rows(96, 172);
 }
 
-void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, int offset_x) const {
+void TestCourse::clear_native_map_frame(Bus& bus, TilegenRenderer& tilegen) const {
+    if (!layout() || bus.read8(kGameMode) != 7 || bus.read8(kAreaId) != area_id(section_)) return;
+    // Start opens the arcade's 148-pixel radar frame. Its old Area map is
+    // absent here, leaving an empty yellow square. Erase just the four frame
+    // strokes so the scene and other HUD parts remain visible.
+    tilegen.clear_top_rect(340, 228, 492, 235);
+    tilegen.clear_top_rect(340, 373, 492, 380);
+    tilegen.clear_top_rect(340, 235, 348, 373);
+    tilegen.clear_top_rect(484, 235, 492, 373);
+}
+
+void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, int offset_x, bool composed) const {
     const auto* room = layout();
     if (!room || bus.read8(kGameMode) != 7 || bus.read8(kAreaId) != area_id(section_) || width <= 0 ||
         pixels.size() < static_cast<size_t>(width) * TilegenRenderer::kHeight) return;
@@ -372,53 +383,53 @@ void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, 
     // its empty radar position, using the same world coordinates as collision
     // and the live character objects. This layer also reaches GPU and stream.
     constexpr int panel_x = 366, panel_y = 208, panel_w = 122, panel_h = 113;
-    constexpr uint32_t backdrop = 0xFF101C25, border = 0xFF43865B;
-    constexpr uint32_t floor = 0xFF224D32, wall = 0xFF50B35E;
+    constexpr uint32_t floor = 0x69346E42, wall = 0xC050B35E;
     constexpr uint32_t gate = 0xFFFFC449, enemy = 0xFFFF4B40, player = 0xFF2C72FF;
     const auto put = [&](int x, int y, uint32_t colour) {
         x += offset_x;
-        if (x >= 0 && x < width && y >= 0 && y < TilegenRenderer::kHeight)
-            pixels[static_cast<size_t>(y) * width + x] = colour;
+        if (x < 0 || x >= width || y < 0 || y >= TilegenRenderer::kHeight) return;
+        uint32_t& dest = pixels[static_cast<size_t>(y) * width + x];
+        const uint32_t alpha = colour >> 24;
+        const auto channel = [&](int shift) {
+            const uint32_t source = ((colour >> shift) & 255u) * alpha / 255u;
+            const uint32_t below = composed ? ((dest >> shift) & 255u) * (255u - alpha) / 255u : 0u;
+            return (source + below) << shift;
+        };
+        dest = (composed ? 0xFF000000u : alpha << 24) | channel(16) | channel(8) | channel(0);
     };
     const auto fill = [&](int x0, int y0, int x1, int y1, uint32_t colour) {
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) put(x, y, colour);
     };
-    fill(panel_x, panel_y, panel_x + panel_w - 1, panel_y + panel_h - 1, backdrop);
-    fill(panel_x, panel_y, panel_x + panel_w - 1, panel_y, border);
-    fill(panel_x, panel_y + panel_h - 1, panel_x + panel_w - 1, panel_y + panel_h - 1, border);
-    fill(panel_x, panel_y, panel_x, panel_y + panel_h - 1, border);
-    fill(panel_x + panel_w - 1, panel_y, panel_x + panel_w - 1, panel_y + panel_h - 1, border);
-
     const float scale = std::min(96.0f / (room->right - room->left), 96.0f / (room->far - room->near));
     const int map_w = static_cast<int>(std::lround((room->right - room->left) * scale));
     const int map_h = static_cast<int>(std::lround((room->far - room->near) * scale));
     const int x0 = panel_x + (panel_w - map_w) / 2, y0 = panel_y + (panel_h - map_h) / 2;
     const auto point = [&](float x, float z) {
-        return std::pair{static_cast<int>(std::lround(x0 + (x - room->left) * scale)),
-                         static_cast<int>(std::lround(y0 + (room->far - z) * scale))};
+        return std::pair{static_cast<int>(std::lround(static_cast<float>(x0) + (x - room->left) * scale)),
+                         static_cast<int>(std::lround(static_cast<float>(y0) + (room->far - z) * scale))};
     };
     fill(x0, y0, x0 + map_w, y0 + map_h, floor);
     if (section_ == kCorridor) {
         if (room->platform.rise > 0) {
             const auto [right_x, far_y] = point(room->platform.left, room->platform.far);
-            fill(right_x, far_y, x0 + map_w - 1, y0 + map_h - 1, 0xFF477955);
+            fill(right_x, far_y, x0 + map_w - 1, y0 + map_h - 1, 0xA0477955);
             if (room->mirror_platform) {
                 const auto [left_x, ignored] = point(room->left + room->right - room->platform.left,
                                                      room->platform.far);
                 (void)ignored;
-                fill(x0 + 1, far_y, left_x, y0 + map_h - 1, 0xFF477955);
+                fill(x0 + 1, far_y, left_x, y0 + map_h - 1, 0xA0477955);
             }
         }
         if (room->decor.house_z != 0) {
             const float middle = (room->left + room->right) * 0.5f;
             const auto [hx0, hy0] = point(middle - 2.4f, room->decor.house_z + 2.4f);
             const auto [hx1, hy1] = point(middle + 2.4f, room->decor.house_z - 2.4f);
-            fill(hx0, hy0, hx1, hy1, 0xFFA77745);
+            fill(hx0, hy0, hx1, hy1, 0xC0A77745);
         }
         const auto tree = room->decor.trees(room->left, room->near, room->right, room->far)[0];
         const auto [tx, ty] = point(tree.x, tree.z);
-        fill(tx - 2, ty - 2, tx + 2, ty + 2, 0xFF71C04D);
+        fill(tx - 2, ty - 2, tx + 2, ty + 2, 0xC071C04D);
     }
     fill(x0, y0, x0 + map_w, y0, wall);
     fill(x0, y0 + map_h, x0 + map_w, y0 + map_h, wall);
@@ -436,7 +447,7 @@ void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, 
         if (!std::isfinite(x) || !std::isfinite(z) || x < room->left || x > room->right ||
             z < room->near || z > room->far) return;
         const auto [px, py] = point(x, z);
-        fill(px - 2, py - 2, px + 2, py + 2, 0xFF101C25);
+        fill(px - 2, py - 2, px + 2, py + 2, 0xD0101C25);
         fill(px - 1, py - 1, px + 1, py + 1, colour);
     };
     for (uint32_t i = 0; i < 16; ++i) mark(0x1B0000 + i * 0x4000, enemy);

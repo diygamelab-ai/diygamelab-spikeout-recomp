@@ -1703,7 +1703,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                              christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
 #ifdef SPIKEOUT_TEST_COURSE
         real3d.set_test_room(test_course.render_room(bus));
-        if (!unseen) test_course.clear_photo_banner(tilegen);
+        if (!unseen) {
+            test_course.clear_photo_banner(tilegen);
+            test_course.clear_native_map_frame(bus, tilegen);
+        }
 #endif
         const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
         if (live_drawn) {
@@ -1713,7 +1716,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
             m3::games::paint_mikhail_labels(c, live_pixels, kWidth, 0, 0, christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_minimap(bus, live_pixels, kWidth);
+            test_course.paint_minimap(bus, live_pixels, kWidth, 0, true);
 #endif
             const auto fighter = live_fighter(bus);
             if (preview_picture && fighter != tools::LiveFighter::none) {
@@ -1783,7 +1786,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             tilegen.composite(screen, real3d.image());
             m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_minimap(bus, screen, m3::TilegenRenderer::kWidth);
+            test_course.paint_minimap(bus, screen, m3::TilegenRenderer::kWidth, 0, true);
 #endif
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)

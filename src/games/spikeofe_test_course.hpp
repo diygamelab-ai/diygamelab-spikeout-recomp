@@ -32,7 +32,9 @@ public:
     void frame_end(Bus& bus, uint64_t frame);
     void update_photo_camera(Bus& bus, uint64_t frame, std::size_t player);
     void clear_photo_banner(TilegenRenderer& tilegen) const;
-    void paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, int offset_x = 0) const;
+    void clear_native_map_frame(Bus& bus, TilegenRenderer& tilegen) const;
+    void paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, int offset_x = 0,
+                       bool composed = false) const;
     bool active() const { return section_ != 0; }
     std::optional<Real3dSceneBuilder::TestRoom> render_room(Bus& bus) const;
 
