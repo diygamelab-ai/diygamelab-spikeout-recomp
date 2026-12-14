@@ -1549,8 +1549,15 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (drawn) m3::WideLayer::put_hud(gpu_frame.top_wide, tilegen.hud()); // (Widescreen HUD)
             m3::games::paint_mikhail_labels(c, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
                                            gpu_frame.extend, drawn ? tilegen.hud_shift() : 0, built_christmas_decorations);
+#ifdef SPIKEOUT_TEST_COURSE
+            test_course.paint_minimap(bus, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
+                                      gpu_frame.extend + (drawn ? tilegen.hud_shift() : 0));
+#endif
         }
         m3::games::paint_mikhail_labels(c, gpu_frame.top, m3::TilegenRenderer::kWidth, 0, 0, built_christmas_decorations);
+#ifdef SPIKEOUT_TEST_COURSE
+        test_course.paint_minimap(bus, gpu_frame.top, m3::TilegenRenderer::kWidth);
+#endif
         tilegen.set_extend(gpu_frame.extend);
         tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
         {
@@ -1705,6 +1712,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             live_pixels.resize(kWidth * kHeight);
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
             m3::games::paint_mikhail_labels(c, live_pixels, kWidth, 0, 0, christmas_decorations);
+#ifdef SPIKEOUT_TEST_COURSE
+            test_course.paint_minimap(bus, live_pixels, kWidth);
+#endif
             const auto fighter = live_fighter(bus);
             if (preview_picture && fighter != tools::LiveFighter::none) {
                 std::vector<uint8_t> preview{static_cast<uint8_t>(fighter), live_controls.bits, live_controls.released};
@@ -1772,6 +1782,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             }
             tilegen.composite(screen, real3d.image());
             m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
+#ifdef SPIKEOUT_TEST_COURSE
+            test_course.paint_minimap(bus, screen, m3::TilegenRenderer::kWidth);
+#endif
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)
             if (early_inputs) pace(); else paced_after = true;
