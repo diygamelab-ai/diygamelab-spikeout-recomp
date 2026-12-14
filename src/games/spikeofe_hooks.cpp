@@ -45,6 +45,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <mutex>
 #include <string_view>
 #include <cstdlib>
 
@@ -1016,6 +1017,8 @@ void spikeout_hook(recomp::Context& c, uint32_t pc, void*) { hook(c, pc); }
 
 namespace {
 constexpr int kPortraitSize = 192;
+std::mutex mikhail_visuals_mutex;
+std::shared_ptr<const MikhailVisuals> mikhail_visuals;
 
 std::vector<uint32_t> render_mikhail_portrait(const RomSet& rom, uint8_t costume, bool santa_hat) {
     Real3d memory(rom.region(RomRegionId::Vrom));
@@ -1091,26 +1094,38 @@ struct FighterOverlay {
         }
     }
 
-    void label(int x, int y, std::string_view title, uint32_t colour, int scale = 1) const {
-        struct Glyph {
-            char letter;
-            std::array<uint8_t, 7> rows;
-        };
+    struct Glyph { char letter; std::array<uint8_t, 7> rows; };
+    static std::span<const Glyph> glyphs_for_name() {
         static constexpr Glyph glyphs[]{
+            {'0', {14,17,19,21,25,17,14}},
             {'1', {4,12,4,4,4,4,14}}, {'2', {14,17,1,2,4,8,31}}, {'/', {1,1,2,4,8,16,16}},
+            {'3', {30,1,1,14,1,1,30}}, {'4', {2,6,10,18,31,2,2}},
+            {'5', {31,16,16,30,1,1,30}}, {'6', {14,16,16,30,17,17,14}},
+            {'7', {31,1,2,4,8,8,8}}, {'8', {14,17,17,14,17,17,14}},
+            {'9', {14,17,17,15,1,1,14}},
             {'A', {14,17,17,31,17,17,17}}, {'B', {30,17,17,30,17,17,30}},
             {'C', {14,17,16,16,16,17,14}}, {'D', {30,17,17,17,17,17,30}}, {'E', {31,16,16,30,16,16,31}},
             {'F', {31,16,16,30,16,16,16}}, {'G', {14,17,16,23,17,17,14}},
             {'H', {17,17,17,31,17,17,17}}, {'I', {31,4,4,4,4,4,31}},
             {'K', {17,18,20,24,20,18,17}}, {'L', {16,16,16,16,16,16,31}},
-            {'M', {17,27,21,21,17,17,17}}, {'O', {14,17,17,17,17,17,14}},
+            {'M', {17,27,21,21,17,17,17}}, {'N', {17,25,21,19,17,17,17}},
+            {'O', {14,17,17,17,17,17,14}}, {'P', {30,17,17,30,16,16,16}},
+            {'Q', {14,17,17,17,21,18,13}},
             {'R', {30,17,17,30,20,18,17}}, {'S', {15,16,16,14,1,1,30}},
-            {'T', {31,4,4,4,4,4,4}}, {'X', {17,17,10,4,10,17,17}},
+            {'T', {31,4,4,4,4,4,4}}, {'U', {17,17,17,17,17,17,14}},
+            {'V', {17,17,17,17,17,10,4}}, {'W', {17,17,17,21,21,21,10}},
+            {'X', {17,17,10,4,10,17,17}}, {'Y', {17,17,10,4,4,4,4}},
+            {'Z', {31,1,2,4,8,16,31}}, {'-', {0,0,0,31,0,0,0}},
+            {'_', {0,0,0,0,0,0,31}}, {'.', {0,0,0,0,0,12,12}},
             {'<', {0,2,4,8,4,2,0}}, {'>', {0,8,4,2,4,8,0}},
             {'^', {4,10,17,0,0,0,0}},
         };
+        return glyphs;
+    }
+
+    void label(int x, int y, std::string_view title, uint32_t colour, int scale = 1) const {
         for (char letter : title) {
-            for (const auto& glyph : glyphs) {
+            for (const auto& glyph : glyphs_for_name()) {
                 if (letter != glyph.letter) continue;
                 for (int row = 0; row < 7; ++row)
                     for (int column = 0; column < 5; ++column)
@@ -1148,6 +1163,26 @@ struct FighterOverlay {
         }
     }
 
+    void identity_name(int x, int y, int w, int h, uint32_t ink, uint32_t backdrop,
+                       std::string_view name) const {
+        if (name == "MIKHAIL") { mikhail_name(x, y, w, h, ink, backdrop); return; }
+        rect(x, y, w, h, backdrop);
+        if (name.empty()) return;
+        const int logical_width = static_cast<int>(name.size()) * 6 - 1;
+        // Draw into the native name tile area; the old name is replaced there.
+        for (int dy = 0; dy < h; ++dy)
+            for (int dx = 0; dx < w; ++dx) {
+                const int sx = dx * logical_width / w, sy = dy * 7 / h;
+                if (sx % 6 == 5) continue;
+                const char letter = name[static_cast<std::size_t>(sx / 6)];
+                for (const auto& glyph : glyphs_for_name())
+                    if (glyph.letter == letter && (glyph.rows[sy] & (16 >> (sx % 6)))) {
+                        pixels[static_cast<std::size_t>((y + dy) * width + extend + x + dx)] = ink;
+                        break;
+                    }
+            }
+    }
+
     void portrait(int x, int y, int w, int h, std::span<const uint32_t> picture, int crop = 0) const {
         const int size = kPortraitSize - 2 * crop;
         for (int dy = 0; dy < h; ++dy) {
@@ -1171,11 +1206,27 @@ std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
     return atlases;
 }
 
+void set_mikhail_visuals(std::shared_ptr<const MikhailVisuals> visuals) {
+    if (visuals && visuals->portrait.size() != 0 &&
+        visuals->portrait.size() != static_cast<std::size_t>(kPortraitSize * kPortraitSize)) return;
+    std::lock_guard guard(mikhail_visuals_mutex);
+    mikhail_visuals = std::move(visuals);
+}
+
 void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift, bool santa_hats) {
     if (!c.mikhail_enabled || width < Real3dRenderer::kWidth || extend < 0 ||
         extend * 2 > width - Real3dRenderer::kWidth ||
         pixels.size() < static_cast<size_t>(width) * Real3dRenderer::kHeight) return;
     const FighterOverlay draw{pixels, width, extend};
+    const auto visuals = [&] {
+        std::lock_guard guard(mikhail_visuals_mutex);
+        return mikhail_visuals;
+    }();
+    const std::string_view name = visuals && !visuals->name.empty() ? std::string_view(visuals->name) : "MIKHAIL";
+    const auto portrait_for = [&](uint8_t costume, bool hat = false) -> std::span<const uint32_t> {
+        if (visuals && !visuals->portrait.empty()) return visuals->portrait;
+        return mikhail_portrait(c, costume, hat);
+    };
     constexpr uint32_t kPanel = 0xFF16171D, kFrame = 0xFFFFC450, kText = 0xFFE8E8EC, kHint = 0xFF9BE1EC;
     constexpr uint32_t kEmptySlot = 0xFF282A34;
     constexpr std::array<uint32_t, 4> kHudNameColours{kText, 0xFFFF9B9B, 0xFF9CD9FF, 0xFFB0ED9B};
@@ -1196,7 +1247,7 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
             draw.label(x + 7, y + 5, "1/2  EDGE FOR MORE", kHint);
             return;
         }
-        const auto& portrait = mikhail_portrait(c, continuing && local_mikhail
+        const auto portrait = portrait_for(continuing && local_mikhail
             ? mikhail_costume(c, seat) : 0, santa_hats);
 
         if (continuing) {
@@ -1207,7 +1258,7 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
             draw.rect(59, 146, 90, 96, kFrame);
             draw.rect(62, 149, 84, 90, kPanel);
             draw.portrait(65, 151, 78, 78, portrait, 8);
-            draw.mikhail_name(78, 229, 52, 8, kText, kPanel);
+            draw.identity_name(78, 229, 52, 8, kText, kPanel, name);
             draw.rect(176, 331, 142, 20, kPanel);
             draw.label(188, 337, "2/2  < > BACK", kHint);
         } else {
@@ -1220,10 +1271,10 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
             draw.rect(22, 66, 115, 125, kFrame);
             draw.rect(25, 69, 109, 119, kPanel);
             draw.portrait(26, 70, 107, 107, portrait);
-            draw.mikhail_name(53, 178, 53, 8, kText, kPanel);
+            draw.identity_name(53, 178, 53, 8, kText, kPanel, name);
             draw.label(26, 324, "2/2  < ^ BACK", kHint);
             draw.portrait(282, 117, 193, 193, portrait);
-            draw.mikhail_name(312, 313, 132, 20, kFrame, kPanel);
+            draw.identity_name(312, 313, 132, 20, kFrame, kPanel, name);
         }
         return;
     }
@@ -1234,11 +1285,11 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
     const FighterOverlay right_hud{pixels, width, extend + shift};
     if (local_mikhail) {
         const auto costume = mikhail_costume(c, seat);
-        const auto& portrait = mikhail_portrait(c, costume);
+        const auto portrait = portrait_for(costume);
         left_hud.rect(11, 18, 27, 37, kPanel);
         left_hud.portrait(11, 21, 27, 31, portrait, 18);
         left_hud.rect(43, 8, 51, 15, kPanel);
-        left_hud.mikhail_name(45, 11, 47, 8, kHudNameColours[costume], kPanel);
+        left_hud.identity_name(45, 11, 47, 8, kHudNameColours[costume], kPanel, name);
     }
     for (uint32_t other = 0; other < c.mikhail_teammate_name_tiles.size(); ++other) {
         const auto position = c.mikhail_teammate_name_tiles[other];
@@ -1249,7 +1300,8 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
         // after its origin. Cover the old name up to the gauge.
         if (x + 72 > Real3dRenderer::kWidth || y + 15 > Real3dRenderer::kHeight) continue;
         right_hud.rect(x + 12, y + 1, 60, 14, kPanel);
-        right_hud.mikhail_name(x + 15, y + 3, 54, 9, kHudNameColours[mikhail_costume(c, other)], kPanel);
+        right_hud.identity_name(x + 15, y + 3, 54, 9,
+                                kHudNameColours[mikhail_costume(c, other)], kPanel, name);
     }
 }
 

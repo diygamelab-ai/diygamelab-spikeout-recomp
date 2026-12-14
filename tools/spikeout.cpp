@@ -1713,8 +1713,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             real3d.set_quads(shared.quads);
             real3d.render(bus.real3d());
             live_pixels.resize(kWidth * kHeight);
-            m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
-            m3::games::paint_mikhail_labels(c, live_pixels, kWidth, 0, 0, christmas_decorations);
+            std::vector<uint32_t> live_top(tilegen.broadcast_top().begin(), tilegen.broadcast_top().end());
+            m3::games::paint_mikhail_labels(c, live_top, kWidth, 0, 0, christmas_decorations);
+            m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), live_top, real3d.image());
 #ifdef SPIKEOUT_TEST_COURSE
             test_course.paint_native_map(bus, tilegen, live_pixels, kWidth, 0, true);
 #endif
@@ -1783,8 +1784,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 real3d.set_quads(shared.quads);
                 real3d.render(bus.real3d());
             }
-            tilegen.composite(screen, real3d.image());
-            m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
+            std::vector<uint32_t> native_top(tilegen.top().begin(), tilegen.top().end());
+            m3::games::paint_mikhail_labels(c, native_top, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
+            m3::TilegenRenderer::composite(screen, tilegen.bottom(), native_top, real3d.image());
 #ifdef SPIKEOUT_TEST_COURSE
             test_course.paint_native_map(bus, tilegen, screen, m3::TilegenRenderer::kWidth, 0, true);
 #endif
@@ -3614,6 +3616,61 @@ int main(int argc, char** argv) {
     const auto settings_path = utf8_path(data_folder + "settings.ini");
     tools::Settings settings = tools::load_settings(settings_path);
     if (!net::valid_display_name(settings.player_display_name)) settings.player_display_name.clear();
+    const auto character_art_file = utf8_path(data_folder + "character-art/mikhail.png");
+    auto read_character_portrait = [&](const std::filesystem::path& path) -> std::vector<uint32_t> {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error) ||
+            std::filesystem::file_size(path, error) > 16 * 1024 * 1024 || error) return {};
+        SDL_IOStream* stream = SDL_IOFromFile(path_utf8(path).c_str(), "rb");
+        SDL_Surface* original = stream ? SDL_LoadPNG_IO(stream, true) : nullptr;
+        if (!original) return {};
+        if (original->w < 1 || original->h < 1 || original->w > 4096 || original->h > 4096) {
+            SDL_DestroySurface(original);
+            return {};
+        }
+        SDL_Surface* rgba = SDL_ConvertSurface(original, SDL_PIXELFORMAT_ARGB8888);
+        SDL_DestroySurface(original);
+        if (!rgba) return {};
+        constexpr int size = 192;
+        SDL_Surface* square = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_ARGB8888);
+        if (!square) { SDL_DestroySurface(rgba); return {}; }
+        SDL_FillSurfaceRect(square, nullptr, 0xFF16171Du);
+        SDL_SetSurfaceBlendMode(rgba, SDL_BLENDMODE_BLEND);
+        const int crop = std::min(rgba->w, rgba->h);
+        SDL_Rect source{(rgba->w - crop) / 2, (rgba->h - crop) / 2, crop, crop};
+        const bool drawn = SDL_BlitSurfaceScaled(rgba, &source, square, nullptr, SDL_SCALEMODE_LINEAR);
+        SDL_DestroySurface(rgba);
+        std::vector<uint32_t> pixels;
+        if (drawn) {
+            pixels.resize(size * size);
+            for (int y = 0; y < size; ++y)
+                std::memcpy(pixels.data() + y * size,
+                            static_cast<const uint8_t*>(square->pixels) + y * square->pitch, size * sizeof(uint32_t));
+        }
+        SDL_DestroySurface(square);
+        return pixels;
+    };
+    auto apply_character_visuals = [&] {
+        auto visuals = std::make_shared<m3::games::MikhailVisuals>();
+        if (!settings.mikhail_name.empty()) visuals->name = settings.mikhail_name;
+        visuals->portrait = read_character_portrait(character_art_file);
+        m3::games::set_mikhail_visuals(std::move(visuals));
+    };
+    apply_character_visuals();
+    struct CharacterPortraitPicker {
+        std::mutex mutex;
+        bool open = false;
+        std::optional<std::string> path;
+        static void SDLCALL picked(void* data, const char* const* files, int) {
+            std::unique_ptr<std::shared_ptr<CharacterPortraitPicker>> holder(
+                static_cast<std::shared_ptr<CharacterPortraitPicker>*>(data));
+            auto& picker = **holder;
+            std::lock_guard guard(picker.mutex);
+            if (files && files[0]) picker.path = files[0];
+            picker.open = false;
+        }
+    };
+    auto character_portrait_picker = std::make_shared<CharacterPortraitPicker>();
     const auto live_settings_file = utf8_path(data_folder + "youtube-live.ini");
     auto live_settings = tools::LiveSettings::read(live_settings_file);
     const auto live_art_directory = utf8_path(data_folder + "live-art");
@@ -5469,6 +5526,48 @@ int main(int argc, char** argv) {
     // and Filters (the arcade picture's look), the owner's three pages. Settings that do nothing as things are set
     // are left out (made again as they change): Widescreen HUD at the arcade's shape, 2D softness with Sharp.
     std::function<ui::MenuPage()> display_page_made, filters_page_made;
+    auto character_visuals_page = [&] {
+        ui::MenuPage page{"Character visuals", "Replace the playable final boss's name and portrait in the arcade picture. White keeps his original art.", {}};
+        page.items.push_back({"Final boss name", "Up to 10 letters, digits, spaces, - _ or .",
+            [&] { return settings.mikhail_name.empty() ? std::string("MIKHAIL (original)") : settings.mikhail_name; }, {}, [&] {
+                ui::MenuPage input{"Final boss name", "Type a name. Enter / Start: save.", {}};
+                input.text = std::make_shared<ui::TextInput>();
+                input.text->text = settings.mikhail_name.empty() ? "MIKHAIL" : settings.mikhail_name;
+                input.text->max_bytes = 10;
+                input.text->done = [&](const std::string& value) {
+                    const std::string clean = tools::clean_name(value);
+                    settings.mikhail_name = clean == "MIKHAIL" ? std::string{} : clean;
+                    apply_character_visuals();
+                    changed();
+                    menu.pop();
+                    menu.refresh();
+                };
+                menu.push(std::move(input));
+            }});
+        page.items.push_back({"Import final boss portrait", "Choose a PNG. Its centre is cropped to a square and used for the game portrait.",
+            [&] { return std::filesystem::exists(character_art_file) ? std::string("Custom PNG") : std::string("Original"); },
+            {}, [&] {
+                auto& picker = *character_portrait_picker;
+                {
+                    std::lock_guard guard(picker.mutex);
+                    if (picker.open) return;
+                    picker.open = true;
+                }
+                static constexpr SDL_DialogFileFilter filters[] = {{"PNG image", "png"}};
+                SDL_ShowOpenFileDialog(&CharacterPortraitPicker::picked,
+                    new std::shared_ptr<CharacterPortraitPicker>(character_portrait_picker), window,
+                    filters, 1, nullptr, false);
+            }});
+        page.items.push_back({"Use original portrait", "Remove the imported picture and use the original boss portrait.",
+            {}, {}, [&] {
+                std::error_code error;
+                std::filesystem::remove(character_art_file, error);
+                apply_character_visuals();
+                menu.refresh();
+            }});
+        page.items.push_back(back_item());
+        return page;
+    };
     auto decorations_page = [&] {
         ui::MenuPage p{"Decorations", "", {}};
         p.items.push_back({"Christmas Decorations", "Show Santa hats on characters.",
@@ -8337,6 +8436,8 @@ int main(int argc, char** argv) {
         p.items.push_back({"Display", "Fullscreen, the picture's shape, the widescreen HUD, the frame rate and the network status.",
                            {}, {}, [&] { menu.push(display_page()); }});
         p.items.push_back({"Decorations", "Show or hide seasonal decorations.", {}, {}, [&] { menu.push(decorations_page()); }});
+        p.items.push_back({"Character visuals", "Change the final boss's name and portrait in the arcade picture.",
+                           {}, {}, [&] { menu.push(character_visuals_page()); }});
         p.items.push_back({"Graphics", "How sharp the 3D is: render scale, antialiasing, quads, the 3D renderer, smooth motion.",
                            {}, {}, [&] { menu.push(graphics_page()); }});
         p.items.push_back({"Filters", "The arcade picture's look: CRT colours, the screen filter, the 2D's scaling and softness.",
@@ -9168,6 +9269,30 @@ int main(int argc, char** argv) {
         if (shared.live.running() && (!room_voice || !settings.voice_chat || mute))
             shared.live.clear_room_voice();
 #ifdef SPIKEOUT_GPU
+        std::optional<std::string> picked_character_portrait;
+        {
+            std::lock_guard guard(character_portrait_picker->mutex);
+            picked_character_portrait.swap(character_portrait_picker->path);
+        }
+        if (picked_character_portrait) {
+            const auto source = utf8_path(*picked_character_portrait);
+            if (read_character_portrait(source).empty()) {
+                shared.say("COULD NOT LOAD PNG PORTRAIT", 5);
+            } else {
+                std::error_code error;
+                std::filesystem::create_directories(character_art_file.parent_path(), error);
+                if (!error && !std::filesystem::equivalent(source, character_art_file, error)) {
+                    error.clear();
+                    std::filesystem::copy_file(source, character_art_file,
+                        std::filesystem::copy_options::overwrite_existing, error);
+                }
+                if (error) shared.say("COULD NOT SAVE PORTRAIT", 5);
+                else {
+                    apply_character_visuals();
+                    if (menu.top_name() == "Character visuals") menu.refresh();
+                }
+            }
+        }
         std::optional<std::string> picked_music;
         {
             std::lock_guard guard(live_music_picker->mutex);

@@ -139,6 +139,8 @@ struct Settings {
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
     std::string player_name;
     std::string player_display_name;
+    // Name shown for the playable final boss in the arcade picture (empty: MIKHAIL).
+    std::string mikhail_name;
     // The ROM set: its zip (spikeofe.zip) or the folder of its files, in UTF-8 (empty: not chosen yet; chosen at the
     // first start and in the menu; a folder on the command line goes over it)
     std::string rom_path;
@@ -305,6 +307,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     if (auto it = v.find("player_name"); it != v.end()) s.player_name = clean_name(it->second);
     if (auto it = v.find("player_display_name"); it != v.end())
         s.player_display_name = it->second;
+    if (auto it = v.find("mikhail_name"); it != v.end()) s.mikhail_name = clean_name(it->second);
     if (auto it = v.find("rom_path"); it != v.end()) s.rom_path = it->second;
     if (auto it = v.find("jit_cache"); it != v.end()) s.jit_cache = it->second;
     get("screen_filter", s.screen_filter, 0, 2);
@@ -401,6 +404,7 @@ inline std::string settings_text(const Settings& s) {
     o << "rear_output = " << s.rear_output << "\n";
     o << "player_name = " << s.player_name << "\n";
     o << "player_display_name = " << s.player_display_name << "\n";
+    o << "mikhail_name = " << s.mikhail_name << "\n";
     o << "rom_path = " << s.rom_path << "\n";
     o << "jit_cache = " << s.jit_cache << "\n";
     o << "crt_colours = " << s.crt_colours << "\n";

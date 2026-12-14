@@ -2575,8 +2575,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
 #endif
         if (o.probe_frame && frame == o.probe_frame && m.index == 0) print_probe(m.real3d, o.probe_x, o.probe_y, frame);
         if (!o.no_2d && !quiet) {
-            m.tilegen.composite(m.screen, o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
-            m3::games::paint_mikhail_labels(m.c, m.screen, m3::TilegenRenderer::kWidth, 0, 0, santa_hats);
+            std::vector<uint32_t> native_top(m.tilegen.top().begin(), m.tilegen.top().end());
+            m3::games::paint_mikhail_labels(m.c, native_top, m3::TilegenRenderer::kWidth, 0, 0, santa_hats);
+            m3::TilegenRenderer::composite(m.screen, m.tilegen.bottom(), native_top,
+                o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
 #ifdef SPIKEOUT_TEST_COURSE
             if (o.test_course)
                 m.test_course.paint_native_map(m.bus, m.tilegen, m.screen, m3::TilegenRenderer::kWidth, 0, true);
