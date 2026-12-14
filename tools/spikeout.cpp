@@ -1550,13 +1550,14 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             m3::games::paint_mikhail_labels(c, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
                                            gpu_frame.extend, drawn ? tilegen.hud_shift() : 0, built_christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_minimap(bus, gpu_frame.top_wide, m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
-                                      gpu_frame.extend + (drawn ? tilegen.hud_shift() : 0));
+            test_course.paint_native_map(bus, tilegen, gpu_frame.top_wide,
+                                         m3::TilegenRenderer::kWidth + 2 * gpu_frame.extend,
+                                         gpu_frame.extend + (drawn ? tilegen.hud_shift() : 0));
 #endif
         }
         m3::games::paint_mikhail_labels(c, gpu_frame.top, m3::TilegenRenderer::kWidth, 0, 0, built_christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-        test_course.paint_minimap(bus, gpu_frame.top, m3::TilegenRenderer::kWidth);
+        test_course.paint_native_map(bus, tilegen, gpu_frame.top, m3::TilegenRenderer::kWidth);
 #endif
         tilegen.set_extend(gpu_frame.extend);
         tilegen.set_hud_shift(std::min(shared.hud_by.load(), gpu_frame.extend));
@@ -1705,7 +1706,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         real3d.set_test_room(test_course.render_room(bus));
         if (!unseen) {
             test_course.clear_photo_banner(tilegen);
-            test_course.clear_native_map_frame(bus, tilegen);
         }
 #endif
         const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
@@ -1716,7 +1716,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
             m3::games::paint_mikhail_labels(c, live_pixels, kWidth, 0, 0, christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_minimap(bus, live_pixels, kWidth, 0, true);
+            test_course.paint_native_map(bus, tilegen, live_pixels, kWidth, 0, true);
 #endif
             const auto fighter = live_fighter(bus);
             if (preview_picture && fighter != tools::LiveFighter::none) {
@@ -1786,7 +1786,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             tilegen.composite(screen, real3d.image());
             m3::games::paint_mikhail_labels(c, screen, m3::TilegenRenderer::kWidth, 0, 0, christmas_decorations);
 #ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_minimap(bus, screen, m3::TilegenRenderer::kWidth, 0, true);
+            test_course.paint_native_map(bus, tilegen, screen, m3::TilegenRenderer::kWidth, 0, true);
 #endif
             draw_ms += std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             textures_whole = true; // (the GPU, if turned on again, takes texture RAM afresh)
@@ -2340,6 +2340,16 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             bus.inputs.bank1 = now.bank1;
             bus.inputs.controls = now.controls;
             bus.inputs.controls2 = c.mikhail_enabled ? now.controls2 : uint8_t{0xFF};
+            // Reproduce an arcade button in a single-board --frames run too.
+            static const std::vector<TestPress> test_presses = parse_test_presses(std::getenv("SPIKEOUT_TEST_PRESS"));
+            if (shared.max_frames && !test_presses.empty()) {
+                const uint64_t solo_frame = timing.frames();
+                bus.inputs.bank0 = bus.inputs.controls = bus.inputs.controls2 = 0xFF;
+                for (const TestPress& p : test_presses)
+                    if (solo_frame >= p.frame && solo_frame < p.frame + p.frames)
+                        (p.sword ? bus.inputs.controls2 : p.bank0 ? bus.inputs.bank0 : bus.inputs.controls) &=
+                            static_cast<uint8_t>(~(1u << p.bit));
+            }
             if (c.mikhail_enabled && shared.mikhail_account)
                 bus.inputs.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
         }

@@ -363,26 +363,25 @@ void TestCourse::clear_photo_banner(TilegenRenderer& tilegen) const {
     tilegen.clear_top_rows(96, 172);
 }
 
-void TestCourse::clear_native_map_frame(Bus& bus, TilegenRenderer& tilegen) const {
-    if (!layout() || bus.read8(kGameMode) != 7 || bus.read8(kAreaId) != area_id(section_)) return;
-    // Start opens the arcade's 148-pixel radar frame. Its old Area map is
-    // absent here, leaving an empty yellow square. Erase just the four frame
-    // strokes so the scene and other HUD parts remain visible.
-    tilegen.clear_top_rect(340, 228, 492, 235);
-    tilegen.clear_top_rect(340, 373, 492, 380);
-    tilegen.clear_top_rect(340, 235, 348, 373);
-    tilegen.clear_top_rect(484, 235, 492, 373);
-}
-
-void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, int offset_x, bool composed) const {
+void TestCourse::paint_native_map(Bus& bus, const TilegenRenderer& tilegen, std::span<uint32_t> pixels,
+                                  int width, int offset_x, bool composed) const {
     const auto* room = layout();
     if (!room || bus.read8(kGameMode) != 7 || bus.read8(kAreaId) != area_id(section_) || width <= 0 ||
         pixels.size() < static_cast<size_t>(width) * TilegenRenderer::kHeight) return;
 
-    // The arcade has no radar geometry for the two authored Areas. Paint over
-    // its empty radar position, using the same world coordinates as collision
-    // and the live character objects. This layer also reaches GPU and stream.
-    constexpr int panel_x = 366, panel_y = 208, panel_w = 122, panel_h = 113;
+    // The arcade draws this yellow frame only while its in-game map is open.
+    // Read the finished 2D layer, not the Start input: the frame persists
+    // after the button is released and also follows save-state restoration.
+    const auto top = tilegen.top();
+    const auto border_colour = [](uint32_t p) {
+        return ((p >> 16) & 255u) > 160 && ((p >> 8) & 255u) > 80 && (p & 255u) < 80;
+    };
+    if (!border_colour(top[230 * TilegenRenderer::kWidth + 343]) ||
+        !border_colour(top[377 * TilegenRenderer::kWidth + 400])) return;
+
+    // Keep the arcade's frame and draw the authored Area inside it. The map
+    // uses the same world coordinates as collision and the live actors.
+    constexpr int panel_x = 348, panel_y = 236, panel_w = 136, panel_h = 136;
     constexpr uint32_t floor = 0x69346E42, wall = 0xC050B35E;
     constexpr uint32_t gate = 0xFFFFC449, enemy = 0xFFFF4B40, player = 0xFF2C72FF;
     const auto put = [&](int x, int y, uint32_t colour) {
@@ -401,7 +400,7 @@ void TestCourse::paint_minimap(Bus& bus, std::span<uint32_t> pixels, int width, 
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) put(x, y, colour);
     };
-    const float scale = std::min(96.0f / (room->right - room->left), 96.0f / (room->far - room->near));
+    const float scale = std::min(122.0f / (room->right - room->left), 122.0f / (room->far - room->near));
     const int map_w = static_cast<int>(std::lround((room->right - room->left) * scale));
     const int map_h = static_cast<int>(std::lround((room->far - room->near) * scale));
     const int x0 = panel_x + (panel_w - map_w) / 2, y0 = panel_y + (panel_h - map_h) / 2;

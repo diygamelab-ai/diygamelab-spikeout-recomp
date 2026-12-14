@@ -2027,7 +2027,6 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             m.test_course.frame_end(m.bus, frame);
             m.test_course.update_photo_camera(m.bus, frame, m.index);
             m.test_course.clear_photo_banner(m.tilegen);
-            m.test_course.clear_native_map_frame(m.bus, m.tilegen);
             const auto room = m.test_course.render_room(m.bus);
             m.real3d.set_test_room(room);
 #ifdef SPIKEOUT_GPU
@@ -2578,6 +2577,10 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         if (!o.no_2d && !quiet) {
             m.tilegen.composite(m.screen, o.renderer == R::Gpu ? std::span<const uint32_t>(m.gpu_image) : m.real3d.image());
             m3::games::paint_mikhail_labels(m.c, m.screen, m3::TilegenRenderer::kWidth, 0, 0, santa_hats);
+#ifdef SPIKEOUT_TEST_COURSE
+            if (o.test_course)
+                m.test_course.paint_native_map(m.bus, m.tilegen, m.screen, m3::TilegenRenderer::kWidth, 0, true);
+#endif
         }
         // (tests: GAMERUN_2D_HASH=1, each frame's 2D layers hashed, their sides and marks too: the tile generator's work)
         if (static const bool hash_2d = std::getenv("GAMERUN_2D_HASH") != nullptr; hash_2d && !o.no_2d && !quiet) {
@@ -3642,6 +3645,11 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
                 m.wide_top.build(m3::WideLayer::without_hud(m.tilegen.top(), m.tilegen.hud_home(), m.tilegen.hud_under(), no_hud),
                                  m.tilegen.top_side(), e, m.top_wide, true, m.tilegen.top_own(), m.tilegen.top_real());
                 m3::WideLayer::put_hud(m.top_wide, m.tilegen.hud());
+#ifdef SPIKEOUT_TEST_COURSE
+                if (o.test_course)
+                    m.test_course.paint_native_map(m.bus, m.tilegen, m.top_wide,
+                                                   m3::TilegenRenderer::kWidth + 2 * e, e + m.tilegen.hud_shift());
+#endif
                 std::vector<uint32_t> wide(m.bottom_wide.size());
                 m3::WideLayer::composite(wide, m.bottom_wide, m.top_wide, m.gpu_wide, e);
 #ifdef SPIKEOUT_GPU
