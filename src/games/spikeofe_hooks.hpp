@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include "runtime/tilegen.hpp"
 
 namespace recomp {
 class Context;
@@ -32,6 +33,7 @@ void install_spikeout_hooks(recomp::Context& c);
 void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
 // Texture upload headers for the hair of each playable Mikhail, indexed by seat. Zero means no Mikhail.
 std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c);
+std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c);
 void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend = 0, int hud_shift = 0,
                           bool santa_hats = false);
 // The game's waits (the vblank wait's loop 0x36E08, the main loop's 0x36EF8, 0x36F24 and 0x36F44: each reading until

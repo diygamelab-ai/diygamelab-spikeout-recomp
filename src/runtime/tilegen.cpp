@@ -334,6 +334,27 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
             sx += static_cast<int>(n);
         }
     }
+    // Replace native character cells before the 2D and 3D pictures are composited.
+    for (const auto& patch : native_art_) {
+        if (line < patch.y || line >= patch.y + patch.height || patch.width <= 0 ||
+            patch.pixels.size() != static_cast<size_t>(patch.width) * patch.height) continue;
+        for (int x = std::max(0, patch.x); x < std::min(kWidth, patch.x + patch.width); ++x) {
+            const uint32_t colour = patch.pixels[static_cast<size_t>(line - patch.y) * patch.width + x - patch.x];
+            const size_t home_index = static_cast<size_t>(line) * kWidth + x;
+            top_[home_index] = colour;
+            if (!broadcast_top_.empty()) broadcast_top_[home_index] = colour;
+            if (hud_by_ > 0 && sides) {
+                const uint8_t way = sides->hud(0, line / 8, x / 8);
+                if (way) {
+                    if (!hud_home_[home_index]) hud_under_[home_index] = 0;
+                    hud_home_[home_index] = 1;
+                    const int moved_x = extend_ + x + (way == TileSides::kHudLeft ? -hud_by_ : hud_by_);
+                    if (moved_x >= 0 && moved_x < kWidth + 2 * extend_)
+                        hud_[static_cast<size_t>(line) * (kWidth + 2 * extend_) + moved_x] = colour;
+                }
+            }
+        }
+    }
 }
 
 bool TilegenRenderer::find_move(std::span<const uint32_t> before, std::span<const uint32_t> now, uint32_t scroll_before,

@@ -1940,6 +1940,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
             const auto start = std::chrono::steady_clock::now();
             if (line == 0) {
                 m.tilegen.begin_frame();
+                m.tilegen.set_native_art(m3::games::native_character_art(m.c));
                 ++m.tilegen_frames;
             }
             m.tilegen.draw_line(m.bus, static_cast<int>(line));

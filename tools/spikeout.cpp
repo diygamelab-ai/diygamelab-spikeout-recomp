@@ -1324,7 +1324,10 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         if (((pictured && !skip_this) || live_picture || preview_picture) && !(shared.catching_up && !shared.watching) &&
             !shared.to_seat && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
             const auto drawing = clock::now();
-            if (line == 0) tilegen.begin_frame(preview_picture || (live_picture && (live_views() > 1 || shared.live_direct_views > 1)));
+            if (line == 0) {
+                tilegen.begin_frame(preview_picture || (live_picture && (live_views() > 1 || shared.live_direct_views > 1)));
+                tilegen.set_native_art(m3::games::native_character_art(c));
+            }
             tilegen.draw_line(bus, static_cast<int>(line));
             const double drawn = std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
             draw_ms += drawn;

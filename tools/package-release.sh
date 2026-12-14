@@ -367,7 +367,7 @@ EOF
     "$python_cmd" "$repo/tools/verify-macos-dependencies.py" "$stage/$app_name.app"
     codesign --force --sign - "$stage/$app_name.app"
     codesign --verify --deep --strict "$stage/$app_name.app"
-    (cd "$out" && ditto -c -k --keepParent "$name" "$name.zip") ;;
+    (cd "$out" && ditto -c -k --norsrc --noextattr --keepParent "$name" "$name.zip") ;;
 esac
 # Keep the complete staged folder beside the ZIP for inspection and copying.
 ls -l "$out"

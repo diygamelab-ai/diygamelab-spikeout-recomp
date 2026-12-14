@@ -1171,6 +1171,50 @@ std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c) {
     return atlases;
 }
 
+// Character art is supplied per fighter here; the TileGen replacement itself
+// needs no knowledge of Mikhail, White, or any future playable character.
+std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c) {
+    const uint32_t local = c.read32(kLocalPlayer);
+    if (!c.mikhail_enabled || !is_player(local)) return {};
+    const uint32_t seat = (local - kPlayerBase) / kPlayerStride;
+    if (!mikhail_seat(c, seat) || !(c.read32(0x104018) & 1) || c.read16(0x10400A) != 0x0709) return {};
+
+    TilegenRenderer::NativeArtPatch name{43, 8, 55, 15, {}};
+    name.pixels.resize(static_cast<size_t>(name.width) * name.height);
+    constexpr int source_w = static_cast<int>(kMikhailNameMask[0].size());
+    constexpr int source_h = static_cast<int>(std::size(kMikhailNameMask));
+    constexpr int text_x = 2, text_y = 3, text_w = 51, text_h = 9;
+    for (int y = 0; y < text_h; ++y)
+        for (int x = 0; x < text_w; ++x) {
+            const int sx = x * source_w / text_w, sy = y * source_h / text_h;
+            const char digit = kMikhailNameMask[sy][sx];
+            const int coverage = digit <= '9' ? digit - '0' : digit - 'a' + 10;
+            if (coverage >= 4) name.pixels[static_cast<size_t>(y + text_y) * name.width + x + text_x] = 0xFFE8E8EC;
+        }
+    // A one-pixel dark edge matches the arcade letters without an opaque panel.
+    const auto glyph = name.pixels;
+    for (int y = 1; y + 1 < name.height; ++y)
+        for (int x = 1; x + 1 < name.width; ++x) {
+            const size_t at = static_cast<size_t>(y) * name.width + x;
+            if (glyph[at]) continue;
+            if (glyph[at - name.width] || glyph[at + name.width] || glyph[at - 1] || glyph[at + 1])
+                name.pixels[at] = 0xFF101018;
+        }
+
+    TilegenRenderer::NativeArtPatch face{11, 18, 27, 37, {}};
+    face.pixels.assign(static_cast<size_t>(face.width) * face.height, 0xFF16171D);
+    const auto& picture = mikhail_portrait(c, mikhail_costume(c, seat));
+    constexpr int crop = 18, portrait_h = 31;
+    for (int y = 0; y < portrait_h; ++y)
+        for (int x = 0; x < face.width; ++x) {
+            const int sx = crop + x * (kPortraitSize - 2 * crop) / face.width;
+            const int sy = crop + y * (kPortraitSize - 2 * crop) / portrait_h;
+            const uint32_t pixel = picture[static_cast<size_t>(sy) * kPortraitSize + sx];
+            if (pixel >> 24) face.pixels[static_cast<size_t>(y + 3) * face.width + x] = pixel | 0xFF000000u;
+        }
+    return {std::move(name), std::move(face)};
+}
+
 void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int width, int extend, int hud_shift, bool santa_hats) {
     if (!c.mikhail_enabled || width < Real3dRenderer::kWidth || extend < 0 ||
         extend * 2 > width - Real3dRenderer::kWidth ||
@@ -1230,16 +1274,7 @@ void paint_mikhail_labels(recomp::Context& c, std::span<uint32_t> pixels, int wi
 
     if (!show_hud) return;
     const int shift = std::clamp(hud_shift, 0, extend);
-    const FighterOverlay left_hud{pixels, width, extend - shift};
     const FighterOverlay right_hud{pixels, width, extend + shift};
-    if (local_mikhail) {
-        const auto costume = mikhail_costume(c, seat);
-        const auto& portrait = mikhail_portrait(c, costume);
-        left_hud.rect(11, 18, 27, 37, kPanel);
-        left_hud.portrait(11, 21, 27, 31, portrait, 18);
-        left_hud.rect(43, 8, 51, 15, kPanel);
-        left_hud.mikhail_name(45, 11, 47, 8, kHudNameColours[costume], kPanel);
-    }
     for (uint32_t other = 0; other < c.mikhail_teammate_name_tiles.size(); ++other) {
         const auto position = c.mikhail_teammate_name_tiles[other];
         if (!position || !mikhail_seat(c, other)) continue;

@@ -22,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace m3 {
@@ -32,6 +33,15 @@ class TileSides;
 class TilegenRenderer {
 public:
     static constexpr int kWidth = 496, kHeight = 384;
+
+    // Replace pixels of an existing arcade tile with authored character art.
+    // A zero pixel removes the original tile pixel, exposing the game picture
+    // below. The replacement follows the tile's native widescreen HUD shift.
+    struct NativeArtPatch {
+        int x = 0, y = 0, width = 0, height = 0;
+        std::vector<uint32_t> pixels;
+    };
+    void set_native_art(std::vector<NativeArtPatch> patches) { native_art_ = std::move(patches); }
 
     TilegenRenderer();
 
@@ -133,6 +143,7 @@ public:
                          std::span<uint32_t> out);
 
 private:
+    std::vector<NativeArtPatch> native_art_;
     std::vector<uint32_t> bottom_, top_, broadcast_top_;
     int extend_ = 0, next_extend_ = 0;
     std::vector<uint32_t> bottom_side_, top_side_;
