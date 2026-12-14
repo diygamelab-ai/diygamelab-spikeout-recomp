@@ -36,7 +36,8 @@ public:
 
     // Replace pixels of an existing arcade tile with authored character art.
     // A zero pixel removes the original tile pixel, exposing the game picture
-    // below. The replacement follows the tile's native widescreen HUD shift.
+    // below. Partial alpha uses premultiplied RGB. The replacement follows
+    // the tile's native widescreen HUD shift.
     struct NativeArtPatch {
         int x = 0, y = 0, width = 0, height = 0;
         std::vector<uint32_t> pixels;

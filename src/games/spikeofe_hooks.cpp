@@ -1159,16 +1159,48 @@ struct FighterOverlay {
     }
 };
 
-// The native TileGen cell uses exactly the same Mikhail lettering, palette,
-// dimensions and dark backing as the previous HUD rendering.
+// Keep the original HUD glyph and box-filter sampling, with only the glyph
+// itself in the native TileGen layer. TileGen and the screen shader use
+// premultiplied alpha, so its soft edge blends with the game behind it.
 TilegenRenderer::NativeArtPatch native_mikhail_name_patch(uint8_t costume) {
-    constexpr uint32_t kPanel = 0xFF16171D;
     constexpr std::array<uint32_t, 4> kInk{0xFFE8E8EC, 0xFFFF9B9B, 0xFF9CD9FF, 0xFFB0ED9B};
+    constexpr int source_w = static_cast<int>(kMikhailNameMask[0].size());
+    constexpr int source_h = static_cast<int>(std::size(kMikhailNameMask));
+    constexpr int text_x = 2, text_y = 3, text_w = 47, text_h = 8;
     TilegenRenderer::NativeArtPatch patch{43, 8, 55, 15, {}};
     patch.pixels.resize(static_cast<size_t>(patch.width) * patch.height);
-    const FighterOverlay draw{patch.pixels, patch.width, 0};
-    draw.rect(0, 0, 51, 15, kPanel);
-    draw.mikhail_name(2, 3, 47, 8, kInk[costume], kPanel);
+    std::array<uint8_t, 55 * 15> alpha{};
+    for (int dy = 0; dy < text_h; ++dy) {
+        const int top = dy * source_h / text_h;
+        const int bottom = std::max(top + 1, (dy + 1) * source_h / text_h);
+        for (int dx = 0; dx < text_w; ++dx) {
+            const int left = dx * source_w / text_w;
+            const int right = std::max(left + 1, (dx + 1) * source_w / text_w);
+            int coverage = 0;
+            for (int sy = top; sy < bottom; ++sy)
+                for (int sx = left; sx < right; ++sx) {
+                    const char digit = kMikhailNameMask[sy][sx];
+                    coverage += digit <= '9' ? digit - '0' : digit - 'a' + 10;
+                }
+            const int maximum = 15 * (right - left) * (bottom - top);
+            alpha[static_cast<size_t>(text_y + dy) * patch.width + text_x + dx] =
+                static_cast<uint8_t>((coverage * 255 + maximum / 2) / maximum);
+        }
+    }
+    for (int y = 1; y < patch.height - 1; ++y)
+        for (int x = 1; x < patch.width - 1; ++x) {
+            const size_t at = static_cast<size_t>(y) * patch.width + x;
+            const uint32_t a = alpha[at];
+            if (a) {
+                uint32_t pixel = a << 24;
+                for (int channel = 0; channel < 24; channel += 8)
+                    pixel |= (((kInk[costume] >> channel) & 255u) * a / 255u) << channel;
+                patch.pixels[at] = pixel;
+            } else if (alpha[at - patch.width] > 70 || alpha[at + patch.width] > 70 ||
+                       alpha[at - 1] > 70 || alpha[at + 1] > 70) {
+                patch.pixels[at] = 0xB8000000u; // a narrow shadow, without a rectangular backing
+            }
+        }
     return patch;
 }
 } // namespace
