@@ -2629,7 +2629,7 @@ void set_up(Machine& m, const Options& o, const m3::GameSpec& game, m3::LinkRing
         // master, the others slaves), so gamerun and the window agree without --poke: a test's own pokes with other
         // values made a window joining before frame 3000 go out of step). A network game run again (--net-replay) too:
         // a host's recording starts at frame 3, and without the roles its boards each played alone (issue 22's replay)
-        if ((o.netplay || o.net_replay) && frame < tools::kLinkSettingFrames)
+        if ((o.netplay || (o.net_replay && o.boards > 1)) && frame < tools::kLinkSettingFrames)
             m.bus.write8(tools::kLinkSettingAddr, m.index == 0 ? 1 : 2);
         // (--watch-text STRING: every 30 frames each board's tile layers read as --text reads them; the frame the string
         // shows on one, and the frame it goes, printed: a message the game draws, the "Communication error" of issues

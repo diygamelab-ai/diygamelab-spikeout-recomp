@@ -114,6 +114,7 @@ struct Settings {
     // question; asked again, as the question grew), 2 yes to any problem too (a crash, the start or a game alone standing
     // still; asked at the first start since 2026-11-12)
     int send_reports = -1;
+    int train_bots = 1;
     // Smooth motion: a picture each refresh of the screen, the 3D placed
     // between the arcade's last two frames, a frame behind them
     // (m3::CameraBlend, docs/smooth-motion.md). Off (the default): the
@@ -301,6 +302,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("check_updates", s.check_updates);
     get_bool("detailed_log", s.detailed_log);
     get("send_reports", s.send_reports, -1, 2);
+    get("train_bots", s.train_bots, 0, 1);
     get("crt_colours", s.crt_colours, 0, 5);
     get("speakers", s.speakers, 0, 2);
     if (auto it = v.find("front_output"); it != v.end()) s.front_output = it->second;
@@ -398,6 +400,7 @@ inline std::string settings_text(const Settings& s) {
         o << prefix << "_seconds = " << art.seconds << "\n";
     }
     o << "detailed_log = " << (s.detailed_log ? 1 : 0) << "\n";
+    o << "train_bots = " << s.train_bots << "\n";
     o << "send_reports = " << s.send_reports << "\n";
     o << "speakers = " << s.speakers << "\n";
     o << "front_output = " << s.front_output << "\n";

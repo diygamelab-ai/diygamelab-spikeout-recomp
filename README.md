@@ -71,6 +71,8 @@ Network Play 房主首次打開房間頁即會看到 **Remove player**。登入 
 | **Select P2 / P3 / P4** | 未設定 | 選中由你控制且佔用對應玩家座位的 Bot。 |
 | **Select all my Bots** | 未設定 | 選中你控制的所有 Bot，後續指令將同時發送給它們。 |
 
+**Train Bots** 位於 **Select all my Bots** 下一項，預設為 **On**。遊戲資料會用於訓練 Bot。
+
 ### 5. Network Play 與 Arcade Link 隊伍語音
 
 1. 按照[玩家帳戶](#6-玩家帳戶好友與隱私)一節完成註冊、驗證與登入。語音使用獨立的轉送連接，即使在區域網路遊戲中也需要連接 DIY Game Lab 服務。
@@ -228,6 +230,8 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 | **Cycle Bots** | **5** | Cycles through the Bots you control, including the select-all option. |
 | **Select P2 / P3 / P4** | Unbound | Selects your Bot in the corresponding player seat. |
 | **Select all my Bots** | Unbound | Selects every Bot you control so subsequent commands apply to all of them. |
+
+**Train Bots** appears immediately after **Select all my Bots** and defaults to **On**. It allows gameplay data to be used to train bots.
 
 ### 5. Team voice in Network Play and Arcade Link
 

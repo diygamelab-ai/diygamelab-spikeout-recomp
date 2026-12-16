@@ -5,6 +5,10 @@
 // Each call blocks (the window runs it on a thread of its own).
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -64,6 +68,17 @@ void cancel_uploads();
 
 inline constexpr std::size_t kSupportZipLimit = 32u * 1024 * 1024;
 bool support_available();
+struct ReplayReceipt {
+    uint64_t next = 0;
+    bool complete = false;
+    bool identity = false;
+};
+std::optional<ReplayReceipt> training_progress(const std::string& id, const std::string& digest, uint64_t total,
+                                               std::stop_token stop, const std::atomic<bool>& enabled);
+std::optional<ReplayReceipt> send_training_part(const std::string& id, const std::string& digest,
+                                               uint64_t total, uint64_t offset, const std::string& body,
+                                               const std::string& token, const std::string& network_name,
+                                               std::stop_token stop, const std::atomic<bool>& enabled);
 Sent send_support(const std::string& body, const std::string& match, const std::string& request,
                   const std::string& recording, const std::string& range, bool final,
                   const std::string& version, const std::string& game);

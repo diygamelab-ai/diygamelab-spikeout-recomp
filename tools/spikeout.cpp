@@ -142,6 +142,7 @@ int gamerun_main(int argc, char** argv);
 #include "support_report.hpp"
 #include "player_report.hpp" // (spikeout.log, crash reports, Report a problem)
 #include "pad_layouts.hpp"   // (layouts for pads and sticks SDL has none for: the community database, a generic one)
+#include "training_replay.hpp"
 #include "net_record.hpp"    // (a network game recorded: its state and every seat's inputs, gamerun --net-replay)
 #include "pc_condition.hpp"   // (how busy this PC is, for the reports)
 #include "problem_report.hpp" // (problems noticed in network play: a locked bundle each, a hang watchdog)
@@ -502,6 +503,10 @@ struct Shared {
     uint32_t recorded_report_round = 0; // filled when the host confirms the round
     uint32_t previous_report_round = 0; // shown board only, or while stopped
     std::string support_match; // guarded by recordings_lock
+    std::unique_ptr<tools::training::Queue> training;
+    bool training_net_complete_start = false, training_net_room_start = false;
+    uint64_t training_net_end = 0;
+    std::array<std::atomic<uint8_t>, net::kMaxSeats> training_modes{};
     bool support_played = false, support_finished = false; // shown board only, or while stopped
     std::vector<std::string> game_recordings; // (this network game's NAME.inputs files: sent when it ends, if allowed)
     std::vector<uint8_t> net_state;
@@ -1163,6 +1168,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     bus.set_security_key(game.security_key);
     const int64_t clock_start = tools::set_rtc_to_host(bus);
     tools::RecordingWriter recording;
+    tools::net_record::Writer solo_training;
+    tools::net_record::HashTable solo_training_hashes;
+    std::vector<tools::net_record::Inputs> solo_inputs(1);
+    tools::training::Replay solo_replay;
+    bool solo_played = false, solo_start_held = false;
     // Network play: every machine's boards the same from power-on (the
     // host's clock, settings and backup RAM); only this player's board drawn and heard.
     const bool networked = shared.netplay != nullptr;
@@ -2105,6 +2115,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             // asked for: Game::want_whole) before every board's state is saved; a board whose player went without a
             // parting can't be)
             const bool alone = one_board && shared.one_board_frame != ~0ull;
+            shared.training_modes[index] = bus.read8(0x10400A);
             if (index == shown && alone) shared.seat_news.frame_end(*shared.netplay, *one_board, frame);
             // (every board's state for a player joining or a spectator: tools/net_frame.hpp)
             if (index == shown)
@@ -2124,9 +2135,24 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             }
             // The game recorded (tools/net_record.hpp): every board's state once, as F9 saves it (caught up first: a
             // game joined in progress from where this machine runs it), then each frame's inputs as every seat's are in.
+            const bool host_training = index == shown && !shared.spectating && shared.training->enabled()
+                && shared.netplay->session().hosting();
+            const auto cabinet_mode = [&](std::size_t seat) {
+                const auto remote = alone && seat != shown && part.cabinets && !one_board->all_whole()
+                    ? part.cabinets->own_game_mode(seat) : uint8_t{0xff};
+                return remote != 0xff ? remote : shared.training_modes[seat].load();
+            };
             if (index == shown && !shared.catching_up && shared.rollback_from != ~0ull) {
                 const auto mode = bus.read8(0x10400A);
-                if (mode == 7) {
+                bool playing = mode == 7, idle = mode == 3;
+                if (host_training) {
+                    for (std::size_t seat = 0; seat < shared.boards; ++seat) {
+                        const auto other = cabinet_mode(seat);
+                        playing |= other == 7;
+                        idle &= other == 3;
+                    }
+                }
+                if (playing) {
                     if (shared.support_finished) {
                         auto& session = shared.netplay->session();
                         session.begin_next_report_round(frame);
@@ -2135,23 +2161,22 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                         shared.comm_error_noted = false;
                         std::lock_guard guard(shared.recordings_lock);
                         shared.support_match = tools::support_report::new_id();
-                        shared.net_record_wanted = true;
+                        shared.net_record_wanted = !shared.net_rec.open();
                         shared.support_finished = false;
+                        shared.training_net_end = 0;
                     }
                     shared.support_played = true;
-                } else if (mode == 3 && shared.support_played && !shared.support_finished) {
-                    shared.net_rec.close();
-                    net::events::record_to("");
-                    shared.net_record_wanted = false;
-                    shared.support_finished = true;
-                    shared.previous_report_round = shared.netplay->session().report_round(frame);
-                    std::lock_guard guard(shared.recordings_lock);
-                    shared.support_match.clear();
+                } else if (mode == 3 && shared.support_played && !shared.support_finished && !shared.training_net_end &&
+                           (!host_training || !shared.training_net_complete_start || idle)) {
+                    shared.training_net_end = frame;
                 }
             }
-            if (index == shown && shared.net_record_wanted && !shared.support_finished && shared.linked.capture_frame == 0 && !shared.catching_up &&
+            if (host_training && shared.support_finished && !shared.net_rec.open() && bus.read8(0x10400A) == 3)
+                shared.net_record_wanted = !alone || one_board->all_whole();
+            if (index == shown && shared.net_record_wanted && (!shared.support_finished || host_training) && shared.linked.capture_frame == 0 && !shared.catching_up &&
                 !shared.net_save_request) {
                 shared.net_record_wanted = false;
+                shared.training_net_complete_start = false;
                 if (alone && !one_board->all_whole()) {
                     std::printf("net: this game not recorded: not every board runs whole here (one board)\n");
                 } else {
@@ -2189,6 +2214,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     };
                     shared.linked.capture_frame = frame + 2;
                     if (shared.net_rec.start(base + ".inputs", shared.boards, frame + 2)) {
+                        shared.training_net_complete_start = host_training &&
+                            (shared.support_finished || (shared.training_net_room_start && !shared.support_played));
                         std::printf("net: this game recorded from frame %llu: %s.state and .inputs (gamerun --net-replay)\n",
                                     static_cast<unsigned long long>(frame + 2), base.c_str());
                         auto& session = shared.netplay->session();
@@ -2209,6 +2236,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 }
             }
             if (index == shown && shared.net_rec.open()) {
+                if (!host_training) shared.training_net_complete_start = false;
                 if (!shared.recorded_report_round && frame % 30 == 0) {
                     auto& session = shared.netplay->session();
                     const uint32_t round = session.report_round(frame);
@@ -2236,6 +2264,34 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     }
                     shared.net_rec.frame(in, &shared.net_hashes);
                 }
+            }
+            if (index == shown && !shared.support_finished && shared.training_net_end &&
+                (!host_training || !shared.training_net_complete_start || !shared.net_rec.open() ||
+                 shared.net_rec.next() > shared.training_net_end ||
+                 frame - shared.training_net_end >= 120)) {
+                auto& session = shared.netplay->session();
+                const uint32_t round = session.report_round(frame);
+                const uint64_t end = shared.training_net_end;
+                const auto inputs = tools::net_record::u8path(shared.net_rec.path());
+                const bool complete = shared.net_rec.open() && shared.net_rec.next() > end;
+                const bool saved = shared.net_rec.finish();
+                if (host_training && shared.training_net_complete_start && !shared.comm_error_noted && complete && saved && round) {
+                    std::string id = "net-" + tools::hex64(session.session_id()) + "-" + std::to_string(round);
+                    shared.training->enqueue({std::move(id), inputs, {}, end,
+                                              session.seats()[shown].name, c.mikhail_enabled,
+#ifdef SPIKEOUT_TEST_COURSE
+                                              shared.test_course
+#else
+                                              false
+#endif
+                    });
+                }
+                net::events::record_to("");
+                shared.net_record_wanted = false;
+                shared.support_finished = true;
+                shared.previous_report_round = round;
+                std::lock_guard guard(shared.recordings_lock);
+                shared.support_match.clear();
             }
             // The game's own "Communication error" (issues 22, 24 and 30: every board showing it at once, every machine in
             // step, so the emulated cabinets disagreeing; never made here yet): looked for every 30 frames on the shown
@@ -2508,6 +2564,43 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (c.mikhail_enabled && shared.mikhail_account)
                 bus.inputs.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
         }
+        if (index == 0 && !networked && !linked) {
+            const auto mode = bus.read8(0x10400A);
+            const auto frame = timing.frames();
+            const bool start = !(bus.inputs.bank0 & 0x10);
+            if (solo_training.open()) {
+                solo_inputs[0] = {bus.inputs.bank0, bus.inputs.bank1, bus.inputs.controls, bus.inputs.controls2};
+                if (frame % tools::net_record::kHashEvery == 0)
+                    solo_training_hashes.put(frame, 0, tools::self_spoken::net_hash(bus.ram()));
+                solo_training.frame(solo_inputs, &solo_training_hashes);
+                solo_played |= mode == 7;
+                if (!shared.training->enabled() || (!solo_played && frame >= solo_replay.end + 1800)) {
+                    solo_training.close();
+                    std::error_code error;
+                    std::filesystem::remove(solo_replay.inputs, error);
+                    solo_replay = {};
+                } else if (solo_played && mode == 3) {
+                    solo_replay.end = frame;
+                    if (solo_training.finish()) shared.training->enqueue(std::move(solo_replay));
+                    solo_replay = {};
+                }
+            } else if (shared.training->enabled() && mode == 3 && start && !solo_start_held) {
+                c.request_snapshot([&, frame](uint32_t) {
+                    const auto id = tools::support_report::new_id();
+                    if (id.empty()) return;
+                    const auto key = "solo-" + id;
+                    auto path = shared.training->solo_inputs(key);
+                    if (!solo_training.start(path, 1, frame + 1)) return;
+                    solo_training_hashes.clear();
+                    m3::State state(tools::kBoardStateBytes);
+                    tools::board_state(state, c, timing, sound_state);
+                    solo_replay = {key, std::move(path), tools::state_file_bytes(frame, state.data()), frame, {}, c.mikhail_enabled};
+                    solo_played = false;
+                    std::printf("training replay: solo recording from frame %llu\n", static_cast<unsigned long long>(frame + 1));
+                });
+            }
+            solo_start_held = start;
+        }
         if (index == 0 && !networked && shared.save_request.exchange(false))
             c.request_snapshot([&](uint32_t) {
                 std::string path = shared.saves_dir + "spikeout-" + std::to_string(timing.frames()) + ".state";
@@ -2634,6 +2727,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             why = std::string("error: ") + e.what(), failed = true;
         }
         break;
+    }
+    if (solo_training.open()) {
+        solo_training.close();
+        std::error_code error;
+        std::filesystem::remove(solo_replay.inputs, error);
     }
     if (failed) {
         std::printf("spikeout: board %zu failed at frame %llu: %s: the game stops\n", index,
@@ -3822,6 +3920,11 @@ int main(int argc, char** argv) {
     if (cli_music >= 0) settings.music_volume = cli_music;
     const bool test_run = max_frames != 0; // (writes no settings)
     const bool report_test = net::report::available() && std::getenv("SPIKEOUT_TEST_REPORTS") != nullptr; // (tests: reports sent in a --frames run too)
+    const bool training_test = [] {
+        const char* url = std::getenv("SPIKEOUT_TEST_SUPPORT_URL");
+        return url && std::string_view(url).starts_with("http://127.0.0.1:") &&
+            std::string_view(url).find_first_not_of("0123456789", 17) == std::string_view::npos;
+    }();
 
     start_step("making the window");
     if (test_start_hang > 0) std::this_thread::sleep_for(std::chrono::seconds(test_start_hang));
@@ -4105,6 +4208,10 @@ int main(int argc, char** argv) {
 
     Shared shared;
     shared.allow_automatic_support = settings.send_reports >= 1;
+    shared.training = std::make_unique<tools::training::Queue>(
+        tools::report::detail::utf8(data_folder + "training-replays/"),
+        tools::lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY), settings.train_bots != 0 && (!test_run || training_test),
+        [&voice_account] { return voice_account.has_valid_session() ? voice_account.access_token() : std::string{}; });
     if (!last_crash.empty()) shared.say("THE LAST RUN CRASHED: ESC > GAME > REPORT A PROBLEM", 12);
     // (the problem saver and the watchdog, from the start on: their counts from here; none once `shared` is gone)
     report_shared = &shared;
@@ -5463,6 +5570,10 @@ int main(int argc, char** argv) {
                 std::lock_guard guard(shared.recordings_lock);
                 shared.support_match = tools::support_report::new_id();
             }
+            shared.training_net_complete_start = false;
+            shared.training_net_end = 0;
+            shared.training_net_room_start = !start.state_frame.has_value();
+            for (auto& mode : shared.training_modes) mode = 0;
             shared.support_played = shared.support_finished = false;
             shared.recorded_report_round = shared.previous_report_round = 0;
             shared.comm_error_noted = false;
@@ -5510,6 +5621,8 @@ int main(int argc, char** argv) {
         reset_game([&] {
             shared.net_state = std::move(*unpacked);
             netgame->session().feed_inputs(*again.state_frame, [&] { netgame->table.reset(); }); // (cleared under the session's lock)
+            shared.training_net_complete_start = shared.training_net_room_start = false;
+            shared.training_net_end = 0;
             shared.net_rec.close(), shared.net_record_wanted = true; // (put back from the host's state: recorded again from here)
             shared.rollback_end.clear(), shared.rollback_from = ~0ull; // (rollback: none until caught up)
             shared.catching_up = true;
@@ -8360,6 +8473,13 @@ int main(int argc, char** argv) {
                     });
                 }, false, [&, i] { settings.bot_keys[i] = settings.bot_buttons[i] = 0; changed(); }});
         }
+        p.items.push_back({"Train Bots", "Uses gameplay data to train bots.",
+            [&] { return settings.train_bots ? "On" : "Off"; }, {}, [&] {
+                settings.train_bots = !settings.train_bots;
+                shared.training->set_enabled(settings.train_bots != 0 && (!test_run || training_test));
+                changed();
+                if (!test_run) tools::save_settings(settings_path, settings);
+            }});
         p.items.push_back(back_item());
         return p;
     };

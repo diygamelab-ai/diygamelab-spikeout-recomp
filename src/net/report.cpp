@@ -10,6 +10,11 @@ namespace net::report {
 
 namespace {
 
+struct Cancellation {
+    std::stop_token stop;
+    const std::atomic<bool>& enabled;
+};
+
 struct Http {
     long status = 0;
     std::string text, error;
@@ -23,7 +28,8 @@ std::size_t keep(char* data, std::size_t size, std::size_t n, void* user) {
 }
 
 Http request(const std::string& method, const std::string& url, const std::string& body, const std::string& type,
-             const std::string& token, const std::vector<std::string>& extra = {}) {
+             const std::string& token, const std::vector<std::string>& extra = {},
+             const Cancellation* cancel = nullptr) {
     static const bool ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     (void)ready;
     Http a;
@@ -44,6 +50,14 @@ Http request(const std::string& method, const std::string& url, const std::strin
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+    if (cancel) {
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+            const auto& state = *static_cast<const Cancellation*>(data);
+            return state.stop.stop_requested() || !state.enabled ? 1 : 0;
+        });
+    }
     curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT | CURLSSLOPT_NATIVE_CA));
     set_ca_file(c);
     if (!body.empty()) {
@@ -240,6 +254,46 @@ Sent send_support(const std::string& body, const std::string& match, const std::
         (*result)["request"].as_string() == id && (*result)["number"].as_number() > 0)
         return {true, static_cast<int>((*result)["number"].as_number()), {}, {}};
     return {false, 0, {}, answer_error(answer, "DIY Game Lab support")};
+}
+
+static std::optional<ReplayReceipt> training_receipt(const Http& answer, const std::string& id, uint64_t total) {
+    const auto result = Json::parse(answer.text);
+    if (!answer.error.empty() || (answer.status != 200 && answer.status != 201) || !result ||
+        (*result)["id"].as_string() != id || (*result)["next"].kind() != Json::Kind::Number ||
+        (*result)["complete"].kind() != Json::Kind::Bool) return std::nullopt;
+    const auto next = (*result)["next"].as_number();
+    if (!(next >= 0 && next <= static_cast<double>(total))) return std::nullopt;
+    const auto offset = static_cast<uint64_t>(next);
+    const bool complete = offset == total;
+    if ((*result)["complete"].as_bool() != complete) return std::nullopt;
+    return ReplayReceipt{offset, complete, (*result)["identity"].as_bool()};
+}
+
+std::optional<ReplayReceipt> training_progress(const std::string& id, const std::string& digest, uint64_t total,
+                                               std::stop_token stop, const std::atomic<bool>& enabled) {
+    const auto origin = support_origin();
+    if (origin.empty()) return std::nullopt;
+    const Cancellation cancel{stop, enabled};
+    return training_receipt(request("GET", origin + "/v1/training-replays/" + id, {}, {}, {}, {
+        "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total)}, &cancel), id, total);
+}
+
+std::optional<ReplayReceipt> send_training_part(const std::string& id, const std::string& digest,
+                                               uint64_t total, uint64_t offset, const std::string& body,
+                                               const std::string& token, const std::string& network_name,
+                                               std::stop_token stop, const std::atomic<bool>& enabled) {
+    const auto origin = support_origin();
+    if (origin.empty() || body.empty() || body.size() > kSupportZipLimit) return std::nullopt;
+    const Cancellation cancel{stop, enabled};
+    std::vector<std::string> headers{
+        "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total),
+        "X-Replay-Offset: " + std::to_string(offset)};
+    if (!network_name.empty() && network_name.size() <= 192 &&
+        network_name.find_first_not_of("0123456789abcdef") == std::string::npos)
+        headers.push_back("X-Replay-Network-Name: " + network_name);
+    const auto bearer = origin.starts_with("https://") ? token : std::string{};
+    return training_receipt(request("POST", origin + "/v1/training-replays/" + id,
+                                    body, "application/octet-stream", bearer, headers, &cancel), id, total);
 }
 
 } // namespace net::report

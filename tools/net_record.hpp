@@ -16,6 +16,7 @@
 #pragma once
 
 #include "recording.hpp"
+#include "net/compress.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -67,13 +68,18 @@ private:
 // Written on one thread (the shown board's), frame after frame.
 class Writer {
 public:
-    bool start(const std::string& path, std::size_t boards, uint64_t first) {
-        out_.open(u8path(path), std::ios::binary | std::ios::trunc);
+    bool start(const std::filesystem::path& path, std::size_t boards, uint64_t first) {
+        out_.open(path, std::ios::binary | std::ios::trunc);
         if (!out_) return false;
-        path_ = path, boards_ = boards, next_ = first;
+        const auto utf8 = path.u8string();
+        path_.assign(utf8.begin(), utf8.end());
+        boards_ = boards, next_ = first;
         out_.write(kMagic, sizeof kMagic);
         put32(2), put32(static_cast<uint32_t>(boards)), put64(first);
         return static_cast<bool>(out_);
+    }
+    bool start(const std::string& path, std::size_t boards, uint64_t first) {
+        return start(u8path(path), boards, first);
     }
     bool open() const { return out_.is_open(); }
     uint64_t next() const { return next_; } // (the frame to write next)
@@ -91,9 +97,12 @@ public:
         ++next_;
         if (next_ % 60 == 0) out_.flush(); // (a crash loses a second at most)
     }
-    void close() {
-        if (out_.is_open()) out_.close();
+    bool finish() {
+        if (!out_.is_open()) return false;
+        out_.close();
+        return static_cast<bool>(out_);
     }
+    void close() { (void)finish(); }
     ~Writer() { close(); }
 
 private:
@@ -144,6 +153,11 @@ struct Reader {
         std::ifstream in(u8path(path), std::ios::binary);
         if (!in) return "can't read " + path;
         std::vector<uint8_t> all((std::istreambuf_iterator<char>(in)), {});
+        if (all.size() >= 4 && all[0] == 0x28 && all[1] == 0xb5 && all[2] == 0x2f && all[3] == 0xfd) {
+            auto unpacked = net::decompress(all, 1024u * 1024 * 1024);
+            if (!unpacked) return path + ": can't decompress recording";
+            all = std::move(*unpacked);
+        }
         if (all.size() < 24 || std::memcmp(all.data(), kMagic, 8) != 0) return path + " isn't a network game's recording";
         auto u32 = [&](std::size_t at) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t{all[at + i]} << (8 * i); return v; };
         auto u64 = [&](std::size_t at) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t{all[at + i]} << (8 * i); return v; };

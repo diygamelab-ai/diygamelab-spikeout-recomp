@@ -27,4 +27,11 @@ Sent send_support(const std::string&, const std::string&, const std::string&, co
     return {false, 0, {}, "support reporting is disabled"};
 }
 
+std::optional<ReplayReceipt> training_progress(const std::string&, const std::string&, uint64_t,
+                                               std::stop_token, const std::atomic<bool>&) { return std::nullopt; }
+
+std::optional<ReplayReceipt> send_training_part(const std::string&, const std::string&,
+                                               uint64_t, uint64_t, const std::string&, const std::string&, const std::string&,
+                                               std::stop_token, const std::atomic<bool>&) { return std::nullopt; }
+
 } // namespace net::report

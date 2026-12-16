@@ -1,5 +1,11 @@
 # Build the DIY Game Lab edition on Apple Silicon
 
+## In-game menu text and order
+
+Use English for in-game menu labels, descriptions and setting values. Keep
+**Open Bot** first in **Bot settings**. Place **Train Bots** immediately after
+**Select all my Bots**, before **Back**.
+
 ## Network Play release gate
 
 Every DIY candidate must use the network protocol of the currently
