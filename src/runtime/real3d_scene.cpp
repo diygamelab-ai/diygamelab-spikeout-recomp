@@ -1,9 +1,18 @@
 #include "runtime/real3d_scene.hpp"
 
+#ifdef SPIKEOUT_TEST_COURSE
+#include "runtime/course_wall_textures.hpp"
+#include "../../assets/custom-stage/christmas_meshes.hpp"
+#include "../../assets/custom-stage/gingerbread_house_mesh.hpp"
+#endif
+
+#include "../../assets/christmas/santa_hat_meshes.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <unordered_map>
 
 namespace m3 {
@@ -17,6 +26,8 @@ constexpr int kMaxDepth = 1024;
 constexpr uint32_t kMaxVisits = 200000;
 constexpr uint32_t kMaxPolygonsPerModel = 65536;
 constexpr int kScreenHeight = 384, kScreenWidth = 496;
+constexpr uint32_t kSpikeHeads[] = {0x11c8a7, 0x2af376, 0x329ec8, 0x385329};
+constexpr uint32_t kPassengerHead = 0x102b63;
 
 // The words a culling node and a viewport are read from.
 constexpr uint32_t kNodeWords = 10, kViewportWords = 0x26;
@@ -220,14 +231,60 @@ void Real3dSceneBuilder::build(const Real3d& mem, Real3dScene& scene) {
     viewport_models_.clear();
     visits_ = 0;
     model_number_ = Real3dScene::kNoModel;
+#ifdef SPIKEOUT_TEST_COURSE
+    scene.night_sky.reset();
+#endif
     if (scene.block_culled) return; // no 3D: Supermodel clears to white, over the layers below
     walk_viewports(0x800000);
+#ifdef SPIKEOUT_TEST_COURSE
+    if (test_room_ && test_room_->photo_subject) place_photo_passenger();
+    size_t room_viewport = scene.viewports.size();
+    if (test_room_) {
+        for (size_t i = 0; i < scene.viewports.size(); ++i) {
+            const auto& viewport = scene.viewports[i];
+            if (viewport.priority != 0 || viewport.width < 495 || viewport.height < 383) continue;
+            if (room_viewport == scene.viewports.size()) room_viewport = i;
+            if (viewport_models_[i].second == 0) continue;
+            room_viewport = i;
+            break;
+        }
+    }
+#endif
     // The polygons, priority by priority.
     for (int priority = 0; priority < 4; ++priority)
         for (size_t v = 0; v < scene.viewports.size(); ++v)
-            if (scene.viewports[v].priority == priority)
+            if (scene.viewports[v].priority == priority) {
+#ifdef SPIKEOUT_TEST_COURSE
+                if (v == room_viewport) draw_test_room(v);
+#endif
                 for (size_t i = 0; i < viewport_models_[v].second; ++i) {
                     const ModelRef& ref = models_[viewport_models_[v].first + i];
+#ifdef SPIKEOUT_TEST_COURSE
+                    if (test_room_) {
+                        // The game still submits its 3D gate arrow in the test Area.
+                        constexpr uint32_t gate_arrow_model = 0x5A510A;
+                        // The first viewport draws the native backdrop. In the
+                        // scene viewports replace the native terrain, scenery
+                        // and course map while keeping the combat asset bank.
+                        constexpr uint32_t scenery_bank = 0x660000;
+                        // Player-held flamethrowers use an eight-frame sprite
+                        // sequence separate from the enemy's fire sprite.
+                        const bool combat_particle = ref.addr == 0x6DF843 ||
+                            (ref.addr >= 0x661F55 && ref.addr < 0x66200D);
+                        const bool native_map = ref.addr == 0x58C840 ||
+                            (ref.addr >= 0x53D6D8 && ref.addr <= 0x53D917);
+                        const bool native_scenery = ref.addr == 0x53A835 ||
+                            (ref.addr >= scenery_bank && !combat_particle);
+                        const bool replaced_model = v == 0 ? ref.addr >= 0x400000 :
+                            priority == 0 && (native_map || native_scenery);
+                        if (ref.addr == gate_arrow_model) {
+                            // The arrow can cover the subjects in a photo.
+                            if (!test_room_->gate_ready || test_room_->gate_open || test_room_->hide_gate_arrow) continue;
+                        } else if (replaced_model) {
+                            continue;
+                        }
+                    }
+#endif
                     Real3dScene::Model model;
                     model.address = ref.addr;
                     model.path = ref.path;
@@ -238,9 +295,515 @@ void Real3dSceneBuilder::build(const Real3d& mem, Real3dScene& scene) {
                     model.number = ref.number;
                     model.first_polygon = static_cast<uint32_t>(scene.polygons.size());
                     decode_model(v, ref);
+                    if (santa_hats_) draw_santa_hat(model, ref.alpha);
                     model.polygon_count = static_cast<uint32_t>(scene.polygons.size()) - model.first_polygon;
                     scene.models.push_back(model);
                 }
+#ifdef SPIKEOUT_TEST_COURSE
+                if (test_room_ && scene.viewports[v].priority == 3 &&
+                    scene.viewport_info[v].addr == 0x800000)
+                    draw_test_radar(v);
+#endif
+            }
+}
+
+#ifdef SPIKEOUT_TEST_COURSE
+void Real3dSceneBuilder::draw_test_radar(size_t viewport) {
+    const auto& vp = scene_->viewports[viewport];
+    // Start changes the radar to a small viewport inside the yellow frame.
+    // Its normal full-screen viewport carries the floating, unframed map.
+    if (vp.width < 495 || vp.height < 383 || test_room_->radar_open) return;
+    const auto& room = *test_room_;
+    if (!(room.right > room.left && room.far > room.near)) return;
+    constexpr float width = 116, height = 100;
+    const float scale = std::min(width / (room.right - room.left), height / (room.far - room.near));
+    const float map_w = (room.right - room.left) * scale, map_h = (room.far - room.near) * scale;
+    const float x0 = 320 + (width - map_w) * 0.5f + hud_by_;
+    const float y0 = 270 + (height - map_h) * 0.5f;
+    const auto point = [&](float x, float z) {
+        return std::pair{x0 + (x - room.left) * scale, y0 + (room.far - z) * scale};
+    };
+    const auto rect = [&](float x1, float y1, float x2, float y2,
+                          std::array<float, 3> rgb, float alpha, float distance) {
+        if (x2 <= x1 || y2 <= y1) return;
+        const auto vertex = [&](float x, float y) {
+            return Real3dScene::Vertex{(vp.left + (x - vp.x) / vp.width * (vp.right - vp.left)) * distance,
+                                       (vp.top - (y - vp.y) / vp.height * (vp.top - vp.bottom)) * distance,
+                                       -distance, 0, 0, 0, 0, 0, 0};
+        };
+        Real3dScene::Polygon polygon{};
+        polygon.r = rgb[0]; polygon.g = rgb[1]; polygon.b = rgb[2];
+        polygon.alpha = alpha;
+        polygon.poly_alpha = alpha < 1;
+        polygon.viewport = static_cast<uint16_t>(viewport);
+        polygon.priority = vp.priority;
+        polygon.vertex_count = 4;
+        polygon.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+        scene_->vertices.insert(scene_->vertices.end(),
+                                 {vertex(x1, y2), vertex(x2, y2), vertex(x2, y1), vertex(x1, y1)});
+        scene_->polygons.push_back(polygon);
+    };
+    const std::array<float, 3> floor{0.13f, 0.83f, 0.19f};
+    const std::array<float, 3> wall{0.07f, 0.56f, 0.12f};
+    rect(x0, y0, x0 + map_w, y0 + map_h, floor, 0.37f, 5.0f);
+    if (room.corridor && room.platform.rise > 0) {
+        const auto [edge, deck] = point(room.platform.left, room.platform.far);
+        rect(edge, deck, x0 + map_w, y0 + map_h, wall, 0.52f, 4.9f);
+        if (room.mirror_platform) {
+            const auto [other, ignored] = point(room.left + room.right - room.platform.left, room.platform.far);
+            (void)ignored;
+            rect(x0, deck, other, y0 + map_h, wall, 0.52f, 4.9f);
+        }
+    }
+    rect(x0, y0, x0 + map_w, y0 + 1.5f, wall, 0.66f, 4.8f);
+    rect(x0, y0 + map_h - 1.5f, x0 + map_w, y0 + map_h, wall, 0.66f, 4.8f);
+    rect(x0, y0, x0 + 1.5f, y0 + map_h, wall, 0.66f, 4.8f);
+    rect(x0 + map_w - 1.5f, y0, x0 + map_w, y0 + map_h, wall, 0.66f, 4.8f);
+    const auto [gate_l, gate_y] = point(room.gate_left, room.far);
+    const auto [gate_r, unused] = point(room.gate_right, room.far);
+    (void)unused;
+    rect(gate_l, gate_y, gate_r, gate_y + 2, {1.0f, 0.78f, 0.18f}, 1.0f, 4.6f);
+    for (const auto& mark : room.radar_markers) {
+        const auto [x, y] = point(mark.x, mark.z);
+        rect(x - 2, y - 2, x + 2, y + 2,
+             mark.player ? std::array{0.12f, 0.43f, 1.0f} : std::array{1.0f, 0.12f, 0.10f},
+             1.0f, 4.5f);
+    }
+}
+
+void Real3dSceneBuilder::place_photo_passenger() {
+    using Point = std::array<float, 3>;
+    const auto& room = *test_room_;
+    const auto& subject = *room.photo_subject;
+    const auto& camera = room.view.m;
+    auto to_world = [&](const ModelRef& ref) -> Point {
+        const float x = ref.matrix.m[12] - camera[12], y = ref.matrix.m[13] - camera[13];
+        const float z = ref.matrix.m[14] - camera[14];
+        return {camera[0] * x + camera[1] * y + camera[2] * z, camera[4] * x + camera[5] * y + camera[6] * z,
+                camera[8] * x + camera[9] * y + camera[10] * z};
+    };
+    const auto [sx, sy, sz] = subject.position;
+    const auto viewport_refs = [&](size_t v) {
+        const auto [begin, count] = viewport_models_[v];
+        return std::span<ModelRef>(models_).subspan(begin, count);
+    };
+    bool spike_in_shot = false;
+    const ModelRef* nearest = nullptr;
+    size_t passenger_viewport = 0;
+    float nearest_distance = 8.0f;
+    for (size_t v = 0; v < viewport_models_.size(); ++v) {
+        const auto& vp = scene_->viewports[v];
+        if (vp.priority != 0 || vp.width < 495 || vp.height < 383) continue;
+        for (const auto& ref : viewport_refs(v)) {
+            if (std::ranges::find(kSpikeHeads, ref.addr) != std::end(kSpikeHeads)) {
+                const auto [x, y, z] = to_world(ref);
+                if (std::hypot(x - sx, z - sz) < 0.8f && std::abs(y - sy - 1.45f) < 0.8f) spike_in_shot = true;
+            } else if (ref.addr == kPassengerHead && ref.depth >= 2) {
+                const auto [x, y, z] = to_world(ref);
+                const float distance = std::hypot(x - sx, z - sz);
+                if (distance < nearest_distance) {
+                    nearest = &ref;
+                    passenger_viewport = v;
+                    nearest_distance = distance;
+                }
+            }
+        }
+    }
+    if (!spike_in_shot || !nearest) return;
+
+    const uint32_t branch = nearest->ancestors[1];
+    auto same_passenger = [&](const ModelRef& ref) {
+        return ref.depth >= 2 && ref.ancestors[1] == branch && ref.addr >= 0x102000 && ref.addr < 0x108000;
+    };
+    Point torso = to_world(*nearest);
+    float feet_y = torso[1];
+    for (const auto& ref : viewport_refs(passenger_viewport)) {
+        if (!same_passenger(ref)) continue;
+        const auto position = to_world(ref);
+        feet_y = std::min(feet_y, position[1]);
+        if (ref.addr == 0x106e43) torso = position;
+    }
+
+    // Stage the companion on the camera side of Spike, with room for both
+    // silhouettes. The simulation keeps its own attachment and animation.
+    const float toward_camera = std::hypot(camera[2], camera[10]);
+    if (toward_camera < 0.01f) return;
+    float x = sx + 0.92f * camera[2] / toward_camera + 0.43f * camera[0];
+    float z = sz + 0.92f * camera[10] / toward_camera + 0.43f * camera[8];
+    if (sy > room.floor + 0.5f) {
+        const bool mirrored = room.mirror_platform && sx < (room.left + room.right) * 0.5f;
+        const float inner = mirrored ? room.left + room.right - room.platform.left : room.platform.left;
+        x = std::clamp(x, (mirrored ? room.left : inner) + 0.3f, (mirrored ? inner : room.right) - 0.3f);
+        z = std::clamp(z, room.near + 0.3f, room.platform.far - 0.3f);
+    } else {
+        x = std::clamp(x, room.left + 0.3f, room.right - 0.3f);
+        z = std::clamp(z, room.near + 0.3f, room.far - 0.3f);
+    }
+    // The foot models' pivots are just above the soles.
+    const Point delta{x - torso[0], sy - feet_y + 0.05f, z - torso[2]};
+    Point eye_delta{};
+    for (size_t axis = 0; axis < 3; ++axis)
+        eye_delta[axis] = subject.weight * (camera[axis] * delta[0] + camera[axis + 4] * delta[1] + camera[axis + 8] * delta[2]);
+    for (auto& ref : viewport_refs(passenger_viewport)) {
+        if (!same_passenger(ref)) continue;
+        for (size_t axis = 0; axis < 3; ++axis) ref.matrix.m[12 + axis] += eye_delta[axis];
+    }
+}
+
+void Real3dSceneBuilder::draw_test_room(size_t viewport) {
+    using Point = std::array<float, 3>;
+    const auto& room = *test_room_;
+    const auto& m = room.view.m;
+    auto transform = [&](Point point) {
+        const auto [x, y, z] = point;
+        return Real3dScene::Vertex{m[0] * x + m[4] * y + m[8] * z + m[12],
+                                   m[1] * x + m[5] * y + m[9] * z + m[13],
+                                   m[2] * x + m[6] * y + m[10] * z + m[14], 0, 0, 0, 0, 0, 0};
+    };
+    Real3dScene::Model model;
+    model.address = 0x00FFFF00;
+    model.viewport = static_cast<uint16_t>(viewport);
+    model.path = model.address;
+    model.matrix = room.view;
+    model.first_polygon = static_cast<uint32_t>(scene_->polygons.size());
+    struct Surface {
+        uint32_t x, y, width, height;
+        float repeat_width, repeat_height;
+        uint32_t page_y = 0;
+        bool cutout = false;
+    };
+    // These tiles are present in the native texture set loaded by the course setup.
+    constexpr Surface timber{896, 768, 128, 128, 3.8f, 3.8f};
+    constexpr Surface cladding_tile{256, 512, 64, 128, 1.45f, 2.9f};
+    namespace wall = course_wall_textures;
+    constexpr Surface wallpaper{wall::kWallpaper, 0, wall::kTile, wall::kTile, 4.8f, 4.8f, wall::kFirstRow};
+    constexpr float wreath_size = 1.38f;
+    constexpr Surface wreath{wall::kWreath, 0, wall::kTile, wall::kTile, wreath_size, wreath_size, wall::kFirstRow, true};
+    auto add_quad = [&](std::array<Real3dScene::Vertex, 4> vertices, Point rgb, bool two_sided,
+                        const Surface* surface = nullptr) {
+        const auto& p = vertices[0];
+        const auto& q = vertices[1];
+        const auto& r = vertices[2];
+        const float ux = q.x - p.x, uy = q.y - p.y, uz = q.z - p.z;
+        const float vx = r.x - p.x, vy = r.y - p.y, vz = r.z - p.z;
+        const float facing = (uy * vz - uz * vy) * p.x + (uz * vx - ux * vz) * p.y + (ux * vy - uy * vx) * p.z;
+        if (facing >= 0) {
+            if (!two_sided) return;
+            std::reverse(vertices.begin(), vertices.end());
+        }
+        Real3dScene::Polygon poly{};
+        poly.r = rgb[0];
+        poly.g = rgb[1];
+        poly.b = rgb[2];
+        poly.alpha = 1;
+        if (surface) {
+            poly.textured = true;
+            poly.tx = surface->x;
+            poly.ty = surface->y;
+            poly.tw = surface->width;
+            poly.th = surface->height;
+            poly.page_y = surface->page_y;
+            poly.contour = surface->cutout;
+            if (surface->cutout) poly.wrap_u = poly.wrap_v = 1;
+            poly.max_level = 4;
+            // Keep the tile's seams visible at fighting distance.
+            poly.lod_base = surface->page_y == wall::kFirstRow ? -8.4f : -5.0f;
+        }
+        poly.viewport = static_cast<uint16_t>(viewport);
+        poly.priority = scene_->viewports[viewport].priority;
+        poly.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+        poly.vertex_count = 4;
+        scene_->vertices.insert(scene_->vertices.end(), vertices.begin(), vertices.end());
+        scene_->polygons.push_back(poly);
+    };
+    auto quad = [&](Point a, Point b, Point c, Point d, Point rgb, bool two_sided = false,
+                    const Surface* surface = nullptr) {
+        std::array vertices{transform(a), transform(b), transform(c), transform(d)};
+        if (surface) {
+            const float u = std::hypot(c[0] - b[0], c[1] - b[1], c[2] - b[2]) *
+                static_cast<float>(surface->width) / surface->repeat_width;
+            const float v = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) *
+                static_cast<float>(surface->height) / surface->repeat_height;
+            vertices[2].u = vertices[3].u = u;
+            vertices[1].v = vertices[2].v = v;
+            if (surface->cutout) {
+                vertices[0].v = vertices[3].v = v;
+                vertices[1].v = vertices[2].v = 0;
+            } else if (surface->page_y == wall::kFirstRow) {
+                const float length = std::hypot(c[0] - b[0], c[2] - b[2]);
+                const float start_u = ((c[0] - b[0]) * a[0] + (c[2] - b[2]) * a[2]) / length *
+                    static_cast<float>(surface->width) / surface->repeat_width;
+                for (auto& vertex : vertices) vertex.u += start_u;
+                const float start_v = a[1] * static_cast<float>(surface->height) / surface->repeat_height;
+                for (auto& vertex : vertices) vertex.v = -start_v - vertex.v;
+            }
+        }
+        add_quad(vertices, rgb, two_sided, surface);
+    };
+
+    // The stock stage fills the screen in these shots. Give the authored
+    // scene its own backdrop even when the camera clips the room out.
+    const auto& vp = scene_->viewports[viewport];
+    if (room.corridor) {
+        Real3dScene::NightSky sky{viewport, {}, {}, {}};
+        // Transpose the view rotation to go from eye-space rays to world space.
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const size_t col = 4 * axis;
+            sky.origin[axis] = m[col] * vp.left + m[col + 1] * vp.top - m[col + 2];
+            sky.across[axis] = m[col] * (vp.right - vp.left);
+            sky.down[axis] = m[col + 1] * (vp.bottom - vp.top);
+        }
+        scene_->night_sky = sky;
+    } else {
+        constexpr float depth = 250.0f;
+        auto corner = [](float x, float y) {
+            return Real3dScene::Vertex{x * depth, y * depth, -depth, 0, 0, 0, 0, 0, 0};
+        };
+        add_quad({corner(vp.left, vp.bottom), corner(vp.right, vp.bottom),
+                  corner(vp.right, vp.top), corner(vp.left, vp.top)},
+                 {0.10f, 0.13f, 0.16f}, true);
+    }
+
+    const auto [left, near, right, far, y, gate_left, gate_right, view, corridor, gate_ready, gate_open,
+                photo_transform, platform, decor, mirror_platform, hide_gate_arrow, radar_open, photo_subject, radar_markers] = room;
+    (void)radar_markers;
+    (void)radar_open;
+    const float top = y + 5.0f;
+    // Cap all four stretches at the terrace height. The collision grid
+    // still has full-height perimeter walls and owns the operable gate.
+    const float wall_top = corridor && platform.rise > 0 ? y + platform.rise : top;
+    const Point floor{0.83f, 0.88f, 0.90f};
+    const Point side{0.78f, 0.88f, 0.91f};
+    const Point end{0.70f, 0.77f, 0.81f};
+    auto wall_panel = [&](Point a, Point b, Point c, Point d, Point rgb) {
+        const float trim = y + 0.95f;
+        Point top_a = a, top_d = d;
+        top_a[1] = top_d[1] = trim;
+        quad(a, top_a, top_d, d, {0.48f, 0.42f, 0.39f}, false, &cladding_tile);
+        quad(top_a, b, c, top_d, rgb, false, &wallpaper);
+    };
+    quad({left, y, near}, {left, y, far}, {right, y, far}, {right, y, near}, floor, false, &timber);
+    wall_panel({left, y, near}, {left, wall_top, near}, {left, wall_top, far}, {left, y, far}, side);
+    wall_panel({right, y, far}, {right, wall_top, far}, {right, wall_top, near}, {right, y, near}, side);
+    wall_panel({right, y, near}, {right, wall_top, near}, {left, wall_top, near}, {left, y, near}, end);
+    wall_panel({left, y, far}, {left, wall_top, far}, {gate_left, wall_top, far}, {gate_left, y, far}, end);
+    wall_panel({gate_right, y, far}, {gate_right, wall_top, far}, {right, wall_top, far}, {right, y, far}, end);
+    auto draw_prop = [&](const TestRoom::Tree& placement, std::span<const course_decor::Vertex> vertices,
+                         std::span<const course_decor::Face> faces, float bounds) {
+        const float ground = y + placement.elevation;
+        const float radius = bounds * placement.scale;
+        const auto centre = transform({placement.x, ground, placement.z});
+        const float depth = -centre.z;
+        if (depth < -radius ||
+            centre.x < vp.left * depth - radius * std::hypot(1.0f, vp.left) ||
+            centre.x > vp.right * depth + radius * std::hypot(1.0f, vp.right) ||
+            centre.y < vp.bottom * depth - radius * std::hypot(1.0f, vp.bottom) ||
+            centre.y > vp.top * depth + radius * std::hypot(1.0f, vp.top)) return;
+        std::vector<Real3dScene::Vertex> prop;
+        prop.reserve(vertices.size());
+        const float unit = 0.001f * placement.scale;
+        for (const auto& vertex : vertices) {
+            prop.push_back(transform({placement.x + vertex.x * unit, ground + vertex.y * unit,
+                                      placement.z + vertex.z * unit}));
+        }
+        Real3dScene::Polygon polygon{};
+        polygon.alpha = 1.0f;
+        polygon.viewport = static_cast<uint16_t>(viewport);
+        polygon.priority = scene_->viewports[viewport].priority;
+        for (const auto& face : faces) {
+            const auto& a = prop[face.a];
+            const auto& b = prop[face.b];
+            const auto& c = prop[face.c];
+            const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+            const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+            if ((uy * vz - uz * vy) * a.x + (uz * vx - ux * vz) * a.y + (ux * vy - uy * vx) * a.z >= 0)
+                continue;
+            polygon.r = static_cast<float>((face.rgb >> 16) & 255) / 255.0f;
+            polygon.g = static_cast<float>((face.rgb >> 8) & 255) / 255.0f;
+            polygon.b = static_cast<float>(face.rgb & 255) / 255.0f;
+            polygon.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+            scene_->vertices.insert(scene_->vertices.end(), {a, b, c});
+            scene_->polygons.push_back(polygon);
+        }
+    };
+    if (corridor) {
+        const auto [large_tree, corner_tree] = decor.trees(left, near, right, far);
+        auto draw_tree = [&](const TestRoom::Tree& tree) {
+            draw_prop(tree, course_decor::tree_vertices, course_decor::tree_faces, 7.0f);
+        };
+        draw_tree(large_tree);
+        if (decor.house_z != 0) {
+            if (!mirror_platform) draw_tree(corner_tree);
+            draw_prop({(left + right) * 0.5f, decor.house_z, 1.0f},
+                      course_decor::gingerbread_house_vertices, course_decor::gingerbread_house_faces, 6.5f);
+        } else {
+            draw_tree(corner_tree);
+        }
+        auto draw_platform = [&](bool mirrored) {
+            const auto [edge, deck_end, stair_run, rise] = platform;
+            const Point boards{0.71f, 0.55f, 0.39f}, fascia{0.47f, 0.37f, 0.29f};
+            constexpr float tread = TestRoom::Platform::tread;
+            const int steps = static_cast<int>(stair_run / tread);
+            const float riser = rise / static_cast<float>(steps + 1);
+            const auto world_x = [&](float x) { return mirrored ? left + right - x : x; };
+            auto deck_surface = [&](float x0, float z0, float x1, float z1, float height) {
+                const float a = world_x(mirrored ? x1 : x0);
+                const float b = world_x(mirrored ? x0 : x1);
+                quad({a, height, z0}, {a, height, z1}, {b, height, z1}, {b, height, z0},
+                     boards, false, &timber);
+            };
+            deck_surface(edge, near, right, deck_end, y + rise);
+            for (int tier = 0; tier <= steps; ++tier) {
+                const float offset = static_cast<float>(tier) * tread;
+                const float x = edge - offset, z = deck_end + offset;
+                const float height = y + rise - static_cast<float>(tier) * riser;
+                if (tier > 0) {
+                    deck_surface(x, near, x + tread, z, height);
+                    deck_surface(x + tread, z - tread, right, z, height);
+                }
+                const float below = tier == steps ? y : height - riser;
+                const float a = world_x(x), wall = world_x(right);
+                quad({a, below, near}, {a, height, near}, {a, height, z}, {a, below, z}, fascia, true, &timber);
+                quad({a, below, z}, {a, height, z}, {wall, height, z}, {wall, below, z}, fascia, true, &timber);
+            }
+        };
+        if (platform.rise > 0) {
+            draw_platform(false);
+            draw_tree(platform.tree(right, near));
+            if (mirror_platform) {
+                draw_platform(true);
+                draw_tree(platform.tree(left, near, true));
+            }
+        }
+    } else {
+        for (float z = near + 2.0f; z < far - 1.0f; z += 3.0f) {
+            const float centre = (left + right) / 2;
+            quad({centre - 0.06f, y + 0.015f, z}, {centre - 0.06f, y + 0.015f, z + 0.9f},
+                 {centre + 0.06f, y + 0.015f, z + 0.9f}, {centre + 0.06f, y + 0.015f, z},
+                 {0.62f, 0.59f, 0.44f});
+        }
+    }
+
+    // The posts and lintel stay in place after the barred panel opens.
+    auto box = [&](Point lo, Point hi, Point color) {
+        const auto [x0, y0, z0] = lo;
+        const auto [x1, y1, z1] = hi;
+        const Point edge{color[0] * 0.62f, color[1] * 0.62f, color[2] * 0.62f};
+        const Point cap{std::min(color[0] * 1.2f, 1.0f), std::min(color[1] * 1.2f, 1.0f),
+                        std::min(color[2] * 1.2f, 1.0f)};
+        quad({x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}, color);
+        quad({x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {x0, y0, z1}, color);
+        quad({x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, {x0, y0, z0}, edge);
+        quad({x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1}, edge);
+        quad({x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, cap);
+        quad({x0, y0, z1}, {x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, edge);
+    };
+    const Point frame{0.42f, 0.48f, 0.51f};
+    constexpr float post = 0.28f;
+    const float head = top - 0.42f;
+    box({gate_left - post, y, far - 0.38f}, {gate_left, top, far + 0.20f}, frame);
+    box({gate_right, y, far - 0.38f}, {gate_right + post, top, far + 0.20f}, frame);
+    box({gate_left, head, far - 0.32f}, {gate_right, top, far + 0.18f}, frame);
+    const Point beacon = gate_open ? Point{0.19f, 0.76f, 0.43f} :
+        gate_ready ? Point{1.0f, 0.69f, 0.18f} : Point{0.36f, 0.17f, 0.08f};
+    const float centre = (gate_left + gate_right) * 0.5f;
+    if (corridor) {
+        const float half = wreath_size * 0.5f, bottom = top - 0.21f - half, z = far - 0.36f;
+        // Keep the readiness light readable under the wreath.
+        box({centre - 0.28f, head + 0.09f, far - 0.40f}, {centre + 0.28f, top - 0.09f, far - 0.37f}, beacon);
+        quad({centre - half, bottom, z}, {centre - half, bottom + wreath_size, z},
+             {centre + half, bottom + wreath_size, z}, {centre + half, bottom, z}, {1, 1, 1}, true, &wreath);
+    } else {
+        box({centre - 0.42f, head + 0.09f, far - 0.38f},
+            {centre + 0.42f, top - 0.09f, far - 0.31f}, beacon);
+    }
+    if (!gate_open) {
+        const Point rails = gate_ready ? Point{0.79f, 0.51f, 0.19f} : Point{0.51f, 0.37f, 0.24f};
+        for (float x = gate_left + 0.12f; x < gate_right - 0.14f; x += 0.42f)
+            box({x, y, far - 0.14f}, {x + 0.14f, head, far + 0.08f}, rails);
+        for (float h : {0.38f, 2.15f, 3.85f})
+            box({gate_left, y + h, far - 0.23f}, {gate_right, y + h + 0.20f, far - 0.06f}, rails);
+    }
+    model.polygon_count = static_cast<uint32_t>(scene_->polygons.size()) - model.first_polygon;
+    if (model.polygon_count) scene_->models.push_back(model);
+}
+#endif
+
+void Real3dSceneBuilder::draw_santa_hat(const Real3dScene::Model& head, float alpha, bool preview) {
+    using namespace santa_hats;
+    struct Fit {
+        uint32_t head_address;
+        std::span<const Point> vertices;
+        std::span<const Face> faces;
+        float width, depth, height;
+        float x, y, z;
+    };
+    // The four fighter heads keep their model addresses between fighter select and gameplay.
+    // Spike's passenger has a separate head transform.
+    constexpr uint32_t kMikhailHead = 0x31f139, kMikhailHeadLow = 0x323080;
+    static constexpr Fit fits[] = {
+        {0x11c8a7, kPavelVertices, kPavelFaces, .233f, .213f, .252f, .003f, .0f, .102f}, // Spike
+        {0x102b63, kPavelVertices, kPavelFaces, .183f, .163f, .187f, .0f, .002f, .112f}, // Spike's passenger
+        {0x169925, kDormanVertices, kDormanFaces, .225f, .212f, .240f, .004f, .0f, .122f}, // Linda
+        {0x16de14, kDormanVertices, kDormanFaces, .230f, .216f, .242f, .001f, .0f, .116f}, // Tenshin
+        {0x172823, kPavelVertices, kPavelFaces, .237f, .215f, .255f, .003f, .0f, .120f}, // White
+        {kMikhailHead, kPavelVertices, kPavelFaces, .238f, .239f, .235f, -.024f, .0f, .126f},
+        {kMikhailHeadLow, kPavelVertices, kPavelFaces, .238f, .239f, .235f, -.024f, .0f, .126f},
+    };
+    const auto fit = std::ranges::find(fits, head.address, &Fit::head_address);
+    if (fit == std::end(fits) || alpha <= 0) return;
+    if ((head.address == kMikhailHead || head.address == kMikhailHeadLow) && !preview) {
+        // The final boss shares this head. The playable fighter uses the hair tile in a player-seat atlas.
+        constexpr uint32_t kTextureLocation = 0x100fbfu; // upload header: X bits 0-5, Y bits 7-11, page bit 20
+        const auto polygons = std::span(scene_->polygons).subspan(head.first_polygon);
+        const bool player_hair = std::ranges::any_of(polygons, [&](const auto& p) {
+            if (!p.textured) return false;
+            const uint32_t location = p.tx / 32 | ((p.ty / 32) << 7) | ((p.page_y / 1024) << 20);
+            return std::ranges::any_of(mikhail_atlases_, [&](uint32_t atlas) {
+                return atlas != 0 && (atlas & kTextureLocation) == location;
+            });
+        });
+        if (!player_hair) return;
+    }
+
+    // Keep the hat in the head's polygon range so motion interpolation uses exactly the same transform.
+    const auto& m = head.matrix.m;
+    constexpr size_t vertex_capacity = std::max(std::size(kPavelVertices), std::size(kDormanVertices));
+    std::array<Real3dScene::Vertex, vertex_capacity> vertices;
+    for (size_t i = 0; i < fit->vertices.size(); ++i) {
+        const Point& point = fit->vertices[i];
+        const float x = fit->x + point.x * (fit->width / 10000);
+        const float y = fit->y + point.y * (fit->depth / 10000);
+        const float z = fit->z + point.z * (fit->height / 10000);
+        vertices[i] = {m[0] * x + m[4] * y + m[8] * z + m[12],
+                       m[1] * x + m[5] * y + m[9] * z + m[13],
+                       m[2] * x + m[6] * y + m[10] * z + m[14], 0, 0, 0, 0, 0, 0};
+    }
+
+    Real3dScene::Polygon polygon{};
+    polygon.alpha = alpha;
+    polygon.poly_alpha = alpha < 1.0f;
+    polygon.lit = true;
+    polygon.fog = 1.0f;
+    polygon.viewport = head.viewport;
+    polygon.priority = scene_->viewports[head.viewport].priority;
+    for (const Face& face : fit->faces) {
+        const auto& a = vertices[face.a];
+        const auto& b = vertices[face.b];
+        const auto& c = vertices[face.c];
+        const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+        const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+        const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        if (nx * a.x + ny * a.y + nz * a.z >= 0) continue;
+        const float length = std::hypot(nx, ny, nz);
+        polygon.r = static_cast<float>(face.rgb >> 16) / 255;
+        polygon.g = static_cast<float>((face.rgb >> 8) & 255) / 255;
+        polygon.b = static_cast<float>(face.rgb & 255) / 255;
+        polygon.first_vertex = static_cast<uint32_t>(scene_->vertices.size());
+        for (const auto* vertex : {&a, &b, &c})
+            scene_->vertices.push_back({vertex->x, vertex->y, vertex->z, 0, 0, 0, nx / length, ny / length, nz / length});
+        scene_->polygons.push_back(polygon);
+    }
 }
 
 // ---- Viewports and nodes ----
@@ -357,11 +920,20 @@ void Real3dSceneBuilder::walk_viewports(uint32_t addr) {
             planes_[1] /= widen;
             planes_[5] /= widen;
         }
-        // Widescreen HUD (set_hud_viewport): the game's HUD viewport, its picture `hud_by_` pixels right.
+        // Widescreen HUD (set_hud_viewport): the game's HUD viewport, its picture `hud_by_` pixels right. Over the
+        // whole screen (the radar as usual, opened out above): the picture moved inside it. A box of its own (the
+        // radar zoomed in its frame, Start in play; issue 49): the box moved, or the picture would be cut off at
+        // the box's old place.
         if (hud_by_ > 0 && addr == hud_viewport_ && vp.priority == hud_priority_ && vp.width > 0) {
-            const float per = (vp.right - vp.left) / vp.width;
-            vp.left -= per * static_cast<float>(hud_by_);
-            vp.right -= per * static_cast<float>(hud_by_);
+            const float by = static_cast<float>(hud_by_);
+            if (vp.x <= 0 && vp.x + vp.width >= static_cast<float>(kScreenWidth) - 1.0f) {
+                const float per = (vp.right - vp.left) / vp.width;
+                vp.left -= per * by;
+                vp.right -= per * by;
+            } else {
+                vp.x += by;
+                vp.spot_x += by;
+            }
         }
         const size_t first_model = models_.size();
         attribs_ = {};
@@ -373,6 +945,26 @@ void Real3dSceneBuilder::walk_viewports(uint32_t addr) {
         const uint32_t eye = node[0x15] & 0xFFF;
         if (eye == 0) {
             multiply_matrix(0);
+#ifdef SPIKEOUT_TEST_COURSE
+            if (test_room_ && test_room_->photo_transform && vp.priority == 0 &&
+                vp.width >= 495 && vp.height >= 383) {
+                // Change the main camera before walking the models, so visibility
+                // and level of detail are computed from the same eye as the room.
+                const Mat4& change = *test_room_->photo_transform;
+                matrix_ = change * matrix_;
+                // The passenger may start outside the tight composition.
+                // Keep a margin when collecting photos' actor meshes.
+                if (test_room_->photo_subject) {
+                    planes_[1] *= 0.35f;
+                    planes_[3] *= 0.35f;
+                    planes_[5] *= 0.35f;
+                    planes_[7] *= 0.35f;
+                }
+                const auto sun = vp.sun;
+                for (int row = 0; row < 3; ++row)
+                    vp.sun[row] = change.m[row] * sun[0] + change.m[4 + row] * sun[1] + change.m[8 + row] * sun[2];
+            }
+#endif
             coord_sys_ = matrix_;
         } else {
             coord_sys_ = matrix_;
@@ -619,6 +1211,120 @@ void Real3dSceneBuilder::reset_rotation() {
     matrix_ = matrix_ * inv * coord_sys_;
 }
 
+bool Real3dSceneBuilder::build_fighter_idle(const Real3d& mem, Real3dScene& scene, bool santa_hat) {
+    // The body is one viewport. The held sword is submitted separately.
+    size_t body = viewport_models_.size();
+    const ModelRef* root = nullptr;
+    for (size_t i = 0; i < viewport_models_.size(); ++i) {
+        const auto [begin, count] = viewport_models_[i];
+        const auto refs = std::span(models_).subspan(begin, count);
+        const auto waist = std::ranges::find(refs, 0x32035Cu, &ModelRef::addr);
+        if (waist != refs.end() && std::ranges::find(refs, 0x31F139u, &ModelRef::addr) != refs.end()) {
+            root = &*waist;
+            body = i;
+            break;
+        }
+    }
+    if (!root) return false;
+    std::vector<const ModelRef*> swords;
+    for (const auto& ref : models_) {
+        if (ref.addr != 0x5C0159 && ref.addr != 0x5C00EA) continue;
+        const auto& p = ref.matrix.m;
+        const auto& r = root->matrix.m;
+        if (std::hypot(p[12] - r[12], p[13] - r[13], p[14] - r[14]) < 2.0f)
+            swords.push_back(&ref);
+    }
+    if (swords.size() != 2) return false;
+
+    scene = {};
+    auto& view = scene.viewports.emplace_back();
+    view.x = 278; view.y = 105; view.width = 218; view.height = 195;
+    view.top = .36f; view.bottom = -view.top;
+    view.right = view.top * view.width / view.height; view.left = -view.right;
+    view.cota = view.height / (2 * view.top);
+    view.sun = {-.45f, .38f, .81f};
+    view.sun_intensity = .65f; view.ambient = .45f;
+
+    const auto& r = root->matrix.m;
+    auto center = Mat4::identity();
+    center.m[12] = -r[12]; center.m[13] = -r[13]; center.m[14] = -r[14];
+    auto turn = Mat4::identity();
+    // Frame the side that leaves the face and the blade visible during idle.
+    constexpr float angle = 2.42f;
+    turn.m[0] = turn.m[10] = std::cos(angle);
+    turn.m[2] = -std::sin(angle); turn.m[8] = -turn.m[2];
+    auto position = Mat4::identity();
+    position.m[13] = -.04f; position.m[14] = -3.65f;
+    constexpr float tilt = .28f;
+    auto pitch = Mat4::identity();
+    pitch.m[5] = pitch.m[10] = std::cos(tilt);
+    pitch.m[6] = std::sin(tilt); pitch.m[9] = -pitch.m[6];
+    const Mat4 camera = position * pitch * turn * center;
+
+    mem_ = &mem;
+    scene_ = &scene;
+    float foot_floor = view.top;
+    auto draw = [&](const ModelRef& original) {
+        auto ref = original;
+        ref.matrix = camera * ref.matrix;
+        // The game submits its deformed cloth from the gameplay camera.
+        // Keep its reverse faces visible when the preview swings around it.
+        ref.preview_cloth = ref.addr < 0x100000;
+        const auto first = static_cast<uint32_t>(scene.polygons.size());
+        const auto first_vertex = scene.vertices.size();
+        decode_model(0, ref);
+        const bool foot = ref.addr == 0x31ECD2 || ref.addr == 0x31EB53 ||
+                          ref.addr == 0x321172 || ref.addr == 0x3210AB;
+        if (foot) {
+            for (const auto& vertex : std::span(scene.vertices).subspan(first_vertex))
+                if (vertex.z < 0) foot_floor = std::min(foot_floor, vertex.y / -vertex.z);
+        }
+        if (santa_hat && ref.addr == 0x31F139) {
+            Real3dScene::Model head;
+            head.address = ref.addr;
+            head.matrix = ref.matrix;
+            head.first_polygon = first;
+            draw_santa_hat(head, ref.alpha, true);
+        }
+    };
+    const auto [begin, count] = viewport_models_[body];
+    for (const auto& ref : std::span(models_).subspan(begin, count)) draw(ref);
+    for (const auto* sword : swords) draw(*sword);
+
+    // Place the lowest visible sole on the same baseline for every pose.
+    // Shift the projection as a unit so the native joints and grip stay intact.
+    if (foot_floor < view.top) {
+        constexpr float floor = -.335f;
+        for (auto& vertex : scene.vertices)
+            vertex.y += (floor - foot_floor) * -vertex.z;
+    }
+    return !scene.polygons.empty();
+}
+
+void Real3dSceneBuilder::build_preview(const Real3d& mem, Real3dScene& scene,
+                                       const Real3dScene::Viewport& viewport,
+                                       std::span<const PreviewModel> models) {
+    scene = {};
+    scene.viewports.push_back(viewport);
+    scene.stats.viewports = 1;
+    mem_ = &mem;
+    scene_ = &scene;
+    for (const auto& model : models) {
+        ModelRef ref{model.pose, model.address};
+        ref.page = model.texture_page;
+        const auto start = static_cast<uint32_t>(scene.polygons.size());
+        decode_model(0, ref);
+        if (model.santa_hat) {
+            Real3dScene::Model head;
+            head.address = model.address;
+            head.matrix = model.pose;
+            head.first_polygon = start;
+            draw_santa_hat(head, 1.0f, true);
+        }
+        ++scene.stats.models;
+    }
+}
+
 // ---- Polygons ----
 
 void Real3dSceneBuilder::decode_model(size_t viewport, const ModelRef& model) {
@@ -714,7 +1420,7 @@ void Real3dSceneBuilder::decode_model(size_t viewport, const ModelRef& model) {
             // two-sided one shows its back, lit from that side (Supermodel).
             const auto p0 = transform(v[0]);
             const bool back = p0[0] * face[0] + p0[1] * face[1] + p0[2] * face[2] > 0;
-            const bool double_sided = h[1] & 0x10;
+            const bool double_sided = (h[1] & 0x10) || model.preview_cloth;
             if (back && !double_sided) {
                 if (last) break;
                 continue;

@@ -6,12 +6,44 @@
 
 #include "runtime/moira_state.hpp"
 
+#include "minimp3.h"
+
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstdio>
 #include <stdexcept>
 
 namespace m3 {
+
+namespace {
+
+std::span<const int16_t> mikhail_voice() {
+    static const auto pcm = [] {
+        constexpr uint8_t mp3[] = {
+#include "mikhail_announcer.inc"
+        };
+        mp3dec_t decoder{};
+        mp3dec_init(&decoder);
+        std::vector<int16_t> samples;
+        std::array<mp3d_sample_t, MINIMP3_MAX_SAMPLES_PER_FRAME> frame{};
+        size_t pos = 0;
+        while (pos < sizeof mp3) {
+            mp3dec_frame_info_t info{};
+            const int count = mp3dec_decode_frame(&decoder, mp3 + pos, static_cast<int>(sizeof mp3 - pos),
+                                                  frame.data(), &info);
+            if (info.frame_bytes <= 0) break;
+            pos += static_cast<size_t>(info.frame_bytes);
+            if (count == 0) continue;
+            if (info.channels != 1 || info.hz != Scsp::kSampleRate) return std::vector<int16_t>{};
+            samples.insert(samples.end(), frame.begin(), frame.begin() + count);
+        }
+        return samples;
+    }();
+    return pcm;
+}
+
+} // namespace
 
 class SoundBoard::Cpu : public SavedMoira {
 public:
@@ -37,6 +69,7 @@ SoundBoard::~SoundBoard() = default;
 void SoundBoard::reset() {
     std::copy_n(program_.begin(), std::min<std::size_t>(16, program_.size()), ram1_.begin()); // the vectors
     ctrl_ = 0;
+    announcer_ = {};
     cpu_->reset(); // fetches SSP and PC from address 0
     cpu_->setClock(static_cast<moira::i64>(samples_ * kCyclesPerSample));
 }
@@ -56,6 +89,11 @@ std::string SoundBoard::describe() const {
 
 void SoundBoard::midi_in(uint8_t byte) {
     ++midi_bytes;
+    if (byte == kAnnouncerPadding) return;
+    if (byte == kMikhailAnnouncer) {
+        announcer_ = mikhail_voice();
+        return;
+    }
     scsp1_.midi_in(byte);
     if (dsb_) dsb_->midi_in(byte);
 }
@@ -65,7 +103,8 @@ void SoundBoard::midi_in(uint8_t byte) {
 // output"), at the decoder's own volume. Not through the SCSPs' external
 // inputs: Spikeout never sets slots 16/17's effect levels, which carry
 // them, so the music would be silent.
-void SoundBoard::render(int16_t* out, std::size_t frames, int channels) {
+void SoundBoard::render(int16_t* out, std::size_t frames, int channels,
+                        int32_t* stream_effects, int32_t* stream_music) {
     auto clamp16 = [](int32_t v) { return static_cast<int16_t>(std::clamp(v, -32768, 32767)); };
     music_.assign(2 * frames, 0);
     if (dsb_) dsb_->render(music_.data(), frames);
@@ -73,6 +112,22 @@ void SoundBoard::render(int16_t* out, std::size_t frames, int channels) {
         int32_t fl, fr, rl, rr;
         scsp1_.sample(fl, fr);
         scsp2_.sample(rl, rr);
+        if (!announcer_.empty()) {
+            const auto voice = announcer_.front();
+            announcer_ = announcer_.subspan(1);
+            fl += voice;
+            fr += voice;
+            rl += voice;
+            rr += voice;
+        }
+        if (stream_effects) {
+            stream_effects[2 * i] = (fl + rl) / 2;
+            stream_effects[2 * i + 1] = (fr + rr) / 2;
+        }
+        if (stream_music) {
+            stream_music[2 * i] = music_[2 * i] / 2;
+            stream_music[2 * i + 1] = music_[2 * i + 1] / 2;
+        }
         if (sound_volume_ != 100) {
             fl = fl * sound_volume_ / 100;
             fr = fr * sound_volume_ / 100;
@@ -189,6 +244,7 @@ void SoundBoard::state(State& s) {
     // (its 68000 is run to the samples made, a sample at a time: a count far from its clock had it run billions of
     // cycles at the next sample, the game stood, as the music board's did: the fuzz test's finding)
     if (s.loading()) {
+        announcer_ = {}; // A new confirm event can start it after a load.
         const auto clock = static_cast<uint64_t>(cpu_->getClock());
         const uint64_t target = samples_ * kCyclesPerSample;
         if (samples_ > (uint64_t{1} << 40) || target + kCpuHz < clock || target > clock + kCpuHz)

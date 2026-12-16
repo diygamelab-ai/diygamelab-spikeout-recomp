@@ -22,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace m3 {
@@ -33,15 +34,31 @@ class TilegenRenderer {
 public:
     static constexpr int kWidth = 496, kHeight = 384;
 
+    // Replace pixels of an existing arcade tile with authored character art.
+    // A zero pixel removes the original tile pixel, exposing the game picture
+    // below. Partial alpha uses premultiplied RGB. The replacement follows
+    // the tile's native widescreen HUD shift.
+    struct NativeArtPatch {
+        int x = 0, y = 0, width = 0, height = 0;
+        std::vector<uint32_t> pixels;
+        bool under_3d = false;
+        // With under_3d, zero pixels can restore the native scanline from a
+        // clean eight-pixel strip outside the patch (including any gradient).
+        int background_sample_x = -1;
+    };
+    void set_native_art(std::vector<NativeArtPatch> patches) { native_art_ = std::move(patches); }
+
     TilegenRenderer();
 
-    // Clears both images (transparent).
-    void begin_frame();
+    // Clears both images (transparent). Optionally also makes a broadcast
+    // overlay without the other players' redundant HUD strips.
+    void begin_frame(bool filter_teammate_hud = false);
     // Draws display line `line` (0-383) from the current RAM and registers
     // (widescreen: and `sides`, the game's own columns past the screen).
     void draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
                    const TileSides* sides = nullptr);
     void draw_line(const Bus& bus, int line);
+    void clear_top_rows(int first, int last);
     // The frame drawn again, whole, from the layers as they are (the window's menu: the picture shape or the
     // Widescreen HUD changed, the game held); its scroll counts as they were (not a frame more).
     void redraw(const Bus& bus);
@@ -49,6 +66,7 @@ public:
     // Pixels as 0xAARRGGBB; alpha 0 where nothing was drawn.
     std::span<const uint32_t> bottom() const { return bottom_; }
     std::span<const uint32_t> top() const { return top_; }
+    std::span<const uint32_t> broadcast_top() const { return broadcast_top_.empty() ? top_ : broadcast_top_; }
     // Black, then the layers below the 3D, the 3D picture (`three_d`, same
     // size, alpha 0 where empty; may be empty), then the layers above.
     void composite(std::span<uint32_t> out, std::span<const uint32_t> three_d = {}) const {
@@ -130,7 +148,8 @@ public:
                          std::span<uint32_t> out);
 
 private:
-    std::vector<uint32_t> bottom_, top_;
+    std::vector<NativeArtPatch> native_art_;
+    std::vector<uint32_t> bottom_, top_, broadcast_top_;
     int extend_ = 0, next_extend_ = 0;
     std::vector<uint32_t> bottom_side_, top_side_;
     std::vector<uint32_t> bottom_own_, top_own_;

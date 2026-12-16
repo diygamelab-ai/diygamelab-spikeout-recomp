@@ -31,13 +31,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert body.get('viewerSeat')==0 and isinstance(body.get('played'),bool)
             if body['gameSession']=='1234567890abcdef' and body['tickets']:assert body['played'] is True
             response={'names':[{'seat':1,'username':'AllowedFriend'}] if body['tickets'] else []}
+            if body.get('friendlyFire') and body['tickets']:
+                response['friendlyFire']=[{'seat':1,'receipt':'sealed-room-identity'}]
+        elif self.path=='/v1/social/friendly-fire-sync':
+            assert self.headers.get('Authorization')=='Bearer g_test'
+            assert body['gameSession']=='1234567890abcdef'
+            assert body['opponents']==[{'receipt':'sealed-room-identity','hits':2,'hp':75,'ko':1}]
+            tries=sum(path==self.path for path,_,_ in self.requests)
+            if tries==1:status,response=503,{'error':'Simulated unavailable server'}
+            elif tries==2:response={'ok':True,'uploadId':'wrong'}
+            elif tries==3:response={'ok':True,'uploadId':body['uploadId']}
+            else:response={'ok':True,'uploadId':body['uploadId'],'timingSaved':True}
+            assert body['startedAt']==1796870000000 and body['endedAt']==1796870600000
         elif self.path=='/v2/voice/credentials':
             assert body.get('roomGrant') in ('initial-grant','renewed-grant')
             response={'roomId':'r'*24,'credentialId':'renewed-credential' if body['roomGrant']=='renewed-grant' else 'initial-credential',
                 'expiresAt':int(time.time()*1000)+28800000,'iceServers':[{'username':'test-turn','credential':'test-secret','urls':['turn:127.0.0.1:3478?transport=udp']}]}
         elif self.path=='/v1/game/presence':
             time.sleep(.2)
-            status,response=503,{'error':'simulated telemetry outage'}
+            if any(path=='/v1/game/reset-voice' for path,_,_ in self.requests):
+                status,response=401,{'error':'Sign in required'}
+            else:
+                status,response=503,{'error':'simulated telemetry outage'}
         elif self.path in ('/v1/game/closed','/v1/game/reset-voice','/v1/game/logout'):response={'ok':True}
         elif self.path.endswith('/grant'):response={'roomGrant':'renewed-grant'}
         elif self.path=='/v1/login':
@@ -79,7 +94,9 @@ with http.server.HTTPServer(('127.0.0.1',0),Handler) as server,http.server.HTTPS
         elif social_test:
             assert any(path=='/v1/social/ticket' for path,_,_ in requests)
             assert any(path=='/v1/social/resolve' for path,_,_ in requests)
-            print('PASS: background social state, room identity and sign-out isolation')
+            syncs=[body for path,body,_ in requests if path=='/v1/social/friendly-fire-sync']
+            assert len(syncs)==4 and all(s==syncs[0] for s in syncs), 'All attempts must retry the same durable summary'
+            print('PASS: room identity, local persistence, retries and acknowledged startup sync')
         else:
             assert len(requests)==9,'Expected five legacy logins, two game logins and two room requests'
             print('PASS: actual HTTP client metadata, backend compatibility, credentials and room grants')

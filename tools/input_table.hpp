@@ -177,6 +177,17 @@ public:
                 return false;
         return true;
     }
+    // Whether any of the first `boards` boards' inputs of `frame` have been let go (forget_before; a held frame's never
+    // are): never all_set then, however long waited.
+    bool let_go(uint64_t frame, std::size_t boards) const {
+        std::lock_guard guard(lock_);
+        for (std::size_t i = 0; i < boards && i < boards_.size(); ++i) {
+            const Board& b = boards_[i];
+            const bool held = b.hold_from && frame >= *b.hold_from && (!b.hold_until || frame < *b.hold_until);
+            if (b.known && frame < b.first && !held) return true;
+        }
+        return false;
+    }
     // Packets guessed too (tools::NodeCheck: a cabinet out of the team spoken for, its packet guessed until its real one
     // comes, docs/slow-players.md step 5): a frame with one guessed and not yet confirmed (right or wrong) isn't settled
     // either, as a frame with a guessed input isn't. Without, a switch (a shadow loaded, pinned) came on a frame
@@ -254,6 +265,7 @@ public:
             Board& b = boards_[board];
             b.hold_from = frame;
             b.hold_until.reset();
+            b.hold_closed = false;
             b.held = in;
             b.held_read_to = 0;
             b.hold_last_until = frame + last_frames;
@@ -274,10 +286,13 @@ public:
     // step until a whole state put it back (2026-11-14, issue 24's tests: 1 run in 8). Now those frames are guesses of
     // the held inputs, checked as the player's come (gone back for if they differ), and any already set that differ
     // from what was read, wrong at once.
-    void hold_until(std::size_t board, uint64_t frame) {
+    void hold_until(std::size_t board, uint64_t frame, bool final = false) {
         std::lock_guard guard(lock_);
         Board& b = boards_[board];
-        if (!b.hold_from) return;
+        if (!b.hold_from || b.hold_closed) return;
+        // Once an arcade retirement has returned to neutral, a later
+        // cabinet handover can never extend the old retirement inputs.
+        b.hold_closed = final;
         b.hold_until = frame;
         if (b.held_read_to >= frame) // (the case below: said, for the logs)
             std::printf("inputs: board %zu's hold cut at frame %llu, frames to %llu already read as held\n", board + 1,
@@ -365,6 +380,7 @@ private:
         uint64_t first = 0, next = 0;
         bool known = false; // any set yet
         std::optional<uint64_t> hold_from, hold_until;
+        bool hold_closed = false;
         Inputs held;
         uint64_t hold_last_until = 0; // (hold_from's last_frames: to there, the input before the hold)
         std::optional<Inputs> held_last; // (that input, once in)

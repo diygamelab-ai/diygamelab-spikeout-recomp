@@ -9,6 +9,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,12 +20,18 @@ class BotProcesses {
 public:
     static constexpr std::size_t kCount = 3;
     enum class State { closed, waiting, joining, seated, closing };
+    struct Replacement {
+        std::string previous_name;
+        spikebot::Fighter fighter;
+    };
     struct Bot {
         SDL_Process* process = nullptr;
         State state = State::closed;
         std::string name, output, reason;
         std::size_t seat = net::kMaxSeats;
-        bool attempted = false, in_progress = false, seat_ready = false;
+        uint8_t replacement_seat = net::kMaxSeats;
+        uint64_t replacement_token = 0;
+        bool attempted = false, in_progress = false, seat_ready = false, mikhail_account = false;
         spikebot::Fighter fighter = spikebot::Fighter::spike;
         spikebot::Order order = spikebot::kDefaultOrder;
         int requested = spikebot::message(spikebot::kDefaultOrder), received = requested;
@@ -39,13 +46,17 @@ public:
     bool has_waiting() const { return has_state(State::waiting); }
     bool has_joining() const { return has_state(State::joining); }
 
-    bool open(spikebot::Fighter fighter, bool in_progress) {
+    bool open(spikebot::Fighter fighter, bool in_progress,
+              uint8_t replacement_seat = net::kMaxSeats, uint64_t replacement_token = 0) {
+        if (fighter == spikebot::Fighter::mikhail && !mikhail_account_) return false;
         for (Bot& bot : bots_) {
             if (bot.state != State::closed) continue;
             bot = {};
             bot.state = State::waiting;
             bot.fighter = fighter;
             bot.in_progress = in_progress;
+            bot.replacement_seat = replacement_seat;
+            bot.replacement_token = replacement_token;
             char name[11];
             std::snprintf(name, sizeof(name), "BOT-%06X", SDL_rand_bits() & 0xFFFFFFu);
             bot.name = name;
@@ -55,6 +66,13 @@ public:
     }
 
     const std::array<Bot, kCount>& bots() const { return bots_; }
+    const auto& replacements() const { return replacements_; }
+
+    void release_failed_replacements(net::Session& session) {
+        for (auto& bot : bots_)
+            if (bot.state == State::closed && bot.replacement_token)
+                session.cancel_bot_replacement(std::exchange(bot.replacement_token, 0));
+    }
 
     static std::string status(const Bot& bot) {
         switch (bot.state) {
@@ -67,17 +85,36 @@ public:
         return {};
     }
 
+    void set_mikhail_account(bool allowed) {
+        mikhail_account_ = allowed;
+        for (Bot& bot : bots_) {
+            if (bot.fighter != spikebot::Fighter::mikhail || bot.mikhail_account == allowed) continue;
+            if (write(bot, allowed ? spikebot::kAccountOn : spikebot::kAccountOff)) bot.mikhail_account = allowed;
+        }
+    }
+
     void launch(const std::string& program, const std::string& rom, uint64_t session, std::size_t owner,
                 const net::Address& lan, uint8_t seats, const std::string& code, const std::string& lobby, uint64_t rollback, bool in_progress,
-                const std::vector<std::string>& extra_args = {}, bool arcade_link = false) {
+                const std::vector<std::string>& extra_args = {}, bool arcade_link = false, bool mikhail_room = false) {
         for (Bot& bot : bots_) {
             if (bot.state != State::waiting || bot.in_progress != in_progress) continue;
+            if (bot.fighter == spikebot::Fighter::mikhail && !mikhail_room) {
+                stop(bot, "Mikhail needs a DIY Game Lab room with extra fighters");
+                continue;
+            }
+            if (bot.fighter == spikebot::Fighter::mikhail && !mikhail_account_) {
+                stop(bot, "Sign in under Player Account to use Mikhail");
+                continue;
+            }
             bot.attempted = true;
             char id[17];
             std::snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(session));
             std::vector<std::string> args{program, "--headless-teammate", rom, "--bot-teammate", bot.name,
                                           std::to_string(owner), id, "--bot-fighter", std::to_string(static_cast<int>(bot.fighter))};
             if (in_progress) args.push_back("--bot-in-progress");
+            if (mikhail_room) args.push_back("--mikhail");
+            if (bot.replacement_token)
+                args.insert(args.end(), {"--bot-replacement", std::to_string(bot.replacement_seat), std::to_string(bot.replacement_token)});
             if (arcade_link) {
                 args.insert(args.end(), {"--direct-join", code.empty() ? lan.str() : "code:" + code});
                 if (!code.empty()) args.insert(args.end(), {"--lobby", lobby});
@@ -103,6 +140,8 @@ public:
             SDL_DestroyProperties(props);
             if (bot.process) {
                 bot.state = State::joining;
+                if (bot.fighter == spikebot::Fighter::mikhail && write(bot, spikebot::kAccountOn))
+                    bot.mikhail_account = true;
                 std::printf("bot: %s joining (PID %lld)\n", bot.name.c_str(),
                             static_cast<long long>(SDL_GetNumberProperty(SDL_GetProcessProperties(bot.process), SDL_PROP_PROCESS_PID_NUMBER, 0)));
             } else {
@@ -138,6 +177,7 @@ public:
                 if (seats[seat].name == bot.name && seats[seat].state == net::Session::SeatView::State::playing) {
                     bot.state = State::seated;
                     bot.seat = seat;
+                    if (bot.replacement_token) replacements_[seat].reset();
                     break;
                 }
             }
@@ -175,6 +215,16 @@ public:
         return closed;
     }
 
+    void remove(std::size_t seat, const std::string& name, bool allow_replacement = false) {
+        for (auto& bot : bots_) {
+            if (bot.state == State::seated && bot.seat == seat && bot.name == name) {
+                if (allow_replacement) replacements_[seat] = Replacement{name, bot.fighter};
+                stop(bot, "Removed by the host");
+                return;
+            }
+        }
+    }
+
     void leave() {
         for (Bot& bot : bots_) {
             bot.attempted = false;
@@ -183,6 +233,7 @@ public:
         started_ = false;
         selected_ = net::kMaxSeats;
         all_ = false;
+        replacements_ = {};
     }
 
     void shutdown() {
@@ -262,6 +313,8 @@ public:
     }
 
 private:
+    bool mikhail_account_ = false;
+
     bool has_state(State state) const {
         return std::any_of(bots_.begin(), bots_.end(), [state](const Bot& bot) { return bot.state == state; });
     }
@@ -297,6 +350,7 @@ private:
                 }
                 if (line == "bot-control: seated") bot.seat_ready = true;
                 if (line.find("no unused cabinet") != std::string_view::npos) bot.reason = "No unused cabinet";
+                if (line.find("no Bot replacement is reserved") != std::string_view::npos) bot.reason = "The Bot seat is no longer reserved";
                 if (line.find("game is full") != std::string_view::npos || line.find("room is full") != std::string_view::npos)
                     bot.reason = "Room full";
                 if (line.find("DIY Game Lab version required.") != std::string_view::npos) bot.reason = "Room requires voice-capable players";
@@ -343,6 +397,7 @@ private:
     }
 
     std::array<Bot, kCount> bots_{};
+    std::array<std::optional<Replacement>, net::kMaxSeats> replacements_{};
     std::size_t selected_ = net::kMaxSeats;
     bool all_ = false, started_ = false;
 };

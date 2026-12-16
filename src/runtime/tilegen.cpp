@@ -32,9 +32,10 @@ Offset colour_offset(uint32_t reg) { // signed 8 bits each, doubled
 
 TilegenRenderer::TilegenRenderer() : bottom_(kWidth * kHeight), top_(kWidth * kHeight) {}
 
-void TilegenRenderer::begin_frame() {
+void TilegenRenderer::begin_frame(bool filter_teammate_hud) {
     std::fill(bottom_.begin(), bottom_.end(), 0u);
     std::fill(top_.begin(), top_.end(), 0u);
+    broadcast_top_.assign(filter_teammate_hud ? top_.size() : 0, 0u);
     extend_ = next_extend_;
     row_look_ = {};
     const auto side = static_cast<std::size_t>(2 * extend_ * kHeight);
@@ -61,6 +62,20 @@ void TilegenRenderer::redraw(const Bus& bus) {
     for (int line = 0; line < kHeight; ++line) draw_line(bus, line);
     scroll_seen_ = seen;
     scroll_still_ = still;
+}
+
+void TilegenRenderer::clear_top_rows(int first, int end) {
+    first = std::clamp(first, 0, kHeight);
+    end = std::clamp(end, first, kHeight);
+    std::fill(top_.begin() + first * kWidth, top_.begin() + end * kWidth, 0u);
+    if (!broadcast_top_.empty())
+        std::fill(broadcast_top_.begin() + first * kWidth, broadcast_top_.begin() + end * kWidth, 0u);
+    if (extend_ > 0) {
+        const int stride = 2 * extend_;
+        std::fill(top_side_.begin() + first * stride, top_side_.begin() + end * stride, 0u);
+        std::fill(top_own_.begin() + first * stride, top_own_.begin() + end * stride, 0u);
+        std::fill(top_real_.begin() + first, top_real_.begin() + end, uint8_t{0});
+    }
 }
 
 void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<uint32_t, 64>& regs, int line,
@@ -273,6 +288,10 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                 base = entry & 0x7F00;
             }
             uint32_t* out;
+            uint32_t* broadcast = nullptr;
+            if (!side && l.above && !broadcast_top_.empty() &&
+                !(sides && sides->hud_teammate(l.index, static_cast<int>(py / 8), static_cast<int>(px / 8))))
+                broadcast = broadcast_top_.data() + row + sx;
             uint32_t* moved = nullptr; // (Widescreen HUD: its pixels there too, and where they were marked)
             uint8_t* home = nullptr;
             uint32_t* under = nullptr; // (and what was under them: the layers drawn before)
@@ -301,6 +320,7 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                         std::copy_n(out, n, under), std::fill_n(moved, n, c), std::fill_n(home, n, uint8_t{1});
                     }
                     std::fill_n(out, n, c);
+                    if (broadcast) std::fill_n(broadcast, n, c);
                 }
                 sx += static_cast<int>(n);
                 continue;
@@ -309,8 +329,38 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
                 if (const uint32_t c = pixel_colour(base, pixels[fx])) { // (0: transparent)
                     if (moved) under[i] = out[i], moved[i] = c, home[i] = 1;
                     out[i] = c;
+                    if (broadcast) broadcast[i] = c;
                 }
             sx += static_cast<int>(n);
+        }
+    }
+    // Replace native character cells before the 2D and 3D pictures are composited.
+    for (const auto& patch : native_art_) {
+        if (line < patch.y || line >= patch.y + patch.height || patch.width <= 0 ||
+            patch.pixels.size() != static_cast<size_t>(patch.width) * patch.height) continue;
+        for (int x = std::max(0, patch.x); x < std::min(kWidth, patch.x + patch.width); ++x) {
+            const uint32_t colour = patch.pixels[static_cast<size_t>(line - patch.y) * patch.width + x - patch.x];
+            const size_t home_index = static_cast<size_t>(line) * kWidth + x;
+            if (patch.under_3d) {
+                top_[home_index] = 0;
+                const int sample = patch.background_sample_x;
+                bottom_[home_index] = !colour && sample >= 0 && sample <= kWidth - 8
+                    ? bottom_[row + sample + (x & 7)] : colour;
+                if (!broadcast_top_.empty()) broadcast_top_[home_index] = 0;
+            } else {
+                top_[home_index] = colour;
+                if (!broadcast_top_.empty()) broadcast_top_[home_index] = colour;
+            }
+            if (!patch.under_3d && hud_by_ > 0 && sides) {
+                const uint8_t way = sides->hud(0, line / 8, x / 8);
+                if (way) {
+                    if (!hud_home_[home_index]) hud_under_[home_index] = 0;
+                    hud_home_[home_index] = 1;
+                    const int moved_x = extend_ + x + (way == TileSides::kHudLeft ? -hud_by_ : hud_by_);
+                    if (moved_x >= 0 && moved_x < kWidth + 2 * extend_)
+                        hud_[static_cast<size_t>(line) * (kWidth + 2 * extend_) + moved_x] = colour;
+                }
+            }
         }
     }
 }
@@ -416,7 +466,18 @@ void TilegenRenderer::composite(std::span<uint32_t> out, std::span<const uint32_
                 p = 0xFF000000u | mix(16) | mix(8) | mix(0);
             }
         }
-        if (top[i]) p = top[i];
+        if (top[i]) {
+            const uint32_t t = top[i], a = t >> 24;
+            if (a == 255) p = t;
+            else {
+                const auto over = [&](int shift) {
+                    const uint32_t source = (t >> shift) & 255u; // premultiplied
+                    const uint32_t below = ((p >> shift) & 255u) * (255u - a) / 255u;
+                    return (source + below) << shift;
+                };
+                p = 0xFF000000u | over(16) | over(8) | over(0);
+            }
+        }
         out[i] = p;
     }
 }

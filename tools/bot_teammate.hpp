@@ -10,13 +10,13 @@
 
 namespace tools::spikebot {
 
-enum class Fighter : uint8_t { spike, white, linda, tenshin };
-inline constexpr std::array<const char*, 4> kFighterNames{"Spike", "White", "Linda", "Tenshin"};
+enum class Fighter : uint8_t { spike, white, linda, tenshin, mikhail };
+inline constexpr std::array<const char*, 5> kFighterNames{"Spike", "White", "Linda", "Tenshin", "Mikhail"};
 
 enum class Order : uint8_t { follow, hold, free, forward };
 inline constexpr Order kDefaultOrder = Order::free;
 inline constexpr std::array<const char*, 4> kOrderNames{"Follow me", "Hold here", "Fight freely", "Go ahead"};
-inline constexpr int kQuit = 'Q';
+inline constexpr int kQuit = 'Q', kAccountOn = 'U', kAccountOff = 'L';
 inline constexpr int message(Order order, int formation = 1) {
     return 'a' + 3 * static_cast<int>(order) + formation;
 }
@@ -24,7 +24,7 @@ inline constexpr int message(Order order, int formation = 1) {
 // This pipe belongs to the launcher. Its EOF also covers the owner crashing.
 struct Orders {
     std::atomic<unsigned> latest{message(kDefaultOrder)};
-    std::atomic<bool> closed{false};
+    std::atomic<bool> closed{false}, mikhail_account{false};
 
     static std::shared_ptr<Orders> from_parent() {
         auto orders = std::make_shared<Orders>();
@@ -32,6 +32,7 @@ struct Orders {
             for (unsigned sequence = 1;; ++sequence) {
                 const int byte = std::getchar();
                 if (byte == EOF || byte == kQuit) break;
+                if (byte == kAccountOn || byte == kAccountOff) orders->mikhail_account = byte == kAccountOn;
                 if (byte >= 'a' && byte < 'a' + 12)
                     orders->latest = (sequence << 8) | static_cast<unsigned>(byte);
             }
@@ -45,7 +46,7 @@ class Teammate {
 public:
     explicit Teammate(Fighter fighter = Fighter::spike) : fighter_(fighter) {}
 
-    Inputs sample(const View& view, std::size_t owner, uint64_t frame, unsigned command, bool owner_playing, const std::optional<Character>& master_gate = {}) {
+    Inputs sample(const View& view, std::size_t owner, uint64_t frame, unsigned command, bool owner_playing, const std::optional<Character>& master_gate = {}, bool extra_fighter_page = false, bool mikhail_account = false) {
         const Character bot = character(view, me(view));
         const Character human = character(view, ram::kPlayer + static_cast<uint32_t>(owner) * ram::kSlot);
         const uint16_t game_mode = view.read16(0x10400A);
@@ -95,7 +96,7 @@ public:
                 decide_at_ = 0;
             }
             if (!owner_playing && !ever_played_) return {};
-            return arcade_input(view, game_mode, frame);
+            return arcade_input(view, game_mode, frame, extra_fighter_page, mikhail_account);
         }
         if (!was_active_) {
             std::printf("bot-control: %s %s at frame %llu\n", ever_played_ ? "back in play as" : "playing",
@@ -118,7 +119,13 @@ public:
 private:
     static constexpr uint16_t kSkipEnemyTarget = 0x40;
 
-    Inputs arcade_input(const View& view, uint16_t game_mode, uint64_t frame) const {
+    Inputs arcade_input(const View& view, uint16_t game_mode, uint64_t frame, bool extra_fighter_page, bool mikhail_account) const {
+        const bool mikhail_bot = fighter_ == Fighter::mikhail;
+        const bool wants_mikhail = mikhail_bot && mikhail_account;
+        // Continue uses a horizontal row. Repeated right taps reach the
+        // extra page from any native fighter when it isn't preselected.
+        if (mikhail_bot && (view.read32(0x106004) & 0x200))
+            return frame % 8 == 0 ? press({!wants_mikhail || extra_fighter_page ? Beat : Right}) : Inputs{};
         // After the fighter is locked, take the default route choice.
         if (game_mode == 0x0503 && frame % 16 < 3) return press({Beat});
         // The arcade's fighter-select task is also used on a continue.
@@ -130,11 +137,15 @@ private:
             // sets bit 0x10 once it has accepted a fighter.
             if ((view.read16(task + 0x40) & 0xFF) != 0 || (view.read32(task + 0x68) & 0x10)) return {};
             const unsigned selected = view.read16(task + 0x2C) >> 8;
-            const unsigned wanted = static_cast<unsigned>(fighter_);
-            if (selected >= 4 || frame % 8 != 0) return {};
-            if (selected == wanted) return press({Beat});
+            const unsigned wanted = static_cast<unsigned>(mikhail_bot && !wants_mikhail ? Fighter::white : fighter_);
             // Fighter IDs on screen, by row: Spike, Linda / Tenshin, White.
             constexpr std::array<unsigned, 4> cell{0, 3, 1, 2};
+            if (selected >= cell.size() || frame % 8 != 0) return {};
+            if (wants_mikhail) {
+                if (extra_fighter_page) return press({Beat});
+                return press({(cell[selected] & 1) ? Right : Left});
+            }
+            if (selected == wanted) return press({Beat});
             if ((cell[selected] ^ cell[wanted]) & 1)
                 return press({(cell[wanted] & 1) ? Right : Left});
             return press({(cell[wanted] & 2) ? Down : Up});

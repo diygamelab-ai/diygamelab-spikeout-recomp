@@ -21,46 +21,35 @@ How a player tells us about a problem, and what the owner sets up once for it.
     opens this computer's browser only if chosen. GitHub's own page asks for the password (GitHub allows no other
     way); the game never sees it. Back to the report by itself once logged in.
   - **Send to GitHub**: chosen only logged in and with something written (else shown greyed: "log in first",
-    "write what happened first"). A public issue on tastyrepublic/spikeout-recomp as the player: their words, the
-    version, the computer and its controllers, the newest crash's first lines; the logs, the crash report and the
-    settings as comments (each its last 60,000 characters). Internet addresses and the user name (in folder paths)
-    are taken out; an `@` the player typed mentions nobody. A send that fails says why at the bottom.
+    "write what happened first"). A public issue on diygamelab-ai/diygamelab-spikeout-recomp as the player: their words, the
+    version, the computer and its controllers, the newest crash's first lines; the logs and text crash report as comments.
+    The game scrubs common IP address and user-folder patterns. The Settings file stays in the local ZIP.
+    A send that fails says why at the bottom.
   - **Save as a zip**: the same files, the words (what-happened.txt) and the minidump, in the data folder; a page of
     the game's own says its name and folder, **Copy its path**, and on a computer **Open its folder** (no window of
     the system's: the same on every device; a phone's or tablet's share sheet can come there later).
   - **Last report** (only once one was sent): its number; Enter: a page of the game's own (no browser): open or
     closed, its title, each answer (who, its first words; selected: up to 700 characters of it below), Refresh.
-  - **Log out of GitHub** (logged in): the login (github-login.txt in the data folder) forgotten.
+  - **Log out of GitHub** (logged in): the login (diygamelab-report-github-login.txt in the data folder) forgotten.
 
 Code: tools/player_report.hpp (log, crash reports, zip, the issue's text), src/net/report.{hpp,cpp} (logging in,
 sending), src/ui/menu.cpp (the text page, Menu::replace), tools/spikeout.cpp (the pages).
 
-## What the owner sets up once: a GitHub App (only for the login)
+## GitHub App setup
 
-1. GitHub > Settings > Developer settings > GitHub Apps > **New GitHub App** (https://github.com/settings/apps/new):
-   - Name: e.g. `Spikeout reports`. Homepage URL: https://github.com/tastyrepublic/spikeout-recomp
-   - Callback URL: empty. **Expire user authorization tokens: off** (a player's login stays). **Enable Device
-     Flow: on**. Webhook: **Active off**.
-   - Permissions > Repository permissions > **Issues: Read and write** (nothing else).
-   - Where can this GitHub App be installed: **Only on this account**. Create.
-2. Copy the **Client ID** (Iv23...: public, not a secret). No private key is needed.
-3. Install App (left menu) > your account > **Only select repositories: spikeout-recomp** (a player's login can
-   open issues only where the app is installed).
-4. The Client ID is in CMakeLists.txt as SPIKEOUT_GITHUB_CLIENT_ID's default (public, as the lobby's address is):
-   the owner's app "Spikeout reports", App ID 5678845, Client ID Iv23lix0ed2ATx6BOHJC (made 2026-11-09). Empty: the
-   game offers no login, a zip only.
+1. Enable Issues on `diygamelab-ai/diygamelab-spikeout-recomp`.
+2. Create a GitHub App under the `diygamelab-ai` GitHub account. Enable Device Flow and grant
+   repository Issues **Read and write**. Make the registration public so players
+   outside the owner account can authorize it. Turn off the webhook if it is unused.
+3. Install the app on `diygamelab-spikeout-recomp` only.
+4. Configure CMake with `-DSPIKEOUT_DIY_REPORT_CLIENT_ID=<public client ID>`. The app ID
+   and client secret are unnecessary for device authorization. A build with an empty
+   client ID offers local ZIP export.
 
-The lobby is not involved.
-
-## Tests (no real GitHub)
-
-- The window against a fake GitHub (2026-11-09): `node fake-github.mjs` (port 8791: users, issues, comments, the
-  device flow, approving by itself on its second ask), then the window with `SPIKEOUT_GITHUB_CLIENT_ID=test-id
-  SPIKEOUT_GITHUB_WEB=http://127.0.0.1:8791 SPIKEOUT_GITHUB_API=http://127.0.0.1:8791`: logged in by the device flow,
-  the issue and its comments sent with the player's token; Save as a zip: the zip and the game's own page.
-  Env switches: SPIKEOUT_LOG=0 (no log file), SPIKEOUT_REPORT_REPO.
-- Measured (Windows, 3,600 frames each, twice): no log / log / log + detailed logging: CPU 25-27 / 24 / 24-25 s, every
-  second at full speed with detailed logging, every recording 60 of 60 hashes in gamerun.
+The game posts the issue and text comments as the GitHub user. Automatic uploads are
+disabled in the DIY Game Lab client. Test builds of the report transport can use a
+loopback fixture by compiling with `SPIKEOUT_REPORT_TESTING` and setting
+`SPIKEOUT_GITHUB_API` and `SPIKEOUT_GITHUB_WEB` to the fixture URL.
 
 ## Problems the game notices itself, and sending them (2026-11-11, branch claude/problem-reports)
 
@@ -82,7 +71,23 @@ In the zip: problem.txt (what, the frame, the version, this computer, input dela
 lines (scrubbed), hang-stacks.txt / hang.dmp, and the newest network game's recording (saves/net-game-*.inputs and
 .state, gamerun --net-replay). Report a problem takes the newest three in. gamerun prints "problem: KIND at frame N" for
 the same (tests). Never on the game's time: note() queues; a thread of its own waits 200 ms for the log, zips, locks and
-writes. At most one a kind a minute, ten a run, the newest ten kept.
+writes. At most one a kind a minute, two or three a kind a run, fourteen in all, seven of them the kinds that say less (node,
+slow, stall, join): the others (hang, desync, comm-error, crash, watching) always have places left (tools/problem_limits.hpp;
+ten in all before: a run's first ten packet checks and slow minutes used them up, and what came an hour later, a player
+put out of play, saved nothing: issue 51, 2026-12-10). The newest twelve kept, those sent already let go first. A bundle
+over the lobby's 24 MB has its network timeline's middle cut out (it was never sent before).
+
+Since 2026-12-11, a network game's history (tools/game_history.hpp): a line every ten seconds (the speed, this PC's work
+and drawing a frame, the boards run here, the input delay, frames run again, what is sent and received, each player's round
+trip, which seat this PC waits for, the processor's use and speed, power saving, battery) and every change with why (one
+board on and off, stepping aside, watching, catching up, each cabinet's state come, late or asked for again, how the game
+ended), and the game before it (the same room or not, how it ended, how long before). history.txt in every bundle; with
+each game's numbers a line of its own ("kind":"history", the same "room"), and in the numbers themselves "ended",
+"watching", "work_ms", "slow_seconds", "slow_why" and "before". Two new kinds of problem: watching (this PC too slow for the
+room, put out of play) and watching-stuck (still so 30 s on). "slow" says whose fault: this PC's work, or the seat it waits
+for. Seats by number, no names; nothing sent to the other players. Its cost: 0.01 microseconds a frame, 0.03 a second, a
+thread of its own 0.07 ms every ten seconds. (Windows counts a program's own processor time low on some PCs: "this game"
+there is a hint, "processor" and "work" the measures.)
 A one-board machine records its games too: the recording starts as the game does (and again after being put back in
 step), while every board still runs whole, before the hand-over to one board (checked in the owner's four games of
 2026-11-11, all one board: each recorded). Its replay (gamerun --net-replay) runs every board whole: the game the
@@ -98,6 +103,14 @@ seconds, frames, round trips, the rollback's and the node check's reports, the p
 addresses) wait in saves/outbox/; then, and at each start, a thread of its own sends them and the problem bundles not
 sent yet (saves/sent.txt) to the lobby (net::report::upload: POST https://LOBBY/v1/stats and /v1/problem). Never
 while a game runs.
+
+DIY Game Lab can also send a private diagnostic ZIP when Network Play
+displays a Communication error and Send reports is enabled. Replay
+attachments are encrypted when included. It can
+send during the match, and it retries a pending delivery when Send reports
+is enabled. A confirmed automatic delivery briefly displays “Problem
+report sent”. Manual reports use their own receipt and remain available
+with Send reports turned off.
 
 The lobby (lobby/src/index.js, "Reports sent by the game itself"): the stats and the files' list in a database of
 its own (the Reports Durable Object, SQLite); the files (bundles and inputs) in an R2 bucket, spikeout-reports (the

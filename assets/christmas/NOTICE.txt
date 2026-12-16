@@ -1,0 +1,9 @@
+Santa Hat by Lucian Pavel
+https://opengameart.org/node/67763
+CC0 1.0 Universal - https://creativecommons.org/publicdomain/zero/1.0/
+Adapted by rescaling and baking the image texture to per-triangle colours.
+
+Santa Hat by Joe Dorman
+https://poly.pizza/m/3QKT0IHKALm
+Creative Commons Attribution 3.0 Unported - https://creativecommons.org/licenses/by/3.0/
+Adapted by rescaling and converting the materials to per-triangle colours.

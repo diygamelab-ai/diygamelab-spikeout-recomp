@@ -1,4 +1,5 @@
 #include "net/session.hpp"
+#include "net/display_name.hpp"
 
 #include "net/compress.hpp"
 #include "net/event_log.hpp"
@@ -8,6 +9,7 @@
 #include <monocypher.h>
 #include "net/pace.hpp"
 #include "net/test_line.hpp"
+#include "net/update.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,10 +38,12 @@ using Clock = std::chrono::steady_clock;
 // (2026-11-06) a one-board player's reliable goodbye, sent in one burst as it quit, never came (2 pieces queued, so
 // not its window), and the others held kDropInGame for it; with this datagram too it came. A build without it
 // ignores the type.)
+// (kClosed: a host leaving, to every network its beacons go to: the game is no longer at its port, off the lists at once
+// (Discovery; they kept it 3 s). The room may go on at another port, its next host's. A build without it ignores the type.)
 // (kUrgent: a drop's messages (kSuspect, kHave, kIdle) as datagrams too, beside the reliable ones: in internet tests a
 // player's goodbye held the others 2-5 s, those waiting behind one-board backups' pieces in the reliable channel,
 // 2026-11-07; each harmless twice)
-enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242 };
+enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243, kRemoved = 244, kClosed = 245 };
 constexpr uint8_t kNoSeat = 0xFF;
 
 // Control messages, on the reliable channel.
@@ -72,7 +76,9 @@ enum Message : uint8_t { kWelcome = 1, kRoster = 2, kStart = 3, kSuspect = 4, kH
                         // moved later before the room gets there, so nobody waits for it (Session::postpone_seat). Asked of
                         // the authority with the frame it was given and a new meeting (as kTake's); kRetaken to everyone
                         // (the seat, the frame it was given, the new one; the same: refused, too near)
-                        kPostpone = 34, kRetaken = 35 };
+                        kPostpone = 34, kRetaken = 35,
+                        // Optional DIY messages. Protocol 16's existing messages keep their layouts.
+                        kVacated = 36, kRetireSeat = 37, kReportRound = 38 };
 
 // Spectators (docs/netplay.md, "Spectators"): each talks to the room's host only, sending as kWatcherBase + its
 // number; the players never wait for them, nor count them. They take every seat's inputs from the host and run each
@@ -366,9 +372,28 @@ struct Session::Impl {
     // lowest seat still connected (every machine works it out alike: host
     // migration). Only its welcome, roster and start are taken.
     uint8_t host_seat = 0;
+    bool removed = false;
+    std::deque<std::pair<uint64_t, Address>> removed_players;
     bool room_closed = false; // (a joiner: the host left before the game started)
     uint64_t session = 0;
-    std::string game_name, my_name;
+    // First frame and host's round number. Retain the boundaries across catch-up and rollback.
+    std::vector<std::pair<uint64_t, uint32_t>> report_rounds;
+
+    std::vector<uint8_t> report_round_message() const {
+        const auto [frame, number] = report_rounds.back();
+        Writer w;
+        w.u8(kReportRound), w.u64(frame), w.u32(number);
+        return w.out;
+    }
+
+    void announce_report_round() {
+        const auto message = report_round_message();
+        send_all(message);
+        for (auto& watcher : watchers)
+            if (watcher.present) watcher.rel.queue(message);
+    }
+    std::string game_name, my_name, my_display_name;
+    Clock::time_point display_name_sent{};
     std::string my_diy_version, join_refusal;
     bool my_voice_capable = false, voice_only = false;
     Clock::time_point diy_sent{};
@@ -416,6 +441,8 @@ struct Session::Impl {
     Clock::time_point last_punch{};
     Clock::time_point last_join{}, last_beacon{};
     std::vector<Address> beacon_targets; // (the host: every network's broadcast address)
+    Announcing announcing;
+    bool in_beacon = false;
     Clock::time_point targets_asked{};
 
     // A rate for bulk sending (Impl::cap_take): bytes a second, and the bytes allowed now.
@@ -451,6 +478,7 @@ struct Session::Impl {
     std::deque<IncomingVoice> voice_in;
 
     struct Peer {
+        std::string display_name;
         bool present = false;   // a player in this seat (not me)
         bool connected = false; // heard from, not dropped
         bool dropped = false;
@@ -558,6 +586,12 @@ struct Session::Impl {
     // given out once every seat's are in kWatchLag beyond it), and every seat as the host sees it.
     bool watch_mode = false;
     JoinMode join_mode = JoinMode::any;
+    uint64_t bot_replacement_token = 0;
+    struct BotReservation {
+        uint64_t token = 0;
+        Clock::time_point expires{};
+    };
+    std::array<BotReservation, kMaxSeats> bot_reservations{};
     uint8_t my_watch = kNoSeat;
     std::optional<uint64_t> watch_next;
     std::array<Session::SeatView, kMaxSeats> watch_view{};
@@ -570,6 +604,7 @@ struct Session::Impl {
     // seat still connected) as it makes its own, and sent as anyone's, so
     // every machine has the same; up to `until`, where a player taking it
     // carries on.
+    enum class Removal : uint8_t { none, retiring, ready };
     struct Seat {
         bool open = false;
         uint64_t from = 0;
@@ -577,6 +612,11 @@ struct Session::Impl {
         // (a player vanished: its last input held for its first kDropHeld frames, as every machine's guess had it, then
         // none (fill_open; InputTable::hold_from's last_frames the same). A parting player's end was told ahead: none at once)
         bool hold_last = false;
+        Removal removal = Removal::none;
+        bool fighter_gone = false, cabinet_ready = false;
+        uint64_t retire_from = 0;
+        bool joinable() const { return open && !until && removal != Removal::retiring; }
+        bool fresh() const { return joinable() && (from == 0 || removal == Removal::ready); }
     };
     std::array<Seat, kMaxSeats> cabinets;
     // A game joined in progress (or a machine put back in step): its start
@@ -689,6 +729,7 @@ struct Session::Impl {
 
     struct Drop {
         bool suspected = false;
+        bool forced = false;
         uint8_t asked_by = kNoSeat;
         std::map<uint8_t, uint64_t> answers;
         std::set<uint8_t> asked; // (asked how far they have its inputs: a player joined since asked at once)
@@ -739,6 +780,11 @@ struct Session::Impl {
         events::add(events::Kind::note, 0xFF, 0xFF, 0, 0, s); // (the timeline of a problem report: net/event_log.hpp)
         if (cb.log) cb.log(s);
     }
+    void detail(const std::string& s) { // (Callbacks::detail)
+        events::add(events::Kind::note, 0xFF, 0xFF, 0, 0, s);
+        if (cb.detail) cb.detail(s);
+        else if (cb.log) cb.log(s);
+    }
 
     // ---- Sending ----
 
@@ -774,6 +820,7 @@ struct Session::Impl {
     Clock::time_point sent_shown{};
     void send_raw(const Address& to, std::span<const uint8_t> data) {
         const auto now = Clock::now();
+        traffic::sent.fetch_add(data.size() + 28, std::memory_order_relaxed);
         static const bool debug = std::getenv("SPIKEOUT_NET_DEBUG") != nullptr;
         if (debug) {
             sent_bytes[data.size() > 3 ? data[3] : 255] += data.size() + 28;
@@ -837,14 +884,23 @@ struct Session::Impl {
         static const bool relay_only = std::getenv("SPIKEOUT_TEST_RELAY_ONLY") != nullptr;
         const bool through_relay = to.relayed || (relay_only && !stun::is_stun(data) && turn && turn->relayed());
         if (through_relay && turn) turn->send_to(Address{to.ip, to.port}, data, turn_send());
-        else if (!socket.send_to(to, data)) {
+        else {
+            const bool sent = socket.send_to(to, data);
+            note_send(to, sent);
+            if (in_beacon) announcing.sent(to, sent && !UdpSocket::test_no_broadcast());
+        }
+    }
+    void note_send(const Address& to, bool sent) {
+        if (!sent) {
             ++send_failures;
             // (each error code said the first time, with the kind of address (no address itself), and counted: issue
             // 23's "57 sends failed" said nothing of why)
             const int code = socket.last_send_error();
             if (send_errors[code]++ == 0)
-                log("a send failed: system error " + std::to_string(code) + " (to " +
-                    (private_address(to.ip) ? "an address on this network" : "an internet address") + ")");
+                detail("a send failed: system error " + std::to_string(code) + " (to " +
+                       (to.ip == 0xFFFFFFFFu       ? "everyone on this network"
+                        : private_address(to.ip) ? "an address on this network"
+                                                 : "an internet address") + ")");
         }
     }
     std::string send_errors_text() const { // ("error N xM, ...": the failed sends' codes)
@@ -1405,6 +1461,7 @@ struct Session::Impl {
         w.u8(kWatchWelcome), w.u8(id), w.u8(seats), w.u8(started ? 1 : 0);
         v.rel.queue(w.out);
         if (started) { // the start as it was, then every board as it is now (Callbacks::state_wanted)
+            if (!report_rounds.empty()) v.rel.queue(report_round_message());
             v.rel.queue(start_message(start_info));
             // (the last spectator's state, if under kWatchReuse old: as it is, the inputs since kept here (streams aren't
             // trimmed on the host); not every board taken and packed again for each spectator who comes or comes back)
@@ -1889,7 +1946,27 @@ struct Session::Impl {
             else on_bulk(static_cast<uint8_t>(from - kWatcherBase), d, r, type);
             return;
         }
-        if (sess != session || from >= kMaxSeats || from == my_seat) return;
+        if (sess != session || from >= kMaxSeats || from == my_seat || drops[from].forced) return;
+        if (type == kRemoved) {
+            if (my_seat < seats && !is_host && from == host_seat && from < seats &&
+                peers[from].present && peers[from].address.same_place(d.from) &&
+                r.u64() == my_player && r.ok() && r.left() == 0) {
+                removed = true;
+                room_closed = true;
+                leaving = true;
+                log("Removed from the room by the host.");
+            }
+            return;
+        }
+        if (type == kDisplayName) {
+            Peer& p = peers[from];
+            if (!watch_mode && my_seat < seats && from < seats && p.present && p.reached &&
+                !p.dropped && p.address.same_place(d.from)) {
+                const auto name = r.str();
+                if (r.ok() && r.left() == 0 && valid_display_name(name)) p.display_name = name;
+            }
+            return;
+        }
         if (type == kDiyInfo) { receive_diy(from,d.from,r); return; }
         if (type == kPlayerTicket) {
             if (voice_peer(from) && peers[from].address.same_place(d.from)) {
@@ -1940,7 +2017,7 @@ struct Session::Impl {
         else if (type == kGoodbye && !said_bye[from]) on_bye(from);
         else if (type == kUrgent) { // (a drop's message, as its own datagram: send_urgent)
             std::vector<uint8_t> m = r.bytes();
-            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kWantBoard || m[0] == kShareAt || m[0] == kAside)) on_message(from, m);
+            if (r.ok() && !m.empty() && (m[0] == kSuspect || m[0] == kHave || m[0] == kIdle || m[0] == kRetireSeat || m[0] == kWantBoard || m[0] == kShareAt || m[0] == kAside)) on_message(from, m);
         } else if (type == kNodeData && cb.node) { // (a node, as its own datagram: Session::send_node)
             const uint64_t seq = r.u64();
             std::vector<uint8_t> node = r.bytes();
@@ -1962,7 +2039,11 @@ struct Session::Impl {
         const bool watch = mode == 1;
         const bool fresh = mode == static_cast<uint8_t>(JoinMode::fresh_cabinet);
         if (started && mode == static_cast<uint8_t>(JoinMode::waiting_room)) return refuse("the game has already started");
-        if (!started && fresh) return refuse("the game has not started");
+        const bool replacing = mode == static_cast<uint8_t>(JoinMode::replace_bot);
+        if (!started && (fresh || replacing)) return refuse("the game has not started");
+        const uint64_t token = replacing ? r.u64() : 0;
+        if (replacing && (!r.ok() || !token || from.ip != 0x7F000001u || from.relayed))
+            return refuse("no Bot replacement is reserved");
         std::string diy_version;bool voice_capable=false;
         if(r.left()>=4 && r.u32()==kDiyTag){diy_version=r.str();const uint8_t cap=r.u8();
             if(!r.ok()||r.left()!=0||!valid_diy_version(diy_version)||cap>1)return refuse("invalid voice-version metadata");
@@ -1976,13 +2057,26 @@ struct Session::Impl {
                     country = c.country;
         for (uint8_t s = 0; s < seats; ++s)
             if (s != my_seat && peers[s].present && peers[s].player == player) return; // (already in: our welcome is on its way)
-        if (their_build != build) return refuse("a different game or build");
+        if (their_build != build) return refuse(voice_only ? kDiyRulesUpdate : "a different game or build");
+        if (std::any_of(removed_players.begin(), removed_players.end(), [&](const auto& entry) {
+                return entry.first == player || entry.second.same_place(from);
+            })) return refuse("Removed from this room by the host.");
+        if (std::any_of(cabinets.begin(), cabinets.end(), [](const Seat& c) { return c.removal == Removal::retiring; }))
+            return refuse("A removed player's cabinet is clearing. Try joining again when it is open.");
         if (watch) return on_watch_join(from, player, name, std::move(where), country);
         uint8_t seat = kNoSeat; // (a game in progress: a cabinet no player has)
-        for (uint8_t s = 0; s < seats && seat == kNoSeat; ++s) // (the old host's too, once the room has moved on)
-            if (s != my_seat && !peers[s].present && (!started || (cabinets[s].open && !cabinets[s].until)) &&
-                (!fresh || cabinets[s].from == 0)) seat = s;
-        if (seat == kNoSeat) return refuse(fresh ? "no unused cabinet is available" : "the game is full");
+        const auto now = Clock::now();
+        for (uint8_t s = 0; s < seats && seat == kNoSeat; ++s) {
+            const auto& reservation = bot_reservations[s];
+            const uint64_t reserved = reservation.expires > now ? reservation.token : 0;
+            if (s != my_seat && !peers[s].present && (!started || cabinets[s].joinable()) &&
+                (!fresh || cabinets[s].fresh()) && reserved == token) seat = s;
+        }
+        if (seat == kNoSeat) {
+            if (replacing) return refuse("no Bot replacement is reserved");
+            return refuse(fresh ? "no unused cabinet is available" : "the game is full");
+        }
+        bot_reservations[seat] = {};
         Peer& p = peers[seat];
         p = Peer{};
         said_bye[seat] = false, gone_name[seat].clear(), parting_seen[seat] = false, parting_end[seat] = false;
@@ -2000,7 +2094,17 @@ struct Session::Impl {
         send_all(roster_message());
         if (started) { // the start as it was, then every board as it is now (Callbacks::state_wanted)
             start_info.names[seat] = name;
+            if (!report_rounds.empty()) send_reliable(seat, report_round_message());
             send_reliable(seat, start_message(start_info));
+            if (p.diy_version == kVersion) {
+                for (uint8_t s = 0; s < seats; ++s) {
+                    const auto& cabinet = cabinets[s];
+                    if (cabinet.removal != Removal::ready) continue;
+                    Writer open;
+                    open.u8(kVacated), open.u8(s), open.u64(cabinet.from), open.u64(streams[s].next());
+                    send_reliable(seat, open.out);
+                }
+            }
             p.wants_state = true;
             if (cb.state_wanted) cb.state_wanted();
         }
@@ -2033,11 +2137,12 @@ struct Session::Impl {
             const uint64_t last = c.until ? std::min(upto, *c.until - 1) : upto;
             while (st.next() >= c.from && st.next() <= last && (!c.until || st.next() < *c.until)) {
                 const uint64_t f = st.next();
-                const InputBytes in = c.hold_last && f < c.from + kDropHeld && !st.frames.empty() ? st.frames.back() : none;
+                const InputBytes in = c.removal == Removal::retiring && f >= c.retire_from ? kRetireCabinetInput :
+                                      c.hold_last && f < c.from + kDropHeld && !st.frames.empty() ? st.frames.back() : none;
                 st.frames.push_back(in);
                 if (cb.input) cb.input(s, f, in);
             }
-            if (c.until && st.next() >= *c.until) c.open = false; // (the player's from here)
+            settle_open(s);
         }
     }
 
@@ -2366,6 +2471,14 @@ struct Session::Impl {
                 }
             }
             break;
+        case kReportRound: {
+            const uint64_t frame = r.u64();
+            const uint32_t number = r.u32();
+            if (from == host_seat && !is_host && r.ok() && r.left() == 0 && number &&
+                (report_rounds.empty() || (number > report_rounds.back().second && frame > report_rounds.back().first)))
+                report_rounds.emplace_back(frame, number);
+            break;
+        }
         case kStart:
             if (from == host_seat && !is_host && !started) {
                 StartInfo info;
@@ -2484,11 +2597,12 @@ struct Session::Impl {
             break;
         case kWantBoard: { // (one board a PC: our own board's state at the end of a frame, for the asker's shadow of it)
             const uint64_t frame = r.u64();
+            const bool whole = r.u8() != 0;
             if (!r.ok() || from >= seats) break;
             uint64_t& last = peers[from].board_wanted_last;
             if (last != ~0ull && frame <= last) break; // (its other copy: send_urgent)
             last = frame;
-            if (cb.board_wanted) cb.board_wanted(from, frame);
+            if (cb.board_wanted) cb.board_wanted(from, frame, whole);
             break;
         }
         case kStatus: { // (its machine and how it plays: the overlay's)
@@ -2731,7 +2845,24 @@ struct Session::Impl {
         case kIdle: {
             const uint8_t s = r.u8();
             const uint64_t frame = r.u64();
-            if (r.ok() && s < seats && s != my_seat) set_idle(s, frame);
+            if (r.ok() && s < seats && s != my_seat) set_idle(s, frame, 0);
+            break;
+        }
+        case kRetireSeat: {
+            const uint8_t s = r.u8();
+            const uint64_t frame = r.u64(), retire_from = r.u64();
+            if (r.ok() && r.left() == 0 && from == host_seat && s < seats && s != my_seat && retire_from > frame)
+                set_idle(s, frame, retire_from);
+            break;
+        }
+        case kVacated: {
+            const uint8_t s = r.u8();
+            const uint64_t from_frame = r.u64(), neutral_from = r.u64();
+            if (!r.ok() || r.left() != 0 || from != host_seat || s >= seats ||
+                neutral_from < from_frame || cabinets[s].from != from_frame) break;
+            auto& cabinet = cabinets[s];
+            if (cabinet.removal == Removal::retiring) vacate(s, neutral_from);
+            else if (late && !started && cabinet.open) cabinet.removal = Removal::ready;
             break;
         }
         case kHash: {
@@ -2824,22 +2955,40 @@ struct Session::Impl {
 
     // A player dropped: its cabinet no player's from `frame` (its inputs
     // none from there, made by the authority: Seat), free to be taken again.
-    void set_idle(uint8_t s, uint64_t frame) {
-        if (peers[s].dropped) return;
+    void vacate(uint8_t s, uint64_t neutral_from) {
+        if (cb.vacated) cb.vacated(s, neutral_from);
+        cabinets[s].removal = Removal::ready;
+        gone_name[s].clear();
+        gone_country[s].clear();
+        said_bye[s] = false;
+        if (s < start_info.names.size()) start_info.names[s].clear();
+        if (late_start && s < late_start->names.size()) late_start->names[s].clear();
+        log("seat " + std::to_string(s + 1) + " retired its fighter and is open");
+    }
+
+    void set_idle(uint8_t s, uint64_t frame, uint64_t retire_from) {
+        const bool retiring = retire_from != 0;
+        if (peers[s].dropped || (retiring && cabinets[s].from == frame &&
+                                 cabinets[s].removal != Removal::none)) return;
         // (its cabinet open already from an earlier frame (its parting's, kParting): from there still. The drop's frame is
         // the furthest any machine has of its inputs, the authority's none since the parting among them: started again
         // from there, the frames between the authority's last and it were never made, and a spectator stood 0.5 s
         // (net-cases g16o, 2026-12-02: open from 5031, dropped "from 5063", made to 5055))
         const Seat& was = cabinets[s];
-        if (parting_end[s] && was.open && !was.until && was.from <= frame) frame = was.from;
+        if (!retiring && parting_end[s] && was.open && !was.until && was.from <= frame) frame = was.from;
         peers[s].connected = false, peers[s].dropped = true;
         events::add(events::Kind::idle, 0xFF, s, frame);
         drops[s].suspected = true;
-        cabinets[s] = Seat{true, frame, std::nullopt, !parting_end[s]};
+        cabinets[s] = Seat{true, frame, std::nullopt, !retiring && !parting_end[s]};
+        if (retiring) {
+            cabinets[s].removal = Removal::retiring;
+            cabinets[s].retire_from = retire_from;
+            bot_reservations[s] = {};
+        }
         log((peers[s].name.empty() ? "seat " + std::to_string(s + 1) : peers[s].name) + " dropped: idle from frame " +
             std::to_string(frame) +
             (drops[s].since == Clock::time_point{} ? std::string() : " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drops[s].since).count()) + " ms after it went quiet here)"));
-        if (cb.idle) cb.idle(s, frame);
+        if (cb.idle) cb.idle(s, frame, retire_from);
         // The seat free again (a new player may join it): this player is gone.
         Peer& p = peers[s];
         gone_name[s] = p.name, gone_country[s] = p.country;
@@ -2999,7 +3148,10 @@ struct Session::Impl {
     // authority (fill_open) and every other machine.
     void settle_open(uint8_t s) {
         Seat& c = cabinets[s];
-        if (c.open && c.until && streams[s].known && streams[s].next() >= *c.until) c.open = false;
+        if (c.open && c.until && streams[s].known && streams[s].next() >= *c.until) {
+            c.open = false;
+            c.removal = Removal::none;
+        }
     }
 
     // (a joiner or spectator: how much of the coming state the host's channel holds: in order, and the pieces beyond a gap)
@@ -3108,9 +3260,25 @@ struct Session::Impl {
             }
             d.announced = true;
             Writer w;
-            w.u8(kIdle), w.u8(s), w.u64(x);
+            uint64_t retire_from = 0;
+            // Use the arcade retirement only when every machine still simulating
+            // this room is on this release. Original peers keep the legacy idle
+            // and takeover path. Admission is held until the transition ends.
+            bool can_retire = d.forced && is_host && my_diy_version == kVersion && watcher_count() == 0;
+            for (uint8_t o = 0; o < seats && can_retire; ++o)
+                if (o != s && o != my_seat && peers[o].present && peers[o].diy_version != kVersion)
+                    can_retire = false;
+            if (can_retire) {
+                const auto one = Session::Status::Boards::one;
+                bool has_side_runs = my_status.boards == one;
+                for (uint8_t o = 0; o < seats; ++o)
+                    if (o != s && peers[o].present && peers[o].status.boards == one) has_side_runs = true;
+                retire_from = x + (has_side_runs ? kDropReplayHandover + 64 : 2);
+            }
+            w.u8(retire_from ? kRetireSeat : kIdle), w.u8(s), w.u64(x);
+            if (retire_from) w.u64(retire_from);
             send_all_urgent(w.out, s);
-            set_idle(s, x);
+            set_idle(s, x, retire_from);
         }
     }
 
@@ -3149,6 +3317,7 @@ struct Session::Impl {
             // (now the download of the simulated line, src/net/test_line.hpp, its speed and queue too)
             while (auto d = socket.receive()) {
                 ++datagrams_in, ++read;
+                traffic::received.fetch_add(d->data.size() + 28, std::memory_order_relaxed);
                 if (line_down.any()) {
                     if (const auto due = line_down.pass(d->data.size(), Clock::now())) held_in.push_back({*due, std::move(*d)});
                 } else
@@ -3166,17 +3335,19 @@ struct Session::Impl {
                     std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - read_from).count()) + " ms");
             const auto now = Clock::now();
             send_held(now); // (tests: SPIKEOUT_TEST_LATENCY's, due)
-            if (is_host && now - last_beacon > kBeaconEvery) beacon(now);
+            if (is_host && !leaving && now - last_beacon > kBeaconEvery) beacon(now);
             if (joining && my_seat == kNoSeat && my_watch == kNoSeat && !leaving && now - last_join > kJoinRetry) {
                 last_join = now; // (to every address the host may be at: the first to answer is where it is)
                 Writer w = header(kJoin, session, kNoSeat);
                 w.u64(build), w.u64(player_id()), w.str(my_name);
                 put_addresses(w, my_candidates());
                 w.u8(watch_mode ? 1 : static_cast<uint8_t>(join_mode));
+                if (join_mode == JoinMode::replace_bot) w.u64(bot_replacement_token);
                 if(!my_diy_version.empty()){w.u32(kDiyTag);w.str(my_diy_version);w.u8(my_voice_capable?1:0);}
                 send(host_address, w);
-                for (const Address& a : host_candidates)
-                    if (!a.same_place(host_address)) send(a, w);
+                if (join_mode != JoinMode::replace_bot)
+                    for (const Address& a : host_candidates)
+                        if (!a.same_place(host_address)) send(a, w);
             }
             // Routers opened to players joining, our address asked of STUN, the relay kept.
             if (!punches.empty() && now - last_punch > std::chrono::milliseconds(200)) {
@@ -3209,9 +3380,18 @@ struct Session::Impl {
                 }
                 continue;
             }
+            if (removed) continue;
             if (is_host && !leaving) serve_watchers(now);
             if (started && !leaving) check_drops();
             pump_diy(now);
+            if (my_seat < seats && !leaving && now - display_name_sent >= std::chrono::seconds(1)) {
+                display_name_sent = now;
+                Writer w = header(kDisplayName, session, my_seat);
+                w.str(my_display_name);
+                for (uint8_t s = 0; s < seats; ++s)
+                    if (s != my_seat && peers[s].present && peers[s].reached && !peers[s].dropped)
+                        send_peer(peers[s], w);
+            }
             if (my_seat != kNoSeat && !leaving && my_status != Session::Status{} && now - status_sent > kStatusEvery) send_status();
             if (take_wanted && !mine_from && !leaving && (authority() != take_asked || now - take_sent > kTakeRetry))
                 ask_take(now);
@@ -3243,7 +3423,7 @@ struct Session::Impl {
             share_check(now); // (a joiner's chunks not come: asked of the host)
             for (uint8_t s = 0; s < kMaxSeats; ++s) {
                 Peer& p = peers[s];
-                if (s == my_seat || !p.present || p.dropped) continue;
+                if (s == my_seat || !p.present || p.dropped || drops[s].forced) continue;
                 if (leaving) { // (gone: nothing more but the goodbye, Session::leave; a goodbye lost, quiet: dropped in 3 s)
                     continue;
                 }
@@ -3279,12 +3459,26 @@ struct Session::Impl {
         last_beacon = now;
         Writer w = header(kBeacon, session, my_seat);
         uint8_t taken = 1; // (ours, and the players present)
-        for (uint8_t s = 0; s < seats; ++s) taken = static_cast<uint8_t>(taken + (s != my_seat && peers[s].present ? 1 : 0));
+        for (uint8_t s = 0; s < seats; ++s)
+            if (s != my_seat && (peers[s].present || cabinets[s].removal == Removal::retiring)) ++taken;
         w.u64(build), w.str(game_name), w.u8(seats), w.u8(taken), w.u8(started ? 1 : 0), w.u16(socket.port());
         w.u8(static_cast<uint8_t>(watcher_count()));
         w.u8(stage), w.u8(area); // (the game's stage and area, Session::set_stage: shown in the list)
         w.u8(difficulty);        // (the room's difficulty + 1, Session::set_difficulty: release 6; older builds stop before it)
         if(!my_diy_version.empty())diy_payload(w);
+        in_beacon = true;
+        for (const Address& a : beacon_targets) send(a, w);
+        in_beacon = false;
+        const bool was = announcing.failing();
+        announcing.round(std::any_of(beacon_targets.begin(), beacon_targets.end(), [](const Address& a) { return !a.loopback(); }));
+        if (announcing.failing() != was)
+            detail(was ? "the room's announcements get out again" : "the room's announcements reach no one on this network");
+    }
+    // The host leaving: off the lists (kClosed; said several times, as the goodbye).
+    void say_closed() {
+        if (!is_host) return;
+        Writer w = header(kClosed, session, my_seat);
+        w.u16(socket.port());
         for (const Address& a : beacon_targets) send(a, w);
     }
 
@@ -3307,19 +3501,31 @@ struct Session::Impl {
 
 bool Discovery::open() { return socket_.open(kDiscoveryPort, true); }
 
+void Discovery::closed(uint64_t session, uint16_t port) {
+    closed_[{session, port}] = Clock::now();
+    if (const auto it = games_.find(session); it != games_.end() && it->second.info.host.port == port) games_.erase(it);
+}
+
 std::vector<GameInfo> Discovery::poll() {
     const auto now = Clock::now();
     while (auto d = socket_.receive()) {
         Reader r(d->data.data(), d->data.size());
-        if (r.u8() != 'S' || r.u8() != 'K' || r.u8() != kProtocol || r.u8() != kBeacon) continue;
+        if (r.u8() != 'S' || r.u8() != 'K' || r.u8() != kProtocol) continue;
+        const uint8_t type = r.u8();
+        if (type != kBeacon && type != kClosed) continue;
         GameInfo g;
         g.session = r.u64();
         r.u8(); // (seat)
+        if (type == kClosed) {
+            const uint16_t port = r.u16();
+            if (r.ok()) closed(g.session, port);
+            continue;
+        }
         g.build = r.u64();
         g.name = r.str();
         g.seats = r.u8(), g.taken = r.u8(), g.started = r.u8() != 0;
         const uint16_t port = r.u16();
-        if (!r.ok()) continue;
+        if (!r.ok() || closed_.contains({g.session, port})) continue; // (closed: a beacon from before, come after)
         g.watchers = r.left() ? r.u8() : 0;
         g.stage = r.left() ? r.u8() : 0;
         g.area = r.left() ? r.u8() : 0;
@@ -3333,11 +3539,13 @@ std::vector<GameInfo> Discovery::poll() {
         }
         g.host = {d->from.ip, port};
         // The same game heard on several networks (this machine's loopback
-        // and its LAN): keep one address, preferring loopback.
+        // and its LAN): keep one address, preferring loopback. (At the same port: the room's next host, on another
+        // machine, isn't at the last one's address here.)
         auto it = games_.find(g.session);
-        if (it != games_.end() && it->second.info.host.loopback() && !g.host.loopback()) g.host = it->second.info.host;
+        if (it != games_.end() && it->second.info.host.loopback() && !g.host.loopback() && it->second.info.host.port == port) g.host = it->second.info.host;
         games_[g.session] = {g, now};
     }
+    std::erase_if(closed_, [&](const auto& c) { return now - c.second > std::chrono::seconds(10); });
     std::vector<GameInfo> out;
     for (auto it = games_.begin(); it != games_.end();) {
         if (now - it->second.at > std::chrono::seconds(3)) {
@@ -3392,6 +3600,11 @@ bool Session::join(const GameInfo& game, const std::string& name, JoinMode mode)
         error_ = "a different game or build";
         return false;
     }
+    if (mode == JoinMode::replace_bot &&
+        (!m.bot_replacement_token || game.host.ip != 0x7F000001u || game.host.relayed)) {
+        error_ = "Bot replacement requires the local host";
+        return false;
+    }
     m.is_host = false;
     m.join_mode = mode;
     m.game_name = game.name;
@@ -3412,7 +3625,33 @@ bool Session::join(const GameInfo& game, const std::string& name, JoinMode mode)
 bool Session::fresh_cabinet(uint8_t seat) const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
-    return seat < m.seats && m.cabinets[seat].open && m.cabinets[seat].from == 0 && !m.cabinets[seat].until;
+    return seat < m.seats && m.cabinets[seat].fresh();
+}
+
+uint64_t Session::reserve_bot_replacement(uint8_t seat, const std::string& previous_name) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.is_host || !m.started || m.leaving || seat >= m.seats || seat == m.my_seat ||
+        m.authority() != m.my_seat || m.peers[seat].present || previous_name.empty() ||
+        m.gone_name[seat] != previous_name || !m.cabinets[seat].joinable() ||
+        m.bot_reservations[seat].expires > Clock::now()) return 0;
+    std::random_device random;
+    const uint64_t token = (static_cast<uint64_t>(random()) << 32 | random()) | 1;
+    m.bot_reservations[seat] = {token, Clock::now() + std::chrono::seconds(30)};
+    return token;
+}
+
+void Session::cancel_bot_replacement(uint64_t token) {
+    if (!token) return;
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    for (auto& reservation : m.bot_reservations)
+        if (reservation.token == token) reservation = {};
+}
+
+void Session::set_bot_replacement_token(uint64_t token) {
+    std::lock_guard guard(impl_->lock);
+    impl_->bot_replacement_token = token;
 }
 
 Address Session::host_address() const {
@@ -3484,6 +3723,13 @@ void Session::set_status(const Status& status) {
     if (m.my_seat != kNoSeat && !m.leaving) m.send_status(); // (changed: at once; else with the next repeat)
 }
 
+void Session::set_display_name(const std::string& name) {
+    if (!valid_display_name(name)) return;
+    std::lock_guard guard(impl_->lock);
+    impl_->my_display_name = name;
+    impl_->display_name_sent = {};
+}
+
 std::string Session::game_name() const {
     std::lock_guard guard(impl_->lock);
     return impl_->game_name;
@@ -3509,13 +3755,16 @@ void Session::start(StartInfo info) {
     }
     m.start_info = info;
     m.send_all(m.roster_message());
+    m.report_rounds.emplace_back(0, 1);
+    m.announce_report_round();
     m.send_all(m.start_message(info));
     for (Impl::Watcher& v : m.watchers) // (spectators in the room before the start: from power-on with the players)
         if (v.present) v.rel.queue(m.start_message(info));
     m.begin(info);
 }
 
-void Session::local_input(uint64_t frame, const InputBytes& in) {
+void Session::local_input(uint64_t frame, const InputBytes& sampled) {
+    const InputBytes in = sampled == kRetireCabinetInput ? InputBytes{0xFF, 0xFF, 0xFF, 0xFF} : sampled;
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
     if (m.my_seat == kNoSeat || !m.started) return;
@@ -3745,6 +3994,23 @@ void Session::share_offer(uint64_t frame, std::vector<ShareChunk> chunks) {
     m.share_send_helper(); // (the plan here already: at once; else as it comes)
 }
 
+uint32_t Session::report_round(uint64_t frame) const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    for (auto it = m.report_rounds.rbegin(); it != m.report_rounds.rend(); ++it)
+        if (it->first <= frame) return it->second;
+    return 0;
+}
+
+void Session::begin_next_report_round(uint64_t frame) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.is_host || m.report_rounds.empty() || frame <= m.report_rounds.back().first ||
+        m.report_rounds.back().second == UINT32_MAX) return;
+    m.report_rounds.emplace_back(frame, m.report_rounds.back().second + 1);
+    m.announce_report_round();
+}
+
 void Session::ask_report(uint64_t frame, const std::string& why) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
@@ -3770,12 +4036,12 @@ void Session::ask_fresh_state() {
     m.send_reliable(a, w.out);
 }
 
-void Session::want_board(uint8_t seat, uint64_t frame) {
+void Session::want_board(uint8_t seat, uint64_t frame, bool whole) {
     Impl& m = *impl_;
     std::lock_guard guard(m.lock);
     if (seat >= kMaxSeats || seat == m.my_seat || !m.peers[seat].present) return;
     Writer w;
-    w.u8(kWantBoard), w.u64(frame);
+    w.u8(kWantBoard), w.u64(frame), w.u8(whole ? 1 : 0);
     m.expect_board(seat, frame);
     // (as datagrams too: behind a backup's pieces in the reliable channel it came seconds late, the asked machine
     // already past the frame and standing for the asker's inputs meanwhile, 2026-11-23)
@@ -3951,6 +4217,21 @@ void Session::update_voice_link(const VoiceRoomLink& link, const VoiceControlSen
         m.receive_voice(packet.seat, packet.from, r);
     }
     m.pump_voice(Clock::now(), send_control);
+}
+
+std::array<Session::DamagePlayer, kMaxSeats> Session::damage_players() const {
+    const auto& m = *impl_;
+    std::lock_guard guard(m.lock);
+    std::array<DamagePlayer, kMaxSeats> result;
+    for (uint8_t s = 0; s < m.seats && s < kMaxSeats; ++s) {
+        const auto& p = m.peers[s];
+        if (s == m.my_seat) result[s] = {m.my_player, m.my_name, m.player_ticket};
+        else if (p.present && !p.dropped && m.voice_peer(s))
+            result[s] = {p.player, p.name, m.peer_player_tickets[s]};
+        else if (p.present && !p.dropped) result[s] = {p.player, p.name, {}};
+        else if (!m.gone_name[s].empty()) result[s].name = m.gone_name[s];
+    }
+    return result;
 }
 
 bool Session::set_voice_enabled(bool enabled) {
@@ -4226,6 +4507,7 @@ void Session::leave() {
         std::lock_guard guard(m.lock);
         if (m.leaving || !m.socket.is_open()) return;
         m.leaving = true;
+        m.say_closed();
         Writer w;
         w.u8(kBye);
         m.send_all(w.out);
@@ -4262,6 +4544,7 @@ void Session::leave() {
         for (uint8_t s = 0; s < kMaxSeats; ++s)
             if (s != m.my_seat && m.peers[s].present && !m.peers[s].dropped && m.my_watch == kNoSeat)
                 m.send_peer(m.peers[s], header(kGoodbye, m.session, m.me()));
+        m.say_closed();
         m.send_held(now);
     }
     std::lock_guard guard(m.lock);
@@ -4376,8 +4659,10 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
     const auto& p = peers[s];
     const auto& cab = cabinets[s];
     if (s == my_seat) {
+        v.display_name = my_display_name;
         v.state = State::me, v.name = my_name, v.country = my_country, v.status = my_status;
     } else if (p.present && !p.dropped) {
+        v.display_name = p.display_name;
         v.name = p.name, v.country = p.country, v.round_trip = p.rtt, v.status = p.status;
         // (a parting player's cabinet open from its last frame on (kParting) but still playing here until its goodbye)
         v.state = cab.open && !cab.until && !parting_seen[s] ? State::joining : State::playing;
@@ -4400,6 +4685,7 @@ Session::SeatView Session::Impl::view(uint8_t s) const {
         }
     } else if (!gone_name[s].empty() || said_bye[s]) {
         v.state = State::gone, v.name = gone_name[s], v.country = gone_country[s], v.left = said_bye[s];
+        v.retiring = cab.removal == Removal::retiring;
     } else {
         v.state = State::open;
         if (s < start_info.names.size() && !cab.open) v.name = start_info.names[s]; // (before the drop is known)
@@ -4483,6 +4769,12 @@ bool Session::watch(const GameInfo& game, const std::string& name) {
     return join(game, name);
 }
 
+bool Session::unannounced() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    return m.is_host && m.announcing.failing();
+}
+
 bool Session::hosting() const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
@@ -4495,6 +4787,71 @@ uint8_t Session::host_seat() const {
     return m.is_host ? m.my_seat : m.host_seat;
 }
 
+bool Session::remove_player(uint8_t seat, uint64_t player) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.is_host || m.leaving || seat >= m.seats || seat == m.my_seat ||
+        (m.started && m.authority() != m.my_seat)) return false;
+    auto& peer = m.peers[seat];
+    if (!peer.present || peer.dropped || !player || peer.player != player ||
+        std::any_of(m.removed_players.begin(), m.removed_players.end(),
+            [player](const auto& entry) { return entry.first == player; })) return false;
+    if (m.removed_players.size() == 64) m.removed_players.pop_front();
+    m.removed_players.emplace_back(player, peer.address);
+    auto notice = header(kRemoved, m.session, m.my_seat);
+    notice.u64(player);
+    for (int i = 0; i < 3; ++i) m.send_peer(peer, notice);
+    m.log(peer.name + " removed by the host");
+    if (m.started) {
+        // Use the existing drop agreement with all remaining clients.
+        auto& drop = m.drops[seat];
+        if (!drop.suspected) drop.since = Clock::now();
+        drop.suspected = true;
+        drop.forced = true;
+    } else {
+        // Before play, legacy clients treat a goodbye from the host as closing their room.
+        for (int i = 0; i < 3; ++i) m.send_peer(peer, header(kGoodbye, m.session, m.my_seat));
+        peer = Impl::Peer{};
+        m.send_all(m.roster_message());
+    }
+    return true;
+}
+
+void Session::retired_cabinets(uint8_t board, uint64_t frame, uint8_t ready_mask) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.started || board >= m.seats || !m.is_host || m.authority() != m.my_seat) return;
+    for (uint8_t seat = 0; seat < m.seats; ++seat) {
+        auto& cabinet = m.cabinets[seat];
+        if (cabinet.removal != Impl::Removal::retiring || frame <= cabinet.retire_from) continue;
+        if (board == m.my_seat) cabinet.fighter_gone = (ready_mask & (1u << seat)) != 0;
+        if (board == seat) cabinet.cabinet_ready = (ready_mask & (1u << seat)) != 0;
+        if (!cabinet.fighter_gone || !cabinet.cabinet_ready) continue;
+        const uint64_t neutral_from = m.streams[seat].next();
+        Writer w;
+        w.u8(kVacated), w.u8(seat), w.u64(cabinet.from), w.u64(neutral_from);
+        m.send_all(w.out);
+        m.vacate(seat, neutral_from);
+    }
+}
+
+bool Session::retiring_cabinet() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.watch_mode) {
+        return std::any_of(m.watch_view.begin(), m.watch_view.end(), [](const auto& seat) { return seat.retiring; });
+    }
+    return std::any_of(m.cabinets.begin(), m.cabinets.end(), [](const auto& cabinet) {
+        return cabinet.removal == Impl::Removal::retiring;
+    });
+}
+
+bool Session::removed_by_host() const {
+    const Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    return m.removed;
+}
+
 bool Session::room_closed() const {
     const Impl& m = *impl_;
     std::lock_guard guard(m.lock);
@@ -4504,6 +4861,14 @@ bool Session::room_closed() const {
 } // namespace net
 
 namespace net {
+bool Session::set_build_before_join(uint64_t build) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.is_host || m.joining || m.session) return false;
+    m.build = build;
+    return true;
+}
+
 void Session::set_diy_version(const std::string& version,bool capable){std::lock_guard guard(impl_->lock);impl_->my_diy_version=valid_diy_version(version)?version:std::string();impl_->my_voice_capable=!impl_->my_diy_version.empty()&&capable;impl_->diy_sent={};}
 std::string Session::join_refusal() const {std::lock_guard guard(impl_->lock);return impl_->join_refusal;}
 std::string Session::diy_version() const {std::lock_guard guard(impl_->lock);return impl_->my_diy_version;}

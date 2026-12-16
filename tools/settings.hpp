@@ -5,7 +5,10 @@
 // ~/.local/share). Options on the command line win over them for that run.
 #pragma once
 
+
 #include <SDL3/SDL.h>
+
+#include "live_art_options.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,12 +27,15 @@
 namespace tools {
 
 // What a player's keys and pad buttons do, in the I/O board's terms.
-enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Count };
+enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Sword, Lightning, ThankYou, Sorry, SPTaunt, Count };
 constexpr std::size_t kActions = static_cast<std::size_t>(Action::Count);
+constexpr std::size_t kFirstAppeal = static_cast<std::size_t>(Action::ThankYou);
 constexpr std::array<const char*, kActions> kActionNames = {"Coin", "Start", "Up", "Down", "Left",
-                                                            "Right", "Beat", "Charge", "Jump", "Shift"};
+                                                            "Right", "Beat", "Charge", "Jump", "Shift", "Sheathe / Draw sword",
+                                                            "Lightning (B+C+J)", "Thank you", "Sorry", "SP taunt"};
 constexpr std::array<const char*, kActions> kActionKeys = {"coin", "start", "up", "down", "left",
-                                                           "right", "beat", "charge", "jump", "shift"};
+                                                           "right", "beat", "charge", "jump", "shift", "sword", "lightning",
+                                                           "thank_you", "sorry", "sp_taunt"};
 
 // The window's own keys (not the arcade's), the same for every player: a key each and a pad button each (issue 44).
 // The menu's are Esc (always: never lost) and Settings::pad_menu_button.
@@ -55,7 +61,8 @@ constexpr std::array<int, kActions> kDefaultPad = {
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_UP),   pad_button(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_LEFT), pad_button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
     pad_button(SDL_GAMEPAD_BUTTON_SOUTH),     pad_button(SDL_GAMEPAD_BUTTON_WEST),
-    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH)};
+    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH),
+    pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER), 0};
 constexpr bool valid_pad_input(int code) {
     return (code >= 0 && code <= SDL_GAMEPAD_BUTTON_COUNT) || (code >= kPadAxis && code < kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2);
 }
@@ -78,6 +85,7 @@ constexpr bool menu_navigation_button(SDL_GamepadButton button) {
 }
 
 struct Settings {
+    LiveArtProfiles live_art;
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
     // Picture shape: 0 the arcade's (496 x 384), 1 the window's, 2 16:10, 3 16:9,
@@ -90,12 +98,14 @@ struct Settings {
     bool hud_corners = false;
     bool gpu_3d = true;    // the 3D on the GPU (else in software)
     bool fullscreen = false;
+    bool christmas_decorations = true; // the seasonal character hats
     // The window as it was last left (not fullscreen): its size and place (0 x 0: the first start's, centred; the place
     // kNoPlace: the system's), and whether it was maximised (the size then the one to go back to)
     static constexpr int kNoPlace = -1000000;
     int window_w = 0, window_h = 0, window_x = kNoPlace, window_y = kNoPlace;
     bool window_maximized = false;
     bool show_fps = false; // the frames shown a second, in a corner
+    bool show_friendly_fire = true; // signed-in, in-game received damage totals
     bool show_net = true;  // a network game's seats (players, their connection) under it
     bool check_updates = true; // at each start, ask GitHub whether a newer version is out (src/net/update.hpp)
     bool detailed_log = false; // the network and timing lines in spikeout.log too (SPIKEOUT_NET_DEBUG), from the next start
@@ -131,6 +141,7 @@ struct Settings {
     int voice_button = pad_button(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
     std::string player_name;
+    std::string player_display_name;
     // The ROM set: its zip (spikeofe.zip) or the folder of its files, in UTF-8 (empty: not chosen yet; chosen at the
     // first start and in the menu; a folder on the command line goes over it)
     std::string rom_path;
@@ -258,6 +269,18 @@ inline Settings load_settings(const std::filesystem::path& path) {
     auto get_bool = [&](const char* key, bool& out) {
         if (auto it = v.find(key); it != v.end()) out = it->second == "1" || it->second == "on" || it->second == "true";
     };
+    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
+        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
+        auto& art = s.live_art[i];
+        int mode = 0;
+        if (i < kLiveFighterFolders.size()) {
+            get("live_art_mode", mode, 0, static_cast<int>(LiveArtMode::gif));
+            get("live_art_seconds", art.seconds, 1, 60);
+        }
+        get((prefix + "_mode").c_str(), mode, 0, static_cast<int>(LiveArtMode::gif));
+        get((prefix + "_seconds").c_str(), art.seconds, 1, 60);
+        art.mode = static_cast<LiveArtMode>(mode);
+    }
     get("render_scale", s.render_scale, 0, 6);
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
@@ -266,6 +289,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("smooth_motion", s.smooth_motion);
     get_bool("gpu_3d", s.gpu_3d);
     get_bool("fullscreen", s.fullscreen);
+    get_bool("christmas_decorations", s.christmas_decorations);
     get("window_w", s.window_w, 0, 16384);
     get("window_h", s.window_h, 0, 16384);
     get("window_x", s.window_x, Settings::kNoPlace, 65536);
@@ -273,6 +297,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("window_maximized", s.window_maximized);
     get_bool("show_fps", s.show_fps);
     get_bool("show_net", s.show_net);
+    get_bool("show_friendly_fire", s.show_friendly_fire);
     get_bool("check_updates", s.check_updates);
     get_bool("detailed_log", s.detailed_log);
     get("send_reports", s.send_reports, -1, 2);
@@ -281,6 +306,8 @@ inline Settings load_settings(const std::filesystem::path& path) {
     if (auto it = v.find("front_output"); it != v.end()) s.front_output = it->second;
     if (auto it = v.find("rear_output"); it != v.end()) s.rear_output = it->second;
     if (auto it = v.find("player_name"); it != v.end()) s.player_name = clean_name(it->second);
+    if (auto it = v.find("player_display_name"); it != v.end())
+        s.player_display_name = it->second;
     if (auto it = v.find("rom_path"); it != v.end()) s.rom_path = it->second;
     if (auto it = v.find("jit_cache"); it != v.end()) s.jit_cache = it->second;
     get("screen_filter", s.screen_filter, 0, 2);
@@ -354,6 +381,7 @@ inline std::string settings_text(const Settings& s) {
     o << "smooth_motion = " << (s.smooth_motion ? 1 : 0) << "\n";
     o << "gpu_3d = " << (s.gpu_3d ? 1 : 0) << "\n";
     o << "fullscreen = " << (s.fullscreen ? 1 : 0) << "\n";
+    o << "christmas_decorations = " << (s.christmas_decorations ? 1 : 0) << "\n";
     o << "window_w = " << s.window_w << "\n";
     o << "window_h = " << s.window_h << "\n";
     o << "window_x = " << s.window_x << "\n";
@@ -361,13 +389,21 @@ inline std::string settings_text(const Settings& s) {
     o << "window_maximized = " << (s.window_maximized ? 1 : 0) << "\n";
     o << "show_fps = " << (s.show_fps ? 1 : 0) << "\n";
     o << "show_net = " << (s.show_net ? 1 : 0) << "\n";
+    o << "show_friendly_fire = " << (s.show_friendly_fire ? 1 : 0) << "\n";
     o << "check_updates = " << (s.check_updates ? 1 : 0) << "\n";
+    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
+        const auto& art = s.live_art[i];
+        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
+        o << prefix << "_mode = " << static_cast<int>(art.mode) << "\n";
+        o << prefix << "_seconds = " << art.seconds << "\n";
+    }
     o << "detailed_log = " << (s.detailed_log ? 1 : 0) << "\n";
     o << "send_reports = " << s.send_reports << "\n";
     o << "speakers = " << s.speakers << "\n";
     o << "front_output = " << s.front_output << "\n";
     o << "rear_output = " << s.rear_output << "\n";
     o << "player_name = " << s.player_name << "\n";
+    o << "player_display_name = " << s.player_display_name << "\n";
     o << "rom_path = " << s.rom_path << "\n";
     o << "jit_cache = " << s.jit_cache << "\n";
     o << "crt_colours = " << s.crt_colours << "\n";

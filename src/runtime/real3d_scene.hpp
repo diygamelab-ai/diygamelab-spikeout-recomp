@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -107,6 +108,15 @@ struct Real3dScene {
     std::vector<Viewport> viewports;
     std::vector<Polygon> polygons;
     std::vector<Vertex> vertices;
+#ifdef SPIKEOUT_TEST_COURSE
+    struct NightSky {
+        size_t viewport;
+        // Direction at the viewport's top-left, with the changes over its
+        // full width and height. Camera translation has no effect on the sky.
+        std::array<float, 4> origin, across, down;
+    };
+    std::optional<NightSky> night_sky;
+#endif
 
     // Each model drawn, in drawing order, with what smooth motion needs to
     // find it again in the next frame and move it between the two: its
@@ -240,8 +250,62 @@ struct Real3dScene {
 
 class Real3dSceneBuilder {
 public:
+#ifdef SPIKEOUT_TEST_COURSE
+    struct TestRoom {
+        struct Tree { float x, z, scale, elevation = 0; };
+        struct Platform {
+            float left = 0, far = 0, stair_run = 0, rise = 0;
+            static constexpr float tread = 0.5f;
+            constexpr Tree tree(float wall_x, float wall_z, bool mirrored = false) const {
+                return mirrored ? Tree{wall_x + 1.52f, wall_z + 1.9f, 0.5f, rise}
+                                : Tree{wall_x - 1.15f, wall_z + 1.15f, 0.5f, rise};
+            }
+        };
+        struct Decor {
+            float tree_z = 0, house_z = 0, tree_x_offset = 0;
+            constexpr std::array<Tree, 2> trees(float x_min, float z_min, float x_max, float z_max) const {
+                const float corner_inset = house_z != 0 ? 1.9f : 1.3f;
+                return {{{(x_min + x_max) * 0.5f + tree_x_offset,
+                          tree_z != 0 ? tree_z : (z_min + z_max) * 0.5f, 1.0f},
+                         {x_min + corner_inset, z_min + corner_inset, 0.5f}}};
+            }
+        };
+        float left, near, right, far, floor, gate_left, gate_right;
+        Mat4 view;
+        bool corridor;
+        bool gate_ready, gate_open;
+        std::optional<Mat4> photo_transform;
+        Platform platform;
+        Decor decor;
+        bool mirror_platform = false;
+        bool hide_gate_arrow = false;
+        bool radar_open = false;
+        struct PhotoSubject {
+            std::array<float, 3> position;
+            float weight;
+        };
+        std::optional<PhotoSubject> photo_subject{};
+        struct RadarMarker { float x, z; bool player; };
+        std::vector<RadarMarker> radar_markers;
+    };
+    void set_test_room(std::optional<TestRoom> room) { test_room_ = room; }
+#endif
     // Decodes the frame in `mem` into `scene` (its old contents replaced).
     void build(const Real3d& mem, Real3dScene& scene);
+
+    struct PreviewModel {
+        uint32_t address;
+        Mat4 pose;
+        int texture_page;
+        bool santa_hat = false;
+    };
+
+    // Reframe models submitted by the game, retaining native material and RAM references.
+    bool build_fighter_idle(const Real3d& mem, Real3dScene& scene, bool santa_hat);
+
+    // Render ROM models with an independent camera and lighting.
+    void build_preview(const Real3d& mem, Real3dScene& scene, const Real3dScene::Viewport& viewport,
+                       std::span<const PreviewModel> models);
 
     // Widescreen (Supermodel's WideScreen; vf3-recomp's too): the viewports
     // that cover the whole screen (x 0, at least 495 x 383) are drawn
@@ -262,6 +326,10 @@ public:
     // Scroll fog drawn when the frame has no polygons too, as Supermodel
     // (Real3dScene::background_fog; --fog-over-nothing).
     void set_fog_over_nothing(bool on) { fog_over_nothing_ = on; }
+    void set_santa_hats(bool on, std::array<uint32_t, 4> mikhail_atlases = {}) {
+        santa_hats_ = on;
+        mikhail_atlases_ = mikhail_atlases;
+    }
     // The culling nodes (24-bit addresses) where the game's models start, and
     // each one's number (Real3dScene::Model::number); null: none. Must outlive
     // the builds that use it.
@@ -276,10 +344,17 @@ private:
         std::array<uint32_t, Real3dScene::kAncestors> ancestors{};
         uint8_t depth = 0;
         int tex_x = 0, tex_y = 0, page = 0; // texture offset and page flip of its node
+        bool preview_cloth = false;
         uint32_t colour_table = 0;
         float alpha = 1; // its nodes' fade (level of detail), times each polygon's
         float scale = 1; // its node's model scale: normals are divided by it
     };
+#ifdef SPIKEOUT_TEST_COURSE
+    void place_photo_passenger();
+    void draw_test_room(size_t viewport);
+    void draw_test_radar(size_t viewport);
+    std::optional<TestRoom> test_room_;
+#endif
     struct Attribs {
         int tex_x = 0, tex_y = 0, page = 0;
         bool no_culling = false;
@@ -298,6 +373,7 @@ private:
     void reset_rotation();
     float culling_float(uint32_t addr) const;
     void decode_model(size_t viewport, const ModelRef& model); // its polygons into the scene
+    void draw_santa_hat(const Real3dScene::Model& head, float alpha, bool preview = false);
 
     // The models in the polygon ROM (VROM, from 0x100000), read once: each polygon's header and vertices as decoded
     // (real3d_scene.cpp). A copy of the builder starts its own (one each, so builders on different threads share
@@ -325,6 +401,8 @@ private:
     uint32_t hud_viewport_ = 0; // set_hud_viewport
     int hud_priority_ = 0, hud_by_ = 0;
     bool fog_over_nothing_ = false; // set_fog_over_nothing
+    bool santa_hats_ = false;
+    std::array<uint32_t, 4> mikhail_atlases_{};
     const std::unordered_map<uint32_t, uint32_t>* model_nodes_ = nullptr; // set_model_nodes
     uint32_t model_number_ = Real3dScene::kNoModel;                       // the nearest above, walking down
     // The viewport's frustum planes (words 0x0C-0x13): left u, v; top u, w;

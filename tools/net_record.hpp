@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,31 @@ private:
     uint64_t next_ = 0;
 };
 
+// A report may read a recording while the writer is flushing the final frame.
+inline std::size_t complete_size(std::string_view bytes, uint64_t* first = nullptr, uint64_t* last = nullptr) {
+    constexpr std::size_t header_size = 24;
+    if (bytes.size() < header_size || std::memcmp(bytes.data(), kMagic, sizeof kMagic) != 0) return 0;
+    const auto little_endian = [&](std::size_t offset, int size) {
+        uint64_t value = 0;
+        for (int i = 0; i < size; ++i)
+            value |= uint64_t{static_cast<uint8_t>(bytes[offset + i])} << (8 * i);
+        return value;
+    };
+    const auto version = little_endian(8, 4);
+    const auto boards = little_endian(12, 4);
+    if ((version != 1 && version != 2) || boards == 0 || boards > 4) return 0;
+    std::size_t end = header_size;
+    uint64_t frame = little_endian(16, 8);
+    if (first) *first = frame;
+    for (;; ++frame) {
+        const std::size_t size = (version == 2 && frame % kHashEvery == 0 ? 12 : 4) * boards;
+        if (size > bytes.size() - end) break;
+        end += size;
+    }
+    if (last) *last = frame ? frame - 1 : 0;
+    return end == header_size ? 0 : end;
+}
+
 struct Reader {
     std::size_t boards = 0;
     uint64_t first = 0;
@@ -171,6 +197,8 @@ inline void prune(const std::string& folder, std::size_t keep = kKeep) {
         state.replace_extension(".state");
         fs::remove(state, ec);
         state.replace_extension(".events"); // (its network timeline: net/event_log.hpp's record_to)
+        fs::remove(state, ec);
+        state.replace_extension(".support-match");
         fs::remove(state, ec);
     }
 }

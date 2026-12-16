@@ -49,6 +49,17 @@ public:
         real(base + ram::kZ, 0.5f);
     }
 
+    void select_fighter(Fighter fighter) {
+        constexpr uint32_t task = 0x112000;
+        word(r13() - 16076, task);
+        word(task, 1);
+        word(task + 0x0C, 0x75D68);
+        words_[task + 0x2C] = static_cast<uint16_t>(static_cast<unsigned>(fighter) << 8);
+        words_[0x10400A] = 0x0501;
+    }
+
+    void continue_select() { word(0x106004, 0x200); }
+
 private:
     void word(uint32_t addr, uint32_t value) {
         words_[addr] = static_cast<uint16_t>(value >> 16);
@@ -78,4 +89,24 @@ TEST_CASE("bot follows a player up and down stairs while the game sets flag 0x40
         const auto idle = bot.sample(view, 0, 124, message(Order::follow), true);
         CHECK_EQ(idle.controls, 0xFF);
     }
+}
+
+
+TEST_CASE("Mikhail Bot reaches and confirms the extra fighter page in both menus") {
+    Stairway view;
+    Teammate bot(Fighter::mikhail);
+    auto controls = [&](uint64_t frame, bool extra_page, bool signed_in = true) {
+        return bot.sample(view, 0, frame, message(Order::follow), true, {}, extra_page, signed_in).controls;
+    };
+    view.select_fighter(Fighter::spike);
+    CHECK_EQ(controls(8, false), press({Left}).controls);
+    view.select_fighter(Fighter::linda);
+    CHECK_EQ(controls(16, false), press({Right}).controls);
+    CHECK_EQ(controls(24, true), press({Beat}).controls);
+    view.select_fighter(Fighter::white);
+    CHECK_EQ(controls(32, false, false), press({Beat}).controls);
+    view.continue_select();
+    CHECK_EQ(controls(32, false), press({Right}).controls);
+    CHECK_EQ(controls(40, true), press({Beat}).controls);
+    CHECK_EQ(controls(48, false, false), press({Beat}).controls);
 }

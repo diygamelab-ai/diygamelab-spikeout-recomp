@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -36,11 +37,16 @@
 
 namespace tools {
 
+// Rooms with extra fighters must agree on their character rules before joining.
+inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
+    return normal_build ^ 0x4D696B6861696C0Bull;
+}
+
 // What two machines must share to play together: the ROMs (sampled) and
 // the recompiled game (its functions), and the protocol.
 // The network board too (`link`, null for the simulated one): its options
 // change what the game does, so two machines must have the same.
-inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3::CommBoardOptions* link) {
+inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3::CommBoardOptions* link, uint64_t course_tag = 0) {
     uint64_t h = 0xCBF29CE484222325ull;
     auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001B3ull; };
     auto mixd = [&](double v) {
@@ -49,6 +55,7 @@ inline uint64_t build_id(const m3::RomSet& roms, std::size_t functions, const m3
         mix(bits);
     };
     mix(net::kProtocol), mix(functions);
+    if (course_tag) mix(course_tag);
     mix(link != nullptr);
     if (link) {
         mix(link->comm_ram_xor), mix(link->host_sees_other_bank), mix(link->cpu_hz), mix(link->irq5_hz);
@@ -214,7 +221,7 @@ public:
         };
         // (a quiet player: guessed as far as the long window meanwhile, standing still: the game goes on)
         cb.quiet = [this](uint8_t seat, bool quiet) { table_.set_quiet(seat, quiet); };
-        cb.idle = [this](uint8_t seat, uint64_t frame) { // (its inputs none from there come as anyone's)
+        cb.idle = [this](uint8_t seat, uint64_t frame, uint64_t retire_from) { // (its inputs none from there come as anyone's)
             // (and are none here at once: they come as far as the authority's own, and one board a PC reads the other
             // cabinets' a frame or so ahead of its own: with no input delay, a wait for frames made only as ours are)
             // (a player vanished: its last input held net::kDropHeld frames first, as the session fills it and as every
@@ -224,15 +231,22 @@ public:
                 std::lock_guard guard(lock_);
                 ended = seat < inputs_ended_.size() && inputs_ended_[seat];
             }
-            const uint64_t last_frames = ended ? 0 : ::net::kDropHeld;
-            table_.hold_from(seat, frame, {}, last_frames);
-            keeper_.hold_from(seat, frame, last_frames);
+            const uint64_t last_frames = ended || retire_from ? 0 : ::net::kDropHeld;
+            InputTable::Inputs held{};
+            if (retire_from) held.bank1 = ::net::kRetireCabinetInput[1];
+            const uint64_t hold_from = retire_from ? retire_from : frame;
+            table_.hold_from(seat, hold_from, held, last_frames);
+            keeper_.hold_from(seat, hold_from, last_frames, held);
             {
                 std::lock_guard guard(lock_);
                 gone_.push_back({seat, frame});
                 if (seat < absent_.size()) absent_[seat] = true;
             }
             changed_.notify_all(); // (a wait for its board ends)
+        };
+        cb.vacated = [this](uint8_t seat, uint64_t frame) {
+            table_.hold_until(seat, frame, true);
+            keeper_.hold_until(seat, frame, true);
         };
         cb.taken = [this](uint8_t seat, uint64_t frame) { // (a player's again: its board asked of its machine as any)
             {
@@ -271,6 +285,9 @@ public:
         cb.log = [this](const std::string& s) {
             if (log_) log_(s);
         };
+        // (the log file's only: through log_ the window's room page showed it, "a send failed: system error 65" in place of
+        // "waiting for players" on an iPad whose room was open and fine, 2026-12-13)
+        cb.detail = [](const std::string& s) { std::printf("net: %s\n", s.c_str()); };
         cb.report_wanted = [this](uint8_t seat, uint64_t frame, std::string why) { // (the host: a joiner's error just after joining)
             const std::string who = seat >= ::net::kMaxSeats ? "a spectator" : "seat " + std::to_string(seat + 1);
             const std::string what = who + " saw the game's Communication error just after joining, at frame " + std::to_string(frame) +
@@ -278,8 +295,13 @@ public:
             if (log_) log_(what);
             problem("comm-error-room", what, frame);
         };
-        cb.board_wanted = [this](uint8_t seat, uint64_t frame) {
-            board_trace("asked by seat " + std::to_string(seat + 1) + " for frame " + std::to_string(frame) + " (here " + std::to_string(frame_now_.load()) + ")");
+        cb.board_wanted = [this](uint8_t seat, uint64_t frame, bool whole) {
+            board_trace("asked by seat " + std::to_string(seat + 1) + " for frame " + std::to_string(frame) + " (here " + std::to_string(frame_now_.load()) + ")" +
+                        (whole ? ", whole" : ""));
+            if (whole) { // (it has no copy of this board to put a backup on: answered with the whole state, wanted_whole)
+                std::lock_guard guard(lock_);
+                whole_asked_.insert(seat);
+            }
             // (a frame this machine has passed already: told at once, from the backups' sender (with what was queued to it
             // before), not at the game thread's next frame end: that thread can stand waiting for the asker's inputs while
             // the asker stands waiting for this answer; the two stood 30 s, 2026-11-22, a player just seated 30+ frames
@@ -771,6 +793,12 @@ public:
     }
     // One board a PC: a board's state for a shadow said to be its backup of `frame` (send_board_after_backups): the
     // copy kept here of that board, once that backup is in (sent before it; a few seconds at most).
+    // Whether seat `seat` asked for this board's state whole (Session::want_board: no copy of it there): true once,
+    // as it's answered (net_frame::backup_or_whole).
+    bool take_whole_asked(uint8_t seat) {
+        std::lock_guard guard(lock_);
+        return whole_asked_.erase(seat) != 0;
+    }
     std::optional<backup::Copy> backup_at(uint8_t seat, uint64_t frame) {
         {
             std::lock_guard guard(lock_);
@@ -919,6 +947,7 @@ private:
     std::condition_variable changed_;
     std::optional<net::StartInfo> start_, resync_;
     std::vector<std::pair<uint8_t, uint64_t>> boards_wanted_, partings_;     // (seat, frame)
+    std::set<uint8_t> whole_asked_; // (seats that asked for this board's state whole: no copy of it there, Session::want_board)
     std::vector<std::pair<uint8_t, uint64_t>> asides_;                       // (seat, frame: stepped aside after it, take_asides)
     std::vector<std::pair<uint8_t, uint64_t>> boards_again_;                 // (seat, frame: rollback's, board_request_again)
     std::vector<std::pair<uint8_t, uint64_t>> late_requests_;                // (seat, frame: asked too late, take_late_requests)
@@ -1071,16 +1100,6 @@ inline void find_addresses(net::LobbyClient& lobby, net::Session& session, bool 
                  (session.relay_address() ? ", relay " + session.relay_address()->str() : ""));
 }
 
-// Optional display metadata only; the original lobby can ignore these fields.
-inline void diy_room_metadata(net::Json& m, const net::Session& session) {
-    if(!session.diy_version().empty()){
-        m.set("diyVersion",session.diy_version());m.set("voiceOnly",session.voice_only());
-        auto roster=net::Json::array();for(const auto& player:session.room_players()){
-            auto row=net::Json::object();row.set("seat",player.seat);row.set("name",player.name);row.set("diyVersion",player.diy_version);roster.push(std::move(row));
-        }m.set("roster",roster);
-    }
-}
-
 // Offers the session's game on the lobby (public: in its list; either way
 // by the code returned). `takeover`: the code of the room this machine hosts
 // now (its host left the game in progress): the lobby lists it under that
@@ -1092,7 +1111,6 @@ inline std::optional<std::string> lobby_offer(net::LobbyClient& lobby, net::Sess
     m.set("session", hex64(session.session_id())), m.set("port", static_cast<int>(session.port()));
     m.set("candidates", address_list(session.candidates()));
     if (!takeover.empty()) m.set("takeover", takeover);
-    diy_room_metadata(m,session);
     lobby.send(m);
     const auto hosted = lobby.wait_for("hosted", 10000);
     if (!hosted || (*hosted)["t"].as_string() != "hosted") return std::nullopt;
@@ -1110,7 +1128,8 @@ inline void lobby_pump(net::LobbyClient& lobby, net::Session& session) {
 inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t build, const std::string& code,
                        const std::string& name, std::string& error, bool watch = false,
                        uint64_t expected_session = 0, net::Session::JoinMode mode = net::Session::JoinMode::any,
-                       const std::optional<net::Address>& local_host = {}) {
+                       const std::optional<net::Address>& local_host = {}, bool* other_build = nullptr) {
+    if (other_build) *other_build = false;
     net::Json m = net::Json::object();
     m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
     if (watch) m.set("watch", true);
@@ -1119,6 +1138,8 @@ inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t 
     const auto joining = lobby.wait_for("joining", 10000);
     if (!joining || (*joining)["t"].as_string() != "joining") {
         error = joining ? (*joining)["why"].as_string() : "the lobby didn't answer";
+        if (other_build)
+            *other_build = error == "that game is on another version" || error.starts_with("that game is on version ");
         return false;
     }
     net::GameInfo game;

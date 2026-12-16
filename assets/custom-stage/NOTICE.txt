@@ -1,0 +1,27 @@
+Stylized Christmas Tree & Decorations by WillowBoxArt
+https://sketchfab.com/willowboxart
+https://sketchfab.com/3d-models/stylized-christmas-tree-decorations-8d2e3a21509245db877d8da8de555b2c
+Creative Commons Attribution 4.0 International — https://creativecommons.org/licenses/by/4.0/
+Adapted by simplifying the meshes, baking the base-colour texture to per-face
+colours, rescaling the tree, and placing it in the test course at several scales.
+
+Night Sky HDRI 008 by ambientCG
+https://ambientcg.com/view?id=NightSkyHDRI008
+Creative Commons CC0 1.0 Universal — https://creativecommons.org/publicdomain/zero/1.0/
+The 4K tone-mapped panorama was resized to 2048 × 1024, slightly desaturated
+and darkened, then stored as Zstandard-compressed BGRA pixels.
+
+Christmas Gingerbread House by JIN
+https://sketchfab.com/3d-models/christmas-gingerbread-house-5c20d060f9d54e4db074050ae73c0565
+Creative Commons Attribution 4.0 International — https://creativecommons.org/licenses/by/4.0/
+Adapted by simplifying the mesh, baking colour, rotating and rescaling it.
+
+Holiday_Fabric_01, Holiday Texture Pack by Screaming Brain Studios
+https://opengameart.org/content/holiday-texture-pack
+CC0 1.0 Universal — https://creativecommons.org/publicdomain/zero/1.0/
+Colour graded for the test-course wall.
+
+Christmas wreath by Kiririnochka
+https://opengameart.org/content/christmas-wreath-1
+CC0 1.0 Universal — https://creativecommons.org/publicdomain/zero/1.0/
+Resized and adapted with a red bow.

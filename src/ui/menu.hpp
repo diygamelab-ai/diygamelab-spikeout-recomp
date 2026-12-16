@@ -15,6 +15,7 @@
 #include <functional>
 #include <utility>
 #include <memory>
+#include <optional>
 #include <string>
 #include <span>
 #include <vector>
@@ -87,6 +88,8 @@ struct NetRow {
     std::string mode;     // a tag after the name: how its machine plays ("1 BOARD · RB"; "": none)
     int rollbacks = -1;   // a pill after it: times gone back for its inputs lately, coloured by how many (-1: none)
     int progress = -1;    // a small bar after the status (a player joining: RECEIVING, CATCHING UP), 0-100 (-1: none)
+    struct FriendlyFire { uint64_t hits, ko; };
+    std::optional<FriendlyFire> friendly_fire; // taken on our row, dealt to the player on other rows
 };
 
 // The pills above the seats: the input delay (frames; -1: not shown), chosen by Auto or set.
@@ -104,7 +107,7 @@ struct NetPills {
 
 // A page for typing a short code (a game's): a box of its letters and an
 // on-screen keyboard of the letters it may have, for pads and the mouse;
-// a keyboard types into it (and pastes, Ctrl+V).
+// a keyboard types into it (and pastes, Ctrl+V or Cmd+V).
 struct CodeInput {
     std::string alphabet; // the letters a code may have (typed lower case: upper)
     std::size_t length = 6;      // at most
@@ -120,6 +123,9 @@ struct CodeInput {
 // (Shift+Enter: a new line, where it may have them); Backspace deletes; Esc / B: back without it.
 struct TextInput {
     std::string text;              // so far (UTF-8)
+    std::string composition;       // uncommitted text from the system input method
+    std::string invalid_note;
+    std::function<bool(std::string_view)> validate;
     std::size_t max_bytes = 2000;
     bool multiline = false;
     bool password = false;
@@ -134,6 +140,7 @@ struct MenuPage {
     std::string name;
     std::string note; // under the items when the selected one has no help
     std::vector<MenuItem> items;
+    int initial_selection = -1; // May highlight an informational row without activating it.
     std::shared_ptr<CodeInput> code; // a code page instead of items
     std::shared_ptr<TextInput> text; // a text page instead of items
     std::string qr;                  // shown as a QR code under the items (an address for a phone; "": none)
@@ -179,6 +186,7 @@ public:
     // LB RB  another player"; the owner's choice of the mockups); empty: none.
     // (`note`: that message instead, plain: "switching needs a faster device")
     void set_watch_banner(const std::string& who, const std::string& note = {});
+    void set_report_sent(bool shown);
     // A spectator's switch taking a while: the game dimmed under it (still running), this in the middle; empty: none.
     void set_switch_cover(const std::string& text);
 
@@ -190,6 +198,10 @@ public:
     void pop();               // back a page; closes at the top
     void replace(MenuPage page); // the top page made again (its items changed), the same row selected where it can be
     const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name; }
+    bool has_page(std::string_view name) const {
+        for (const auto& page : stack_) if (page.name == name) return true;
+        return false;
+    }
     std::size_t depth() const { return stack_.size(); } // pages open (0: closed)
     void refresh();           // the values again (changed from outside)
     void reset_controller_navigation() { stick_x_ = stick_y_ = 0; }
@@ -204,7 +216,7 @@ public:
     // Draws the menu (when open) and the frame rate over the swapchain, in the command buffer
     // the window's picture was drawn in (gpu::Presenter's overlay).
     void render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t width, uint32_t height);
-    void set_play_hud(bool visible, int extend, const HudPlayer& player);
+    void set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player);
     bool capture_play_hud(uint32_t width, uint32_t height, std::span<const HudViewport> views,
                           std::string_view version, std::vector<HudPixel>& result);
 
@@ -233,12 +245,14 @@ private:
     void build_text();
     bool text_event(const SDL_Event& e);
     void text_type(const std::string& typed);
-    bool text_input_on_ = false; // (SDL's text input started for a text page)
+    void select_key(int k); // (a code page's on-screen key)
+    bool text_input_on_ = false;
 
     std::unique_ptr<Impl> impl_;
     std::string error_;
     bool open_ = false;
     bool fps_shown_ = false, net_shown_ = false, loading_shown_ = false, banner_shown_ = false, cover_shown_ = false;
+    bool report_sent_shown_ = false;
     std::string net_rml_; // (what the seat list shows: not set again unchanged)
     // A page's side picture (MenuPage::side) in its box, its moving layer only when it changes.
     void show_side();
@@ -250,6 +264,14 @@ private:
     int selected_ = 0;
     int stick_x_ = 0, stick_y_ = 0; // the left stick's last direction, for its edges
     bool mouse_moved_ = false;      // the mouse moved since the last key or button (a code page: it selects)
+    // A press held (a finger or the left button): what would make the rows again waits until it's let go (released()).
+    bool pressing() const;
+    void released();
+    bool pressed_ = false, refresh_due_ = false;
+    uint64_t pressed_at_ = 0; // (SDL_GetTicks)
+    std::optional<MenuPage> held_page_; // (a replace() meanwhile, of the page then shown: its depth and name)
+    std::size_t held_depth_ = 0;
+    std::string held_name_;
     std::function<bool(const SDL_Event&)> capture_;
     std::string capture_prompt_;
 };

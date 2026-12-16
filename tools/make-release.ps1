@@ -68,6 +68,7 @@ $parts = @(
     @("Moira", "third_party\moira\LICENSE"),
     @("Barlow Condensed font (SIL Open Font License)", "assets\fonts\OFL.txt"),
     @("Country flags", "assets\ui\flags-LICENSE.txt"),
+    @("Santa Hat models", "assets\christmas\NOTICE.txt"),
     @("SDL_GameControllerDB, controller layouts (zlib licence)", "assets\controllers\LICENSE.txt"))
 $text = New-Object System.Text.StringBuilder
 [void]$text.AppendLine("Spikeout: Final Edition recomp ${Version}: the libraries and files built into it, and their licences.")

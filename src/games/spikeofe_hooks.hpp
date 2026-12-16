@@ -3,18 +3,45 @@
 // registers and memory.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <span>
+#include "runtime/real3d_scene.hpp"
+#include "runtime/tilegen.hpp"
 
 namespace recomp {
 class Context;
 }
+namespace m3 { class Real3dRenderer; }
 
 namespace m3::games {
+
+// Active-low bit on the second controls port, carried in the arcade link's input word.
+inline constexpr uint8_t kSwordControl = 1;
+// Active-low, per-cabinet entitlement carried in the same recorded input byte.
+inline constexpr uint8_t kMikhailAccountControl = 0x80;
+
+// Native link screens translate their fighter IDs through four-entry picture tables.
+inline constexpr uint32_t kLinkGroupCopyChoice = 0x12980;
+inline constexpr uint32_t kLoadArcadePicture = 0x092EC;
+inline constexpr uint32_t kDrawArcadePicture = 0x0948C;
+inline constexpr uint32_t kDrawArcadePictureAt = 0x06C24;
+
+inline constexpr uint32_t kSpikeoutDamageStore = 0x227B8;
 
 // Calls the hooks at the blocks kHooks names (games/spikeofe.cpp).
 void install_spikeout_hooks(recomp::Context& c);
 // The hooks themselves, for a tool's own hook to pass the others on to.
 void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
+// Texture upload headers for the hair of each playable Mikhail, indexed by seat. Zero means no Mikhail.
+std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c);
+std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c, bool santa_hats = false);
+// Replaces the native White selection model with Mikhail's ROM 3D geometry.
+// The texture memory is immutable and may also be read by the window's GPU thread.
+std::shared_ptr<const Real3d> mikhail_selection_scene(recomp::Context& c, Real3dSceneBuilder& builder,
+                                                       Real3dScene& scene, uint64_t frame, bool santa_hats = false);
+bool render_mikhail_selection(recomp::Context& c, Real3dRenderer& renderer, uint64_t frame, bool santa_hats = false);
 // The game's waits (the vblank wait's loop 0x36E08, the main loop's 0x36EF8, 0x36F24 and 0x36F44: each reading until
 // an interrupt changes what it waits for) gone round at once up to the next thing due, rather than spun
 // (recomp::Context::skip_loop: the same state, its time not spent). On unless turned off (gamerun and spikeout

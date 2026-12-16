@@ -32,6 +32,13 @@ namespace m3 {
 
 class State;
 
+// Reserved MIDI real-time values used only by the host announcer. The
+// guest queue sends three bytes per command; only the final byte plays audio.
+inline constexpr uint8_t kAnnouncerPadding = 0xFD;
+inline constexpr uint8_t kMikhailAnnouncer = 0xF9;
+inline constexpr uint32_t kMikhailAnnouncerCommand =
+    (uint32_t{kAnnouncerPadding} << 16) | (uint32_t{kAnnouncerPadding} << 8) | kMikhailAnnouncer;
+
 class SoundBoard {
 public:
     static constexpr uint32_t kCpuHz = 11'289'600;
@@ -52,7 +59,9 @@ public:
     // board's output mixed in, and SCSP 2 at the rear (CN7). `channels` 4
     // gives front left, front right, rear left, rear right; 2 gives the
     // average of front and rear, as Supermodel's stereo does.
-    void render(int16_t* out, std::size_t frames, int channels = 2);
+    // Optional stereo feeds for broadcasting, at unscaled cabinet levels.
+    void render(int16_t* out, std::size_t frames, int channels = 2,
+                int32_t* stream_effects = nullptr, int32_t* stream_music = nullptr);
     // Volumes in percent, 0-200 (Supermodel's SoundVolume / MusicVolume):
     // the two SCSPs, and the music board.
     void set_volumes(int sound_percent, int music_percent) {
@@ -91,6 +100,7 @@ private:
     std::unique_ptr<Cpu> cpu_;
     std::unique_ptr<Dsb2> dsb_;
     std::vector<int16_t> music_;
+    std::span<const int16_t> announcer_;
     uint8_t ctrl_ = 0;
     uint64_t samples_ = 0;
     int sound_volume_ = 100, music_volume_ = 100;

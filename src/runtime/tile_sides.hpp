@@ -105,9 +105,10 @@ public:
     // would stay unmoved after a load until drawn again).
     // `part`: which HUD part drew the cell (0: not the HUD's; the hooks' own numbers), so that two parts' texts side
     // by side stay apart (the middle slot's HIT!! or CHARGE beside the hit's CHARGED ATTACK on the right).
-    void hud_mark(int layer, int row, int column, uint8_t part) {
+    void hud_mark(int layer, int row, int column, uint8_t part, bool teammate = false) {
         if (layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns)
-            hud_pending_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)] = part;
+            hud_pending_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)] =
+                static_cast<uint8_t>(part | (teammate ? kHudTeammate : 0));
     }
     // Where a HUD cell goes, as shown: 0 nowhere (not the HUD's, or a piece about the screen's middle: the
     // continue screen's PRESS START BUTTON), kHudLeft or kHudRight. Each row's pieces (one part's cells, with
@@ -116,9 +117,10 @@ public:
     static constexpr uint8_t kHudLeft = 1, kHudRight = 2;
     static constexpr int kHudGap = 2, kHudMiddle = 4;
     uint8_t hud(int layer, int row, int column) const {
-        return layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns
-                   ? hud_shown_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)]
-                   : 0;
+        return hud_flags(layer, row, column) & (kHudLeft | kHudRight);
+    }
+    bool hud_teammate(int layer, int row, int column) const {
+        return (hud_flags(layer, row, column) & kHudTeammate) != 0;
     }
     // For the hooks: each layer's buffer in work RAM (0: not seen yet; from the copy routine), and the HUD layer's
     // buffer as a HUD routine found it (`until`: the address it returns to, 0 none), so that what it wrote straight
@@ -132,6 +134,13 @@ public:
     } hud_watch;
 
 private:
+    // Save-state arrays keep the same size. The top bit marks the broadcast-only filter.
+    static constexpr uint8_t kHudTeammate = 0x80;
+    uint8_t hud_flags(int layer, int row, int column) const {
+        return layer >= 0 && layer < kLayers && row >= 0 && row < kRows && column >= 0 && column < kColumns
+                   ? hud_shown_[static_cast<std::size_t>((layer * kRows + row) * kColumns + column)]
+                   : 0;
+    }
     struct Cell {
         uint16_t entry = 0;  // the layer buffer's form
         uint16_t map = 0;    // the map that drew it

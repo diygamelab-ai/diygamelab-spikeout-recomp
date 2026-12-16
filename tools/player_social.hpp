@@ -1,8 +1,10 @@
 #pragma once
 #include "net/json.hpp"
+#include "friendly_fire.hpp"
 #include "voice_account.hpp"
 #include <deque>
 #include <functional>
+#include <tuple>
 namespace tools {
 // Own worker: HTTP, refresh and friend mutations never run on the game/render
 // thread.
@@ -29,6 +31,28 @@ public:
     if (commands_.size() < 16)
       commands_.push_back({std::move(action), std::move(body)});
     cv_.notify_all();
+  }
+  net::Json damage_history() const {
+    std::lock_guard g(lock_);
+    return damage_history_;
+  }
+  std::string damage_history_error() const {
+    std::lock_guard g(lock_);
+    return damage_history_error_;
+  }
+  void request_damage_history() {
+    std::lock_guard g(lock_);
+    damage_history_ = {};
+    damage_history_error_.clear();
+    history_wanted_ = true;
+    cv_.notify_all();
+  }
+  std::string damage_receipt(uint64_t room, int seat, const std::string& victim_ticket,
+                             const std::string& attacker_ticket) const {
+    if (victim_ticket.empty() || attacker_ticket.empty()) return {};
+    std::lock_guard g(lock_);
+    const auto found = receipts_.find({room, seat, victim_ticket, attacker_ticket});
+    return found == receipts_.end() ? std::string() : found->second;
   }
   void context(uint64_t session, int seat,
                const std::array<std::string, 4> &tickets,
@@ -73,6 +97,10 @@ private:
   bool mint_ = true, resolve_ = true, playing_ = false;
   std::array<std::string, 4> tickets_{}, names_{};
   std::deque<std::pair<std::string, net::Json>> commands_;
+  std::map<std::tuple<uint64_t, int, std::string, std::string>, std::string> receipts_;
+  net::Json damage_history_;
+  std::string damage_history_error_;
+  bool history_wanted_ = false;
   std::jthread worker_;
   static std::string hex(uint64_t s) {
     char out[17];
@@ -94,6 +122,9 @@ private:
         names_.fill({});
         ticket_.clear();
         commands_.clear();
+        receipts_.clear();
+        damage_history_ = {};
+        damage_history_error_.clear();
         error_.clear();
         refresh = {};
         mint_ = resolve_ = true;
@@ -107,10 +138,13 @@ private:
       const int seat = seat_;
       std::string action;
       auto body = net::Json::object();
+      std::array<std::string, 4> resolved_tickets{};
       if (!token.empty() && !commands_.empty()) {
         action = commands_.front().first;
         body = commands_.front().second;
         commands_.pop_front();
+      } else if (!token.empty() && std::exchange(history_wanted_, false)) {
+        action = "friendly-fire-history";
       } else if (!token.empty() && now >= refresh) {
         action = "state";
         refresh = now + std::chrono::minutes(5);
@@ -126,6 +160,8 @@ private:
         body.set("gameSession", hex(session));
         body.set("viewerSeat", seat);
         body.set("played", playing_);
+        body.set("friendlyFire", !token.empty());
+        resolved_tickets = tickets_;
         auto list = net::Json::array();
         for (int s = 0; s < 4; ++s)
           if (!tickets_[s].empty()) {
@@ -145,6 +181,14 @@ private:
       const auto result =
           net::voice_service::player_request(action, body.dump(), token);
       g.lock();
+      if (action == "friendly-fire-history") {
+        if (account_.access_token() == token) {
+          damage_history_ = net::Json::parse(result.social_json).value_or(net::Json());
+          damage_history_error_ = result.ok() ? std::string() : result.error;
+          changed = true;
+        }
+        continue;
+      }
       if (account_.access_token() != token || token_ != token ||
           session_ != session || seat_ != seat)
         continue;
@@ -169,6 +213,15 @@ private:
           const int s = static_cast<int>(n["seat"].as_number(-1));
           if (s >= 0 && s < 4)
             names_[s] = n["username"].as_string();
+        }
+        if (seat >= 0 && seat < 4 && !resolved_tickets[seat].empty()) {
+          for (const auto& proof : (*json)["friendlyFire"].items()) {
+            const int other = static_cast<int>(proof["seat"].as_number(-1));
+            const auto& value = proof["receipt"].as_string();
+            if (other < 0 || other >= 4 || other == seat || value.empty() || resolved_tickets[other].empty()) continue;
+            if (receipts_.size() >= 256) receipts_.erase(receipts_.begin());
+            receipts_.try_emplace({session, other, resolved_tickets[seat], resolved_tickets[other]}, value);
+          }
         }
       } else {
         state_ = *json;

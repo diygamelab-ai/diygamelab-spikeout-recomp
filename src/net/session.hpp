@@ -56,7 +56,7 @@
 namespace net {
 
 constexpr uint16_t kDiscoveryPort = 47326;
-constexpr uint8_t kProtocol = 15; // (15: the Widescreen HUD's marks in the states (a joiner's state another build's shape; 13 on main, 15 once merged with 13-14); 14: every input and reliable datagram carries the sender's clock and the newest of the other's with its arrival (one-way delays: the pace kept in step with the line, net/pace.hpp); 13: a seat taken from a frame its catching-up player won't reach moved later or cancelled (kPostpone, kRetaken), the room never waiting for it; 12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
+constexpr uint8_t kProtocol = 16; // (16: a board's state asked for whole by a machine with no copy of it (kWantBoard's flag); 15: the Widescreen HUD's marks in the states (a joiner's state another build's shape; 13 on main, 15 once merged with 13-14); 14: every input and reliable datagram carries the sender's clock and the newest of the other's with its arrival (one-way delays: the pace kept in step with the line, net/pace.hpp); 13: a seat taken from a frame its catching-up player won't reach moved later or cancelled (kPostpone, kRetaken), the room never waiting for it; 12: the reliable channel's window sized to the line (its rate times its round trip, 256 to 2048 pieces), the acknowledgement naming every piece of it; 11: the room through the internet or not, in its start (StartInfo::internet: rollback on every machine of an internet room); 10: a vanished player's last input held kDropHeld frames, then none; 2: spectators; 3: selective acknowledgements, the state's size, catch-up in the status; 4: acknowledgements over the whole window, a joiner's state in chunks from several players; 5: the link as the hardware does it (m3::CommBoardOptions::cut_through): the cabinets run level, so games and their states aren't another build's; 6: a slow joiner watching, its seat kept (Status::watching), never taken anyway; 7: a slow player stepping aside to watch, its seat kept (kAside); 8: the room timing plan (kPlan; round trips and rollback room in kStatus); 9: a parting says its inputs end at its frame, kParting)
 constexpr std::size_t kMaxSeats = 4;
 constexpr std::chrono::milliseconds kDropAfter{3000};
 // A player in a game going on, heard nothing from for this long, is let go (its cabinet idle from the furthest of
@@ -72,9 +72,17 @@ constexpr std::size_t kMaxWatchers = 4; // spectators a game (the owner's choice
 // it meanwhile (InputTable::kGuessHeld), so a drop costs no going back. Was none at once: every vanish went back ~90
 // frames and ran them again, a second's stand-still, net-cases g6vo, 2026-11-29
 constexpr uint64_t kDropHeld = 8;
+// A dropped board that runs on the side can be reconstructed from its last
+// backup in these frames. Give the reconstruction time to finish before
+// sending retirement inputs to the arcade.
+constexpr uint64_t kDropReplayHandover = 600;
 constexpr uint64_t kWatchLag = 120;     // frames a spectator runs behind the furthest inputs (about 2 s)
 
 using InputBytes = std::array<uint8_t, 4>; // bank 0, bank 1, controls, controls 2 (as tools::Recording::Inputs)
+
+// The I/O board supplies bank 1 bit 5 from the EEPROM, independently of
+// the input byte. Use it to carry an arcade retirement without pressing a switch.
+constexpr InputBytes kRetireCabinetInput{0xFF, 0xDF, 0xFF, 0xFF};
 
 struct RoomPlayer { uint8_t seat = 0; std::string name, diy_version; bool voice_capable = false; };
 
@@ -95,13 +103,18 @@ struct GameInfo {
     std::vector<RoomPlayer> roster;
 };
 
-// Listens for games on the networks this machine is on.
+// Listens for games on the networks this machine is on. A game is listed until its host says it has closed it (kClosed,
+// as it leaves), or isn't heard for 3 s (its machine gone without a word).
 class Discovery {
 public:
     bool open(); // false: the port can't be had (error())
     const std::string& error() const { return socket_.error(); }
-    // The games heard from in the last few seconds (call it now and then).
+    // The games heard from in the last few seconds. Call it all the time, not only while a list shows: a beacon counts
+    // as heard when it is read.
     std::vector<GameInfo> poll();
+    // The game `session` is no longer hosted at port `port` (this machine's own, as it leaves it): off the list at once.
+    // The same game at another port (the room's next host's) is listed as ever.
+    void closed(uint64_t session, uint16_t port);
 
 private:
     UdpSocket socket_;
@@ -110,6 +123,7 @@ private:
         std::chrono::steady_clock::time_point at;
     };
     std::map<uint64_t, Heard> games_;
+    std::map<std::pair<uint64_t, uint16_t>, std::chrono::steady_clock::time_point> closed_; // (their last beacons, come late)
 };
 
 // What every machine starts its boards from: the same for all.
@@ -141,9 +155,10 @@ public:
         std::function<void(const StartInfo&)> started;
         // Seat `seat`'s inputs set at the end of `frame` (each frame once, in order).
         std::function<void(uint8_t seat, uint64_t frame, const InputBytes&)> input;
-        // Seat `seat` dropped: its inputs from `frame` on are none (its
-        // character stands idle; the cabinet is free to be taken again).
-        std::function<void(uint8_t seat, uint64_t frame)> idle;
+        // Seat `seat` dropped. An explicit host removal retires the fighter before the cabinet is opened again.
+        std::function<void(uint8_t seat, uint64_t frame, uint64_t retire_from)> idle;
+        // Host-supplied inputs return to neutral after the arcade retirement.
+        std::function<void(uint8_t seat, uint64_t frame)> vacated;
         // A player's machine not heard from for kQuietAfter (true), or heard again (false), in a game going on: with
         // rollback its inputs are guessed further meanwhile (standing still, as the drop will have them), so the
         // game runs on rather than waiting for the drop. From the session's own thread.
@@ -161,8 +176,9 @@ public:
         // (a seat's take cancelled before its frame (kRetaken to 0): open, its player watching, as before it asked)
         std::function<void(uint8_t seat)> untaken;
         // One board a PC: seat `seat` wants our own board's state at the end of `frame` (send_board), for its shadow
-        // of it; and a seat's board's state, as we asked (want_board).
-        std::function<void(uint8_t seat, uint64_t frame)> board_wanted;
+        // of it (`whole`: the asker has no copy of our board to put our backup on: the whole state, never "my backup");
+        // and a seat's board's state, as we asked (want_board).
+        std::function<void(uint8_t seat, uint64_t frame, bool whole)> board_wanted;
         std::function<void(uint8_t seat, uint64_t frame, std::vector<uint8_t> state)> board;
         // Seat `seat` is leaving after `frame`, its board's state at its end sent to all (Callbacks::board).
         // (`inputs_end`: its inputs end at `frame`, none from the next: held so at once, not waited for until its goodbye)
@@ -180,7 +196,9 @@ public:
         // The host: a joiner (or a spectator, kWatcherBase + its number) saw the game's Communication error just after its
         // join and asks for a report of ours (ask_report): its frame and what it saw
         std::function<void(uint8_t seat, uint64_t frame, std::string why)> report_wanted;
-        std::function<void(const std::string&)> log; // what happened, for the frontend
+        std::function<void(const std::string&)> log; // what happened, for the frontend (the window's room page shows it)
+        // Only for the log file, never shown to the player: a send that failed (the room goes on; unset: log's)
+        std::function<void(const std::string&)> detail;
     };
 
     explicit Session(Callbacks callbacks, uint64_t build);
@@ -191,16 +209,26 @@ public:
 
     // Offer a game of `seats` cabinets (2-4) as `name`; the host is seat 0.
     bool host(const std::string& name, uint8_t seats, bool voice_only = false);
+    bool set_build_before_join(uint64_t build);
     void set_diy_version(const std::string& version, bool voice_capable = true);
     std::string diy_version() const;
     bool voice_only() const;
     std::string join_refusal() const;
+    // The host's selected occupant must still own this seat when confirmed.
+    bool remove_player(uint8_t seat, uint64_t player);
+    bool removed_by_host() const;
+    // Confirm the arcade has removed the fighter on the host's board and its old cabinet is ready for Start.
+    void retired_cabinets(uint8_t board, uint64_t frame, uint8_t ready_mask);
+    bool retiring_cabinet() const;
     std::vector<RoomPlayer> room_players() const;
     // Join a game discovery (or the lobby) found, as `name`.
-    // A Bot joining during play needs a cabinet that has never been used.
-    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3 };
+    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3, replace_bot = 4 };
     bool join(const GameInfo& game, const std::string& name, JoinMode mode = JoinMode::any);
     bool fresh_cabinet(uint8_t seat) const;
+    // A host's local Bot can take over a vacated cabinet without resetting it.
+    uint64_t reserve_bot_replacement(uint8_t seat, const std::string& previous_name);
+    void cancel_bot_replacement(uint64_t token);
+    void set_bot_replacement_token(uint64_t token);
     Address host_address() const;
     // Watch it instead (a spectator: docs/netplay.md, "Spectators"): every board's inputs from the room's host, each
     // frame's given out kWatchLag frames after they're all in; no seat, nothing sent the players wait for. The start
@@ -222,6 +250,9 @@ public:
     const std::string& error() const { return error_; }
     uint16_t port() const; // the game port (a host's, for GameInfo::host)
     uint64_t session_id() const;
+    // Optional report metadata. A zero round means the host has not announced one.
+    uint32_t report_round(uint64_t frame) const;
+    void begin_next_report_round(uint64_t frame);
 
     // This player's cabinet (its settings EEPROM and backup RAM), before
     // hosting or joining: every machine starts this player's board from it.
@@ -231,6 +262,7 @@ public:
     void set_country(const std::string& country);
     // The game's name (the host's: its player's name, or as the lobby listed it).
     std::string game_name() const;
+    void set_display_name(const std::string& name);
 
     // The host: the players so far (seat, name), and starting the boards.
     std::vector<std::string> players() const;
@@ -289,7 +321,9 @@ public:
     // authority again, as a machine out of step does (Callbacks::resync then), rather than keeping every input since
     // (docs/slow-players.md, step 4). Once at a time; nothing for the host or before the game has started.
     void ask_fresh_state();
-    void want_board(uint8_t seat, uint64_t frame);
+    // (`whole`: no copy of its board here to put its backup on (a player who joined in progress, its base still to come):
+    // its whole state asked for, not "my backup", which couldn't be loaded here: net-cases g6o/g6vlo, 2026-12-08)
+    void want_board(uint8_t seat, uint64_t frame, bool whole = false);
     void send_board(uint8_t seat, uint64_t frame, std::vector<uint8_t> state);
     // Leaving a game in progress: this machine's board's state at the end of `frame` will go to every other (send_board),
     // then the goodbye (leave), so that each runs its cabinet on whole from it (Callbacks::parting).
@@ -331,6 +365,11 @@ public:
     // Supply the seats and control link for a voice-only Session owned by Arcade Link.
     using VoiceControlSend = std::function<void(uint8_t, std::span<const uint8_t>)>;
     void update_voice_link(const VoiceRoomLink& link, const VoiceControlSend& send);
+    struct DamagePlayer {
+        uint64_t player = 0;
+        std::string name, ticket;
+    };
+    std::array<DamagePlayer, kMaxSeats> damage_players() const;
     bool set_voice_enabled(bool enabled);
     // Voice media uses a separate socket and a TURN allocation supplied by
     // DIY Game Lab. Without one, voice remains unavailable.
@@ -482,9 +521,11 @@ public:
         State state = State::none;
         std::string diy_version;
         bool voice_capable = false;
+        std::string display_name;
         std::string name; // the player's (gone: the one who was)
         std::string country; // theirs, two lower-case letters ("" unknown)
         bool left = false; // gone after saying goodbye
+        bool retiring = false; // the host removed the player and the arcade is clearing its fighter
         int round_trip = -1; // ms (-1: not measured yet)
         Status status;       // as its machine last said (ours: set_status's)
         // How this machine reaches the player: on the same network (a private address: a LAN, a hotspot, this PC),
@@ -514,6 +555,8 @@ public:
     // This machine hosts the room: from the start, or since the host left a
     // game in progress (host migration: the lowest seat still connected).
     bool hosting() const;
+    // The host: its room's beacons reach no one (net::Announcing): a room on this network can't be found.
+    bool unannounced() const;
     // The seat whose machine hosts the room now (host migration changes it; 0xFF: not known yet).
     uint8_t host_seat() const;
     // A player in a room whose game hadn't started: the host closed it (or

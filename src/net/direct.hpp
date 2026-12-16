@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,26 +42,33 @@ struct DirectRoomInfo {
     uint8_t seats = 0, taken = 0;
     bool started = false;
     Address host; // its game port
+    uint64_t build = 0;
 };
 
 // Listens for direct rooms' beacons (LAN discovery, as net::Discovery for network play's games). Only rooms of the
-// same build are listed.
+// allowed builds are listed.
 class DirectDiscovery {
 public:
-    explicit DirectDiscovery(uint64_t build) : build_(build) {}
+    explicit DirectDiscovery(uint64_t build) : builds_{build} {}
+    explicit DirectDiscovery(std::vector<uint64_t> builds) : builds_(std::move(builds)) {}
     bool open();
     const std::string& error() const { return socket_.error(); }
-    // The rooms heard from in the last few seconds (call it now and then).
+    // The rooms heard from in the last few seconds. Call it all the time, not only while a list shows: a beacon counts as
+    // heard when it is read (read only as the page opened, the beacons kept meanwhile showed rooms long closed).
     std::vector<DirectRoomInfo> poll();
+    // The room `session` is closed (its host says so as it leaves, kClosed; this machine's own, as it leaves it): off the
+    // list at once.
+    void closed(uint64_t session);
 
 private:
-    uint64_t build_;
+    std::vector<uint64_t> builds_;
     UdpSocket socket_;
     struct Heard {
         DirectRoomInfo info;
         std::chrono::steady_clock::time_point at;
     };
     std::vector<Heard> rooms_;
+    std::map<uint64_t, std::chrono::steady_clock::time_point> closed_; // (their last beacons, come late)
 };
 
 class DirectRoom {
@@ -75,6 +83,8 @@ public:
         bool present = false;
         bool ready = false;
         std::string name;
+        std::string display_name;
+        uint64_t admission = 0; // local to the host, for confirming removal
     };
     struct View {
         uint64_t id = 0;
@@ -90,12 +100,15 @@ public:
 
     explicit DirectRoom(uint64_t build, std::function<void(const std::string&)> log = {}, bool voice_capable = false);
     ~DirectRoom();
+    void set_display_name(const std::string& name);
+    bool remove_player(uint8_t seat, uint64_t admission);
     DirectRoom(const DirectRoom&) = delete;
     DirectRoom& operator=(const DirectRoom&) = delete;
 
     // The game port opened first (0: any), to find our internet address before going to the lobby (host and join
     // open it themselves if not).
     bool open(uint16_t port = 0);
+    bool set_build_before_join(uint64_t build);
     // Internet rooms: our router's address as a STUN server sees it, found in the background (never a relay).
     void find_public_address(const Address& stun_server);
     std::optional<Address> public_address() const;
@@ -111,10 +124,19 @@ public:
     bool join(const std::vector<Address>& hosts, const std::string& name, uint64_t expected_room = 0);
     const std::string& error() const { return error_; }
     uint16_t port() const;
+    uint64_t session() const; // the room's id, as its beacons have it
 
     View view() const;
     VoiceRoomLink voice_link();
     void send_voice_control(uint8_t seat, std::span<const uint8_t> data);
+    // Best-effort, bounded broadcast previews on the existing room path.
+    static constexpr std::size_t kLivePreviewWidth = 248, kLivePreviewHeight = 192;
+    static constexpr std::size_t kLivePreviewBytes = kLivePreviewWidth * kLivePreviewHeight + 3;
+    using LivePreviews = std::array<std::vector<uint8_t>, kDirectSeats>;
+    void request_live_previews(bool enabled);
+    bool live_preview_wanted() const;
+    void submit_live_preview(std::vector<uint8_t> frame);
+    LivePreviews take_live_previews();
     // This player ready (or not any more), before the start.
     void set_ready(bool ready);
     // The host: whether the room can start (every seat taken, ready, every pair connected directly), and why not.
@@ -122,6 +144,8 @@ public:
     // The host: start the room (false: it can't, can_start says why).
     bool start();
     bool started() const;
+    // The host: the room's beacons reach no one (net::Announcing): it can't be found on this network.
+    bool unannounced() const;
 
     // ---- The link, from the game thread ----
     // The boards' own link test: to the next seat, in order; and the next from the seat before (waits).

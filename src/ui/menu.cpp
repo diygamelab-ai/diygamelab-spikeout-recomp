@@ -10,6 +10,8 @@
 #include "qrcodegen.hpp"
 
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/FontEngineInterface.h>
+#include <RmlUi/Core/TextShapingContext.h>
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +42,21 @@ std::string escape(const std::string& s) {
     return o;
 }
 
+Rml::FontFaceHandle hud_name_font(int pixels) {
+    return Rml::GetFontEngineInterface()->GetFontFaceHandle("barlow condensed", Rml::Style::FontStyle::Normal,
+        Rml::Style::FontWeight(600), std::max(1, pixels));
+}
+
+int hud_name_size(const std::string& name, int preferred, int limit) {
+    auto* fonts = Rml::GetFontEngineInterface();
+    const Rml::TextShapingContext shaping{std::string{}};
+    for (int size = preferred; size > 1; --size) {
+        const auto font = hud_name_font(size);
+        if (!font || fonts->GetStringWidth(font, name, shaping) <= limit) return size;
+    }
+    return 1;
+}
+
 // The version sets the block's width. The absolutely positioned title
 // shares that width without changing it, so both lines have the same center.
 constexpr const char* kNetworkBrandStyle =
@@ -48,12 +65,14 @@ constexpr const char* kNetworkBrandStyle =
     ".net-brand-title { position: absolute; top: 0; left: 0; width: 100%; color: #ffd34a; font-size: 1.18em; } "
     ".net-brand-version { display: block; padding-top: 1.24em; } ";
 
-std::string network_brand(std::string_view version) {
-    return "<div class='net-brand-title'>DIY Game Lab</div><div class='net-brand-version'>Version - " +
-           escape(std::string(version)) + "</div>";
+std::string network_brand(std::string_view version, std::string_view version_label = "Version - ") {
+    return "<div class='net-brand-title'>DIY Game Lab</div><div class='net-brand-version'>" +
+           std::string(version_label) + escape(std::string(version)) + "</div>";
 }
 
-int first_selectable(const MenuPage& p) {
+int initial_row(const MenuPage& p) {
+    if (p.initial_selection >= 0 && static_cast<std::size_t>(p.initial_selection) < p.items.size() &&
+        !p.items[static_cast<std::size_t>(p.initial_selection)].is_disabled()) return p.initial_selection;
     for (size_t i = 0; i < p.items.size(); i++)
         if (p.items[i].selectable()) return static_cast<int>(i);
     return 0;
@@ -84,6 +103,9 @@ struct AssetFiles : Rml::FileInterface {
         if (path.size() >= 9 && path.compare(path.size() - 9, 9, "flags.png") == 0) f->asset = &assets::flags_png;
         else if (path.size() >= 13 && path.compare(path.size() - 13, 13, "platforms.png") == 0) f->asset = &assets::platforms_png;
         else if (path.ends_with("mic-speaking.png")) f->asset = &assets::mic_speaking;
+        else if (path.ends_with("mic-off.png")) f->asset = &assets::mic_off;
+        else if (path.ends_with("friendly-hit.png")) f->asset = &assets::friendly_hit;
+        else if (path.ends_with("friendly-ko.png")) f->asset = &assets::friendly_ko;
         else if (!(f->file = open_utf8(path))) return delete f, 0;
         return reinterpret_cast<Rml::FileHandle>(f);
     }
@@ -137,8 +159,7 @@ struct MenuListener : Rml::EventListener {
             if (ev.GetId() == Rml::EventId::Click) {
                 menu->code_press(k);
             } else if (menu->mouse_moved_ && menu->stack_.back().code->key != k) { // (not a key redrawn under a still pointer)
-                menu->stack_.back().code->key = k;
-                menu->build_code();
+                menu->select_key(k);
             }
             return;
         }
@@ -151,6 +172,8 @@ struct MenuListener : Rml::EventListener {
         if (i < 0 || static_cast<std::size_t>(i) >= items.size() || !items[i].selectable()) return;
         const bool held = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
         if (ev.GetId() == Rml::EventId::Mousemove && !(slider && held)) return; // (only a drag on a slider)
+        // A refreshed row under a still pointer must not change selection.
+        if (ev.GetId() == Rml::EventId::Mouseover && !menu->mouse_moved_) return;
         menu->select(i);
         const MenuItem& it = menu->stack_.back().items[static_cast<size_t>(i)];
         if (slider && it.set && it.slider_max > 0) {
@@ -183,6 +206,7 @@ struct Menu::Impl {
     HudPlayer hud_player;
     bool hud_visible = false;
     int hud_extend = 0;
+    int hud_left_shift = 0;
     std::unique_ptr<RenderInterface_SDL_GPU> gfx;
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
@@ -207,6 +231,7 @@ Menu::Menu() : impl_(std::make_unique<Impl>()) {}
 Menu::~Menu() { shutdown(); }
 
 void Menu::shutdown() {
+    if (text_input_on_) SDL_StopTextInput(impl_->window), text_input_on_ = false;
     if (impl_->hud_context) {
         Rml::RemoveContext(impl_->hud_context->GetName());
         impl_->hud_context = nullptr;
@@ -245,6 +270,30 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         error_ = "the menu's fonts didn't load";
         return false;
     }
+    // Keep the menu's Latin typeface and use installed fonts for the other scripts.
+    std::vector<std::filesystem::path> fallback_fonts;
+#ifdef __APPLE__
+    for (const char* name : {"/System/Library/Fonts/Hiragino Sans GB.ttc",
+                             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                             "/System/Library/Fonts/Supplemental/Songti.ttc",
+                             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"})
+        fallback_fonts.emplace_back(name);
+#elif defined(_WIN32)
+    if (const char* directory = std::getenv("WINDIR"))
+        for (const char* name : {"msyh.ttc", "msgothic.ttc", "malgun.ttf", "arial.ttf"})
+            fallback_fonts.push_back(std::filesystem::path(directory) / "Fonts" / name);
+#else
+    for (const char* name : {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"})
+        fallback_fonts.emplace_back(name);
+#endif
+    for (const auto& font : fallback_fonts) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(font, ec)) continue;
+        const auto path = font.u8string();
+        Rml::LoadFontFace(std::string(path.begin(), path.end()), true);
+    }
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     impl_->ctx = Rml::CreateContext("menu", Rml::Vector2i(w, h));
@@ -274,16 +323,25 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
     impl_->fps = impl_->ctx->LoadDocumentFromMemory(
         "<rml><head><style>" + std::string(assets::flags_rcss.text()) + std::string(assets::platforms_rcss.text()) + kNetworkBrandStyle +
         "#netbrand { display: none; right: 16dp; bottom: 65%; margin-bottom: 8dp; } "
-        "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
+        "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; pointer-events: none; } "
         "#corner { position: absolute; right: 16dp; top: 10dp; } "
         "#fps { display: block; text-align: right; font-size: 26dp; color: #ffd34a; font-effect: outline(2dp #000000); } "
+        "#reportsent { display: none; text-align: right; margin-top: 3dp; font-size: 22dp; color: #ffffff; "
+        "font-effect: outline(2dp #000000); } "
         "#net { position: absolute; right: 16dp; top: 35%; } " // (the seats down at the side, a little above the middle: the owner's choice)
         ".head { display: flex; justify-content: flex-end; align-items: center; height: 24dp; margin-bottom: 8dp; font-size: 20dp; color: #ffd34a; font-effect: outline(2dp #000000); } "
         ".seat { display: flex; justify-content: flex-end; align-items: flex-end; height: 24dp; font-size: 20dp; "
         "color: #ffd34a; font-effect: outline(2dp #000000); } "
         ".seat.player { color: #ffffff; } .seat.fresh { color: #7fe07f; } .seat.dim { color: #9a9a9a; } "
-        ".seat .account-name { font-size: 14dp; color: #a9c9ef; max-width: 360dp; overflow: hidden; white-space: nowrap; margin-right: 6dp; } "
-        ".seat .p { margin-right: 6dp; } .seat .name { white-space: nowrap; } " // (right-aligned, each as wide as it is: a long name the row out to the left)
+        ".seat .ff-icon { flex-shrink: 0; width: 16dp; height: 16dp; margin: 0 2dp 3dp 0; } "
+        ".seat .ff-icon.ko { margin-left: 6dp; } "
+        ".seat .ff-count { flex-shrink: 0; min-width: 8dp; text-align: right; white-space: nowrap; "
+        "color: #fff4db; font-size: 16dp; margin-bottom: 2dp; } "
+        ".seat .ff-count.ko { margin-right: 7dp; } "
+        ".account-name { font-size: 14dp; color: #a9c9ef; white-space: nowrap; } "
+        ".seat .account-name { flex-shrink: 0; margin-right: 6dp; } "
+        ".account-line { display: flex; justify-content: flex-end; line-height: 16dp; font-effect: outline(2dp #000000); } "
+        ".seat .p { margin-right: 6dp; } .seat .name { flex-shrink: 0; white-space: nowrap; } "
         ".mic { position: relative; width: 19dp; height: 18dp; margin: 0 0 2dp 6dp; } "
         ".mic span { position: absolute; display: block; } "
         ".mic .backdrop { left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; border-radius: 12dp; background-color: #171a20; } "
@@ -292,11 +350,9 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "border-top-width: 0; border-radius: 0 0 6dp 6dp; } "
         ".mic .stem { left: 9dp; top: 13dp; width: 2dp; height: 3dp; background-color: #aab1bc; } "
         ".mic .base { left: 6dp; top: 16dp; width: 8dp; height: 1dp; background-color: #aab1bc; } "
-        ".mic .slash { left: 9dp; top: 0; width: 2dp; height: 18dp; background-color: #aab1bc; "
-        "transform: rotate(-43deg); box-shadow: 1dp 0 #11151a; } "
         ".mic.listening .stem, .mic.listening .base { background-color: #ffd34a; } "
         ".mic.listening .capsule, .mic.listening .yoke { border-color: #ffd34a; } "
-        ".mic .speaking { position: absolute; left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; } "
+        ".mic .icon { position: absolute; left: -2dp; top: -2.5dp; width: 23dp; height: 23dp; } "
         ".seat .st { margin-left: 8dp; white-space: nowrap; } "
         // (the progress bars, glossy (the owner's choice, 2026-11-17): a sunken track, the fill two halves, a light top
         // and a darker bottom (RmlUi's gradients here have two colours); yellow, the seat list's green)
@@ -376,7 +432,7 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "<span id=\"lsub\"></span>"
         "<div id=\"lbar\"><div id=\"lfill\"><div class=\"gt\"></div><div class=\"gb\"></div></div></div><span id=\"lpct\"></span>"
         "<span class=\"detail\" id=\"ldetail\"></span><div id=\"lsteps\"></div><div id=\"lbtns\"></div></div></div>"
-        "<div id=\"swcover\"><span class=\"t\" id=\"swtext\"></span></div><div id=\"corner\"><div id=\"fps\"></div></div><div id=\"netbrand\" class=\"net-brand\"></div><div id=\"net\"></div><div id=\"watchb\"></div></body></rml>");
+        "<div id=\"swcover\"><span class=\"t\" id=\"swtext\"></span></div><div id=\"corner\"><div id=\"fps\"></div><div id=\"reportsent\">Problem report sent</div></div><div id=\"netbrand\" class=\"net-brand\"></div><div id=\"net\"></div><div id=\"watchb\"></div></body></rml>");
     impl_->hud_context = Rml::CreateContext("play-hud", {w, h});
     if (!impl_->hud_context) {
         error_ = "no play HUD context";
@@ -387,6 +443,7 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
         "body { width: 100%; height: 100%; font-family: \"Barlow Condensed\"; font-weight: 600; } "
         ".hud-text { position: absolute; color: #ffffff; font-effect: outline(2dp #000000); white-space: nowrap; } "
         ".hud-text.gold { color: #ffd34a; } "
+        + std::string(kNetworkBrandStyle) +
         ".hud-img { position: absolute; } "
         "</style></head><body><div id='players'></div></body></rml>");
     if (!impl_->hud_doc) {
@@ -399,7 +456,7 @@ bool Menu::init(SDL_GPUDevice* device, SDL_Window* window) {
 
 void Menu::show_corner() {
     if (!impl_->fps) return;
-    if (fps_shown_ || net_shown_ || loading_shown_ || banner_shown_ || cover_shown_ || !impl_->net_brand_version.empty()) impl_->fps->Show();
+    if (fps_shown_ || net_shown_ || loading_shown_ || banner_shown_ || cover_shown_ || report_sent_shown_ || !impl_->net_brand_version.empty()) impl_->fps->Show();
     else impl_->fps->Hide();
 }
 
@@ -434,25 +491,58 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
                                            "</div>";
     // (a platform's icon, then a flag, between the seat and the name; the icon in the row's colour, as its text; each
     // row right-aligned, its parts as wide as they are)
+    const auto viewport = impl_->ctx->GetDimensions();
+    const float scale = static_cast<float>(viewport.y) / 720.0f;
+    const int name_size = std::max(1, static_cast<int>(20 * scale));
+    const int account_size = std::max(1, static_cast<int>(14 * scale));
+    auto* fonts = Rml::GetFontEngineInterface();
+    const auto account_font = hud_name_font(account_size);
+    const int name_limit = static_cast<int>(std::lround(std::min(312 * scale, static_cast<float>(viewport.x) * 0.28f)));
     auto has_flag = [&](const NetRow& r) { return impl_->flags.count(r.country) != 0; };
     for (const NetRow& r : rows) {
         static const char* const kLooks[] = {"you", "player", "fresh", "dim"};
         static const char* const kTints[] = {"#ffd34a", "#ffffff", "#7fe07f", "#9a9a9a"};
-        rml += "<div class=\"seat " + std::string(kLooks[static_cast<int>(r.look)]) + "\"><span class=\"p\">" + escape(r.seat) + "</span>";
+        rml += "<div class=\"seat " + std::string(kLooks[static_cast<int>(r.look)]) + "\">";
+        if (r.friendly_fire) {
+            const auto& [hits, ko] = *r.friendly_fire;
+            rml += "<img class=\"ff-icon hit\" src=\"friendly-hit.png\"/>"
+                   "<span class=\"ff-count hit\">" + std::to_string(hits) + "</span>"
+                   "<img class=\"ff-icon ko\" src=\"friendly-ko.png\"/>"
+                   "<span class=\"ff-count ko\">" + std::to_string(ko) + "</span>";
+        }
+        rml += "<span class=\"p\">" + escape(r.seat) + "</span>";
         if (!r.platform.empty())
             rml += "<img class=\"plat\" sprite=\"platform-" + escape(r.platform) + "\" style=\"image-color: " +
                    kTints[static_cast<int>(r.look)] + ";\"/>";
         if (has_flag(r)) rml += "<img class=\"flag\" sprite=\"flag-" + r.country + "\"/>";
-        if (!r.account_name.empty()) rml += "<span class=\"account-name\">[" + escape(r.account_name.substr(0,32)) + "]</span>";
-        rml += "<span class=\"name\">" + escape(r.name) + "</span>";
-        if (r.voice != NetRow::Voice::hidden) {
-            const bool speaking = r.voice == NetRow::Voice::speaking;
-            if (speaking) rml += "<div class=\"mic\"><img class=\"speaking\" src=\"mic-speaking.png\"/>";
-            else if (r.voice == NetRow::Voice::listening) rml += "<div class=\"mic listening\">";
-            else rml += "<div class=\"mic\">";
-            if (!speaking) rml += "<span class=\"backdrop\"/><span class=\"capsule\"/><span class=\"yoke\"/><span class=\"stem\"/><span class=\"base\"/>";
-            if (r.voice == NetRow::Voice::off) rml += "<span class=\"slash\"/>";
-            rml += "</div>";
+        const int size = hud_name_size(r.name, name_size, name_limit);
+        std::string account;
+        bool account_below = false;
+        if (!r.account_name.empty()) {
+            const std::string text = "[" + r.account_name + "]";
+            const auto name_font = hud_name_font(size);
+            if (account_font && name_font) {
+                const Rml::TextShapingContext shaping{std::string{}};
+                const int account_width = fonts->GetStringWidth(account_font, text, shaping);
+                const int name_width = fonts->GetStringWidth(name_font, r.name, shaping);
+                account_below = static_cast<float>(account_width) > 104 * scale ||
+                    static_cast<float>(account_width + name_width) + 6 * scale > static_cast<float>(name_limit);
+            }
+            const int fitted = account_below ? hud_name_size(text, account_size, name_limit) : account_size;
+            account = "<span class=\"account-name\"" +
+                (fitted < account_size ? " style=\"font-size:" + std::to_string(fitted) + "px;\"" : "") +
+                ">" + escape(text) + "</span>";
+            if (!account_below) rml += account;
+        }
+        rml += "<span class=\"name\"" + (size < name_size ? " style=\"font-size:" + std::to_string(size) + "px;\"" : "") +
+               ">" + escape(r.name) + "</span>";
+        if (r.voice == NetRow::Voice::off) {
+            rml += "<div class=\"mic\"><img class=\"icon\" src=\"mic-off.png\"/></div>";
+        } else if (r.voice == NetRow::Voice::speaking) {
+            rml += "<div class=\"mic\"><img class=\"icon\" src=\"mic-speaking.png\"/></div>";
+        } else if (r.voice != NetRow::Voice::hidden) {
+            rml += r.voice == NetRow::Voice::listening ? "<div class=\"mic listening\">" : "<div class=\"mic\">";
+            rml += "<span class=\"backdrop\"/><span class=\"capsule\"/><span class=\"yoke\"/><span class=\"stem\"/><span class=\"base\"/></div>";
         }
         if (!r.status.empty()) { // (our own row: none, its name at the right edge as the others' bars)
             rml += "<span class=\"st\">" + escape(r.status) + "</span>";
@@ -486,6 +576,8 @@ void Menu::set_net(const std::vector<NetRow>& rows, const std::string& header, c
             rml += "</div></div>";
         }
         rml += "</div>";
+
+        if (account_below) rml += "<div class=\"account-line\">" + account + "</div>";
 
         // (its badges on a line of their own under it: how its machine plays, and how often it was gone back for lately
         // (few green, some yellow, many red: the bands to be tuned with real networks))
@@ -598,6 +690,16 @@ void Menu::set_watch_banner(const std::string& who, const std::string& note) {
     show_corner();
 }
 
+void Menu::set_report_sent(bool shown) {
+    if (!impl_->fps || shown == report_sent_shown_) return;
+    if (auto* element = impl_->fps->GetElementById("reportsent")) {
+        element->SetProperty("display", shown ? "block" : "none");
+        report_sent_shown_ = shown;
+        std::printf("hud: Problem report sent (%s)\n", shown ? "shown" : "hidden");
+        show_corner();
+    }
+}
+
 void Menu::set_footer(const std::string& text) {
     if (impl_->doc)
         if (Rml::Element* e = impl_->doc->GetElementById("ver")) e->SetInnerRML(escape(text));
@@ -617,7 +719,7 @@ void Menu::open(MenuPage root) {
     if (!impl_->doc) return;
     stack_ = {std::move(root)};
     selected_stack_.clear();
-    selected_ = first_selectable(stack_.back());
+    selected_ = initial_row(stack_.back());
     build();
     impl_->doc->Show();
     open_ = true;
@@ -629,6 +731,7 @@ void Menu::close() {
     capture_ = nullptr;
     impl_->doc->Hide();
     open_ = false;
+    pressed_ = false, refresh_due_ = false, held_page_.reset();
     stack_.clear();
     if (text_input_on_) SDL_StopTextInput(impl_->window), text_input_on_ = false;
     SDL_HideCursor();
@@ -637,7 +740,7 @@ void Menu::close() {
 void Menu::push(MenuPage page) {
     selected_stack_.push_back(selected_);
     stack_.push_back(std::move(page));
-    selected_ = first_selectable(stack_.back());
+    selected_ = initial_row(stack_.back());
     build();
 }
 
@@ -655,17 +758,48 @@ void Menu::pop() {
 
 void Menu::replace(MenuPage page) {
     if (stack_.empty()) return;
+    if (pressing()) { // (a row being pressed: put in place once it's let go, if its page is still the one shown)
+        held_page_ = std::move(page), held_depth_ = stack_.size(), held_name_ = stack_.back().name;
+        return;
+    }
+    held_page_.reset(); // (an older one still held: this is newer)
     stack_.back() = std::move(page);
     const MenuPage& p = stack_.back();
     const int rows = static_cast<int>(p.items.size());
     if (selected_ >= rows) selected_ = rows - 1;
     while (selected_ > 0 && !p.items[static_cast<std::size_t>(selected_)].selectable()) --selected_;
-    if (selected_ < 0 || (rows && !p.items[static_cast<std::size_t>(selected_)].selectable())) selected_ = first_selectable(p);
+    if (selected_ < 0 || (rows && !p.items[static_cast<std::size_t>(selected_)].selectable())) selected_ = initial_row(p);
     if (open_) build();
 }
 
 void Menu::refresh() {
-    if (open_) build();
+    if (!open_) return;
+    if (pressing()) {
+        refresh_due_ = true;
+        return;
+    }
+    // (the page left where it was scrolled, not back at the selected row)
+    Rml::Element* rows = impl_->doc->GetElementById("rows");
+    const float top = rows->GetScrollTop();
+    build();
+    if (!stack_.back().text && !stack_.back().code) rows->SetScrollTop(top);
+}
+
+// A finger or the button down on a row: the rows made again under it (a network game's page, four times a second) would
+// lose the press, so they wait until it's let go (a few seconds at most, a release that never comes).
+bool Menu::pressing() const { return pressed_ && SDL_GetTicks() - pressed_at_ < 3000; }
+
+void Menu::released() {
+    if (!open_ || stack_.empty()) {
+        held_page_.reset(), refresh_due_ = false;
+        return;
+    }
+    if (held_page_) {
+        MenuPage page = std::move(*held_page_);
+        held_page_.reset();
+        if (stack_.size() == held_depth_ && stack_.back().name == held_name_) replace(std::move(page)), refresh_due_ = false;
+    }
+    if (std::exchange(refresh_due_, false)) refresh();
 }
 
 void Menu::build() {
@@ -677,9 +811,10 @@ void Menu::build() {
         impl_->doc->GetElementById("qrbox")->SetInnerRML("");
         side_on_ = false;
     }
-    // (SDL's text input on only on a text page: elsewhere a key is a key; on a Steam Deck it brings up the keyboard)
-    if (p.text && !text_input_on_) SDL_StartTextInput(impl_->window), text_input_on_ = true;
-    else if (!p.text && text_input_on_) SDL_StopTextInput(impl_->window), text_input_on_ = false;
+    // Text and code pages accept the characters produced by the system keyboard layout.
+    const bool accepts_text = p.text || p.code;
+    if (accepts_text && !text_input_on_) text_input_on_ = SDL_StartTextInput(impl_->window);
+    else if (!accepts_text && text_input_on_) SDL_StopTextInput(impl_->window), text_input_on_ = false;
     if (p.text) {
         build_text();
         return;
@@ -704,7 +839,10 @@ void Menu::build() {
             picture = src.empty() ? "<div class=\"thumb none\"></div>" : "<img class=\"thumb\" src=\"" + escape(src) + "\"/>";
         }
         if (it.button) { // (a button: a pill in the middle, its label only)
+            // (a long label, "WAITING FOR <a 12-letter name> TO BE READY", in a smaller font: the pill's width holds ~34
+            // capitals at its own size)
             rml += "<div class=\"row btn" + std::string(it.button_on ? " on" : "") + (it.dim ? " dim" : "") + (it.info ? " info" : "") +
+                   (it.label.size() > 28 ? " long" : "") +
                    (static_cast<int>(i) == selected_ ? " selected" : "") + "\" id=\"r" + std::to_string(i) + "\"><span class=\"label\">" +
                    escape(it.label) + "</span></div>";
             continue;
@@ -810,6 +948,16 @@ void Menu::build_code() {
     impl_->doc->GetElementById("note")->SetInnerRML(escape(stack_.back().note));
 }
 
+// Another on-screen key selected, the keys left as they are: made again (build_code) as a finger went down on one, the
+// key it pressed was gone before it lifted, so the first touch only selected and a second typed (the owner's iPad,
+// 2026-12-11).
+void Menu::select_key(int k) {
+    CodeInput& c = *stack_.back().code;
+    if (auto* old = impl_->doc->GetElementById("k" + std::to_string(c.key))) old->SetClass("sel", false);
+    c.key = k;
+    if (auto* e = impl_->doc->GetElementById("k" + std::to_string(k))) e->SetClass("sel", true);
+}
+
 void Menu::code_move(int dx, int dy) {
     CodeInput& c = *stack_.back().code;
     const int letters = static_cast<int>(c.alphabet.size());
@@ -855,6 +1003,7 @@ void Menu::code_press(int k) {
 void Menu::build_text() {
     const TextInput& t = *stack_.back().text;
     std::string shown = t.password ? std::string(t.text.size(), '*') : escape(t.text);
+    if (!t.password) shown += "<u>" + escape(t.composition) + "</u>";
     if (t.multiline)
         for (std::size_t at; (at = shown.find('\n')) != std::string::npos;) shown.replace(at, 1, "<br/>");
     impl_->doc->GetElementById("rows")->SetInnerRML(std::string("<div id=\"textbox\"") + (t.multiline ? " class=\"multi\"" : "") +
@@ -864,6 +1013,7 @@ void Menu::build_text() {
 
 void Menu::text_type(const std::string& typed) {
     TextInput& t = *stack_.back().text;
+    t.composition.clear();
     for (std::size_t i = 0; i < typed.size();) { // (a character at a time: UTF-8's lead byte says how long)
         const unsigned char lead = static_cast<unsigned char>(typed[i]);
         const std::size_t n = lead < 0x80 ? 1 : lead >> 5 == 6 ? 2 : lead >> 4 == 14 ? 3 : lead >> 3 == 30 ? 4 : 1;
@@ -881,9 +1031,24 @@ void Menu::text_type(const std::string& typed) {
 
 bool Menu::text_event(const SDL_Event& e) {
     TextInput& t = *stack_.back().text;
+    auto submit = [&] {
+        if (!t.composition.empty() || !t.done) return;
+        if (t.validate && !t.validate(t.text)) {
+            impl_->doc->GetElementById("note")->SetInnerRML(escape(t.invalid_note));
+            return;
+        }
+        auto done = t.done;
+        const std::string typed = t.text;
+        done(typed);
+    };
     switch (e.type) {
+    case SDL_EVENT_TEXT_EDITING:
+        t.composition = e.edit.text;
+        build_text();
+        return true;
     case SDL_EVENT_TEXT_INPUT: text_type(e.text.text); return true;
     case SDL_EVENT_KEY_DOWN:
+        if (!t.composition.empty()) return true;
         switch (e.key.scancode) {
         case SDL_SCANCODE_ESCAPE: if (!e.key.repeat) pop(); return true;
         case SDL_SCANCODE_BACKSPACE:
@@ -896,10 +1061,8 @@ bool Menu::text_event(const SDL_Event& e) {
             if (e.key.repeat) return true;
             if (t.multiline && (e.key.mod & SDL_KMOD_SHIFT)) {
                 text_type("\n");
-            } else if (t.done) {
-                auto f = t.done;
-                const std::string typed = t.text; // (a copy: done may close the page)
-                f(typed);
+            } else {
+                submit();
             }
             return true;
         default: break;
@@ -914,11 +1077,7 @@ bool Menu::text_event(const SDL_Event& e) {
         switch (e.gbutton.button) {
         case SDL_GAMEPAD_BUTTON_SOUTH:
         case SDL_GAMEPAD_BUTTON_START:
-            if (t.done) {
-                auto f = t.done;
-                const std::string typed = t.text;
-                f(typed);
-            }
+            submit();
             break;
         case SDL_GAMEPAD_BUTTON_EAST: pop(); break;
         case SDL_GAMEPAD_BUTTON_BACK:
@@ -939,8 +1098,9 @@ bool Menu::text_event(const SDL_Event& e) {
 bool Menu::code_event(const SDL_Event& e) {
     CodeInput& c = *stack_.back().code;
     const int letters = static_cast<int>(c.alphabet.size());
-    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) mouse_moved_ = false;
     switch (e.type) {
+    case SDL_EVENT_TEXT_INPUT: code_type(e.text.text); return true;
+    case SDL_EVENT_TEXT_EDITING: return true;
     case SDL_EVENT_KEY_DOWN: {
         switch (e.key.scancode) {
         case SDL_SCANCODE_ESCAPE: if (!e.key.repeat) pop(); return true;
@@ -951,9 +1111,8 @@ bool Menu::code_event(const SDL_Event& e) {
             return true;
         case SDL_SCANCODE_RETURN:
         case SDL_SCANCODE_KP_ENTER: if (!e.key.repeat) code_press(letters + 1); return true;
-        case SDL_SCANCODE_SPACE: // (a space where the text may have one; else the on-screen key)
-            if (c.alphabet.find(' ') != std::string::npos) code_type(" ");
-            else if (!e.key.repeat) code_press(c.key);
+        case SDL_SCANCODE_SPACE: // (if permitted, the space comes through SDL_EVENT_TEXT_INPUT)
+            if (c.alphabet.find(' ') == std::string::npos && !e.key.repeat) code_press(c.key);
             return true;
         case SDL_SCANCODE_LEFT: code_move(-1, 0); return true;
         case SDL_SCANCODE_RIGHT: code_move(+1, 0); return true;
@@ -961,24 +1120,11 @@ bool Menu::code_event(const SDL_Event& e) {
         case SDL_SCANCODE_DOWN: code_move(0, +1); return true;
         default: break;
         }
-        const SDL_Keycode k = e.key.key ? e.key.key : SDL_GetKeyFromScancode(e.key.scancode, e.key.mod, false);
-        if ((e.key.mod & SDL_KMOD_CTRL) && k == SDLK_V) {
+        if ((e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && e.key.key == SDLK_V) {
             if (char* clip = SDL_GetClipboardText()) {
                 code_type(clip);
                 SDL_free(clip);
             }
-        } else if (k >= SDLK_A && k <= SDLK_Z) {
-            code_type(std::string(1, static_cast<char>('A' + (k - SDLK_A))));
-        } else if (k >= SDLK_0 && k <= SDLK_9) {
-            code_type(std::string(1, static_cast<char>('0' + (k - SDLK_0))));
-        } else if (e.key.scancode >= SDL_SCANCODE_KP_1 && e.key.scancode <= SDL_SCANCODE_KP_9) {
-            code_type(std::string(1, static_cast<char>('1' + (e.key.scancode - SDL_SCANCODE_KP_1))));
-        } else if (e.key.scancode == SDL_SCANCODE_KP_0) {
-            code_type("0");
-        } else if (k == SDLK_MINUS || e.key.scancode == SDL_SCANCODE_KP_MINUS) {
-            code_type((e.key.mod & SDL_KMOD_SHIFT) && k == SDLK_MINUS ? "_" : "-");
-        } else if (k == SDLK_PERIOD || e.key.scancode == SDL_SCANCODE_KP_PERIOD) {
-            code_type(".");
         }
         return true;
     }
@@ -1137,6 +1283,7 @@ void Menu::activate() {
 
 bool Menu::handle_event(const SDL_Event& e) {
     if (!open_) return false;
+    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) mouse_moved_ = false;
     if (capture_) {
         switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
@@ -1231,31 +1378,51 @@ bool Menu::handle_event(const SDL_Event& e) {
         return true;
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT) impl_->ctx->ProcessMouseButtonDown(0, 0);
-        else if (e.button.button == SDL_BUTTON_RIGHT) pop();
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            pressed_ = true, pressed_at_ = SDL_GetTicks();
+            impl_->ctx->ProcessMouseButtonDown(0, 0);
+        } else if (e.button.button == SDL_BUTTON_RIGHT) {
+            pop();
+        }
         return true;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT) impl_->ctx->ProcessMouseButtonUp(0, 0);
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            pressed_ = false; // (what the click does is shown at once)
+            impl_->ctx->ProcessMouseButtonUp(0, 0);
+            released();
+        }
         return true;
     case SDL_EVENT_MOUSE_WHEEL:
+        mouse_moved_ = false;
         if (e.wheel.y != 0) move(e.wheel.y > 0 ? -1 : +1);
         return true;
     default: return false;
     }
 }
 
-void Menu::set_play_hud(bool visible, int extend, const HudPlayer& player) {
+void Menu::set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player) {
     impl_->hud_visible = visible;
     impl_->hud_extend = extend;
+    impl_->hud_left_shift = std::clamp(hud_shift, 0, extend);
     impl_->hud_player = player;
 }
 
 void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t width, uint32_t height,
                           std::span<const HudViewport> views, std::string_view version) {
-    (void)version;
     if (!impl_->hud_doc) return;
     std::string markup;
     const auto px = [](float v) { return std::to_string(std::lround(v)) + "px"; };
+    if (!views.empty() && views.front().seat >= 0 && !version.empty()) {
+        const float scale = static_cast<float>(height) / 720.0f;
+        const auto rightmost = std::max_element(views.begin(), views.end(), [](const auto& a, const auto& b) {
+            return a.x + a.width < b.x + b.width;
+        });
+        const int rail_width = static_cast<int>(width) - rightmost->x - rightmost->width;
+        const float brand_width = rail_width > 0 ? static_cast<float>(rail_width) : 132 * scale;
+        markup += "<div class='net-brand' style='right:0px;bottom:" + px(8 * scale) +
+                      ";min-width:0px;width:" + px(brand_width) +
+                      ";font-size:" + px(14 * scale) + ";'>" + network_brand(version, "Version ") + "</div>";
+    }
     for (const auto& view : views) {
         const float sx = static_cast<float>(view.width) / 496.0f, sy = static_cast<float>(view.height) / 384.0f;
         const auto position = [&](float x, float y) {
@@ -1271,14 +1438,49 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             markup += std::string("<img class='hud-img' src='") + source + "' style='" + position(x, y) +
                       "width:" + px(size * sx) + ";height:" + px(size * sy) + ";'/>";
         };
-        if (!view.player.name.empty()) {
-            const auto length = static_cast<float>(view.player.name.size());
-            label(view.player.name, 2, 56, std::min(12.0f, 86.0f / length), view.player.local,
-                  "width:" + px(46 * sx) + ";text-align:center;");
-            if (view.player.speaking) image("mic-speaking.png", 16, 73, 18);
+        const auto fit_name = [](const std::string& name, float max_size, float column_width) {
+            auto* fonts = Rml::GetFontEngineInterface();
+            const int baseline = std::max(1, static_cast<int>(std::round(max_size)));
+            const auto handle = fonts->GetFontFaceHandle("Barlow Condensed", Rml::Style::FontStyle::Normal,
+                Rml::Style::FontWeight(600), baseline);
+            const int width = handle ? fonts->GetStringWidth(handle, name, {std::string{}}) : 0;
+            return width > 0 ? max_size * std::min(1.0f, column_width / static_cast<float>(width)) : max_size;
+        };
+        if (view.name_width > 0 && !view.player.name.empty()) {
+            const float scale = static_cast<float>(height) / 720.0f;
+            const float name_width = static_cast<float>(view.name_width);
+            const float size = fit_name(view.player.name, 23.0f * scale, name_width);
+            markup += std::string("<div class='hud-text") + (view.player.local ? " gold" : "") +
+                      "' style='left:" + px(static_cast<float>(view.name_x)) +
+                      ";top:" + px(static_cast<float>(view.name_y >= 0 ? view.name_y : view.y) + 5 * scale) +
+                      ";width:" + px(name_width) +
+                      ";text-align:center;overflow:hidden;text-overflow:ellipsis;font-size:" + px(size) + ";'>" +
+                      escape(view.player.name) + "</div>";
+        }
+        const std::string name = view.player.name.empty() && view.seat >= 0
+            ? std::to_string(view.seat + 1) + "P" : view.player.name;
+        if (!name.empty()) {
+            // The in-game voice group sits to the right of the arcade's Super Attack icons.
+            const bool in_game = view.seat < 0;
+            const float voice_x = in_game ? 139.0f : 2.0f;
+            const float voice_width = in_game ? 52.0f : 46.0f;
+            const float mic_x = voice_x + (voice_width - 18) / 2;
+            const float mic_y = in_game ? 46.0f : 73.0f;
+            const float status_y = in_game ? 67.0f : 94.0f;
+            const float line_height = in_game ? 8.0f : 9.0f;
+            const std::string column = "width:" + px(voice_width * sx) + ";text-align:center;overflow:hidden;text-overflow:ellipsis;";
+            if (in_game) {
+                const int preferred = static_cast<int>(std::lround(12 * sy));
+                const int size = hud_name_size(name, preferred, static_cast<int>(std::lround(288 * sx)));
+                label(name, 4, 92, static_cast<float>(size) / sy, view.player.local);
+            } else {
+                const float size = fit_name(name, 12.0f * sy, 46 * sx);
+                label(name, 2, 56, std::max(7.0f, size / sy), view.player.local, column);
+            }
+            if (view.player.speaking) image("mic-speaking.png", mic_x, mic_y, 18);
             else if (view.player.voice_visible) {
                 const std::string colour = view.player.voice_armed ? "#ffd34a" : "#aab1bc";
-                markup += "<div style='position:absolute;" + position(16, 73) + "'>";
+                markup += "<div style='position:absolute;" + position(mic_x, mic_y) + "'>";
                 const auto part = [&](float x, float y, float w, float h, std::string style) {
                     markup += "<span style='position:absolute;left:" + px(x * sx) + ";top:" + px(y * sy) +
                               ";width:" + px(w * sx) + ";height:" + px(h * sy) + ";" + style + "'/>";
@@ -1297,8 +1499,8 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             for (int line = 0; !remaining.empty() && line < 3; ++line) {
                 const auto end = remaining.find('\n');
                 const auto text = remaining.substr(0, end);
-                label(text, 2, 94 + line * 9, std::min(8.0f, 86.0f / static_cast<float>(text.size())), true,
-                      "width:" + px(46 * sx) + ";text-align:center;");
+                if (!text.empty())
+                    label(text, voice_x, status_y + static_cast<float>(line) * line_height, std::min(8.0f, 86.0f / static_cast<float>(text.size())), true, column);
                 remaining = end == remaining.npos ? std::string_view{} : remaining.substr(end + 1);
             }
         }
@@ -1390,13 +1592,14 @@ void Menu::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t
     if (impl_->hud_visible) {
         const float full_width = static_cast<float>(496 + 2 * impl_->hud_extend);
         const float scale = std::min(static_cast<float>(width) / full_width, static_cast<float>(height) / 384);
-        const HudViewport view{static_cast<int>(std::lround((width - 496 * scale) / 2)),
+        const HudViewport view{static_cast<int>(std::lround((width - full_width * scale) / 2 +
+                                                              (impl_->hud_extend - impl_->hud_left_shift) * scale)),
                                static_cast<int>(std::lround((height - 384 * scale) / 2)),
                                static_cast<int>(std::lround(496 * scale)), static_cast<int>(std::lround(384 * scale)),
                                impl_->hud_player};
         render_play_hud(cmd, swapchain, width, height, {&view, 1});
     }
-    if ((!open_ && !fps_shown_ && !net_shown_ && !loading_shown_ && !banner_shown_ && !cover_shown_ && impl_->net_brand_version.empty()) || !impl_->ctx) return;
+    if ((!open_ && !fps_shown_ && !net_shown_ && !loading_shown_ && !banner_shown_ && !cover_shown_ && !report_sent_shown_ && impl_->net_brand_version.empty()) || !impl_->ctx) return;
     impl_->ctx->SetDimensions(Rml::Vector2i(static_cast<int>(width), static_cast<int>(height)));
     impl_->ratio = static_cast<float>(height) / 720.0f;
     impl_->ctx->SetDensityIndependentPixelRatio(static_cast<float>(height) / 720.0f);

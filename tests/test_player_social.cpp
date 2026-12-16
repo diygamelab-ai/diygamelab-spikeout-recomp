@@ -1,6 +1,9 @@
 #include "../tools/player_social.hpp"
+#include "../tools/friendly_fire_history.hpp"
 #include "test.hpp"
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 int main(int argc, char **argv) {
   CHECK(argc == 3);
   if (argc != 3)
@@ -28,6 +31,104 @@ int main(int argc, char **argv) {
   social.context(0x1234567890abcdef, 0, tickets, true);
   CHECK(wait([&] { return social.name(1) == "AllowedFriend"; }));
   CHECK(social.name(2).empty());
+  auto proof = [&] { return social.damage_receipt(0x1234567890abcdef, 1, tickets[0], tickets[1]); };
+  CHECK(wait([&] { return proof() == "sealed-room-identity"; }));
+  CHECK(social.damage_receipt(0x1234567890abcdef, 1, tickets[0], "replacement").empty());
+  const auto folder = std::filesystem::path(argv[2]).parent_path() / "friendly-fire";
+  const std::string id(32, 'a');
+  auto row = [&](std::string type, int frame, int hp, bool ko) {
+    auto r = net::Json::object();
+    r.set("account", "CasePlayer");
+    r.set("room", "1234567890abcdef");
+    r.set("frame", frame);
+    r.set("index", 0);
+    r.set("type", type);
+    r.set("hp", hp);
+    r.set("attackerSeat", 2);
+    r.set("victimSeat", 1);
+    r.set("attackerName", "GUEST, TWO");
+    r.set("victimAccount", "CasePlayer");
+    r.set("ko", ko);
+    return r;
+  };
+  {
+    tools::DamageJournal journal(folder);
+    auto first = row("hit", 100, 63, false);
+    first.set("receipt", proof());
+    journal.append(id, first);
+    journal.append(id, first); // replaying the same local row is idempotent
+    journal.append(id, row("hit", 102, 12, true));
+    auto delayed = row("receipt", 102, 0, false);
+    delayed.set("receipt", proof());
+    journal.append(id, delayed);
+    journal.append(id, row("hit", 104, 99, false)); // guest, kept only locally
+    auto dealt = row("hit", 107, 46, false);
+    dealt.set("direction", "dealt");
+    dealt.set("attackerSeat", 1);
+    dealt.set("victimSeat", 2);
+    dealt.set("attackerAccount", "CasePlayer");
+    dealt.set("victimAccount", "AllowedFriend");
+    dealt.set("receipt", proof());
+    journal.append(id, dealt, tools::DamageJournal::Destination::csv);
+    const std::string second_log(32, 'c');
+    dealt.set("room", "0123456789abcdef");
+    dealt.set("frame", 4);
+    journal.append(second_log, dealt, tools::DamageJournal::Destination::csv);
+    journal.append_match(second_log, 0x0123456789abcdef, {1796883600000, 0});
+    journal.append_match(second_log, 0x0123456789abcdef, {1796883600000, 1796883783000});
+    journal.append_match(id, 0x1234567890abcdef, {1796870000000, 1796870600000});
+    CHECK(wait([&] { return std::filesystem::exists(folder / (id + ".pending.jsonl")); }));
+    CHECK(tools::DamageJournal::pending(folder, "CasePlayer").empty()); // live writer
+  }
+  {
+    std::ifstream csv(folder / (id + ".csv"));
+    std::string contents((std::istreambuf_iterator<char>(csv)), std::istreambuf_iterator<char>());
+    CHECK(contents.find("1234567890abcdef,107,1,2,46,0,\"CasePlayer\",\"AllowedFriend\"") != std::string::npos);
+    std::ifstream pending_file(folder / (id + ".pending.jsonl"));
+    contents.assign(std::istreambuf_iterator<char>(pending_file), std::istreambuf_iterator<char>());
+    CHECK(contents.find("\"frame\":107") == std::string::npos);
+  }
+  {
+    // Read 0.2.30's CSV as well as the new per-account, per-direction format.
+    std::ofstream old(folder / (std::string(32, 'b') + ".csv"));
+    old << "room,frame,attacker_seat,victim_seat,damage_hp,ko,attacker_account,victim_account,attacker_game_name,victim_game_name\n";
+    old << "abcdef1234567890,9,1,2,22,1,\"CasePlayer\",\"\",\"YOU\",\"GUEST TWO\"\n";
+  }
+  const auto local = tools::FriendlyFireHistory::read(folder, "CasePlayer");
+  const auto& guest = local.players.at("guest/1234567890abcdef/2P/GUEST, TWO");
+  const auto& friend_row = local.players.at("account/AllowedFriend");
+  CHECK(guest.name == "GUEST, TWO" && guest.totals.taken.hits == 3 && guest.totals.taken.hp == 174);
+  CHECK(friend_row.registered && friend_row.totals.dealt.hits == 2 && friend_row.totals.dealt.hp == 92);
+  CHECK(friend_row.matches.size() == 2);
+  const auto& timing = friend_row.matches.at("0123456789abcdef").time;
+  CHECK(timing.started == 1796883600000 && timing.ended == 1796883783000);
+  CHECK(friend_row.matches.at("1234567890abcdef").time.started == 1796870000000);
+  CHECK(local.players.at("guest/abcdef1234567890/2P/GUEST TWO").matches.at("abcdef1234567890").time.started == 0);
+  CHECK(local.players.at("guest/abcdef1234567890/2P/GUEST TWO").totals.dealt.ko == 1);
+  CHECK(tools::FriendlyFireHistory::read(folder, "AllowedFriend").players.empty());
+  CHECK(tools::DamageJournal::pending(folder, "AnotherAccount").empty());
+  {
+    auto pending = tools::DamageJournal::pending(folder, "CasePlayer");
+    CHECK(pending.size() == 1);
+    if (pending.size() != 1) return 2;
+    CHECK(pending[0].body["opponents"].items().size() == 1);
+    CHECK(pending[0].body["opponents"].items()[0]["hp"].as_number() == 75);
+    CHECK(!tools::DamageJournal::sync(pending[0], account.access_token()).empty());
+    CHECK(std::filesystem::exists(pending[0].path));
+    CHECK(!tools::DamageJournal::sync(pending[0], account.access_token()).empty());
+    CHECK(std::filesystem::exists(pending[0].path));
+    CHECK(!tools::DamageJournal::sync(pending[0], account.access_token()).empty()); // older server omitted the timing acknowledgment
+    CHECK(std::filesystem::exists(pending[0].path));
+  } // Skip: pending lock released, file stays for the next launch.
+  {
+    auto pending = tools::DamageJournal::pending(folder, "CasePlayer");
+    CHECK(pending.size() == 1);
+    if (pending.size() != 1) return 2;
+    CHECK(tools::DamageJournal::sync(pending[0], account.access_token()).empty());
+    CHECK(std::filesystem::exists(folder / (id + ".synced.jsonl")));
+  }
+  CHECK(tools::DamageJournal::pending(folder, "CasePlayer").empty());
+
   social.context(0x1111111111111111, 0, {});
   CHECK(social.name(1).empty());
   account.clear();

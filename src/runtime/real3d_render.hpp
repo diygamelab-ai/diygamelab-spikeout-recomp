@@ -37,6 +37,7 @@
 #include "runtime/real3d_scene.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -52,6 +53,13 @@ public:
 
     // Draws the scene; pixels are 0xAARRGGBB, alpha 0 where nothing was drawn.
     void render(const Real3d& mem);
+    // Draw a scene assembled from native and replacement viewports.
+    void render(const Real3d& mem, const Real3dScene& scene);
+#ifdef SPIKEOUT_TEST_COURSE
+    void set_test_room(std::optional<Real3dSceneBuilder::TestRoom> room) { builder_.set_test_room(room); }
+#endif
+    void render_preview(const Real3d& mem, const Real3dScene::Viewport& viewport,
+                        std::span<const Real3dSceneBuilder::PreviewModel> models);
     std::span<const uint32_t> image() const { return color_; }
     // The scene the last frame was drawn from.
     const Real3dScene& scene() const { return scene_; }
@@ -95,6 +103,9 @@ public:
     // flat, linearly mapped quads, and cheaper).
     void set_quads(bool on) { quads_on_ = on; }
     void set_fog_over_nothing(bool on) { builder_.set_fog_over_nothing(on); } // (Real3dSceneBuilder's)
+    void set_santa_hats(bool on, std::array<uint32_t, 4> mikhail_atlases = {}) {
+        builder_.set_santa_hats(on, mikhail_atlases);
+    }
 
 private:
     using Viewport = Real3dScene::Viewport;
@@ -131,6 +142,8 @@ private:
 
     void set_up(const Real3dScene::Polygon& p); // its triangles (and quad)
     void raster(int first, int step);           // draws them on lines first, first + step, ...
+
+    void render_scene(const Real3d& mem, std::chrono::steady_clock::time_point start);
 
     const Real3d* mem_ = nullptr;
     Real3dSceneBuilder builder_;

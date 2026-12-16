@@ -12,6 +12,7 @@
 
 #include "net/event_log.hpp" // (the network timeline in the zip)
 #include "net/report.hpp"
+#include "net_record.hpp"
 #include "report_lock.hpp" // (a network game's recording in the zip, locked)
 
 // (SPIKEOUT_NO_SDL: a gamerun built without SDL (no GPU: the Codespaces' headless build) uses only the crash catcher;
@@ -781,75 +782,154 @@ inline std::string scrubbed(std::string text) {
 }
 } // namespace detail
 
-// The zip, in the data folder: the logs, the newest crash reports, settings.ini, and system.txt (`about`: the
-// version, what the window knows: its GPU, and so on). Returns its path ("" if it couldn't be written).
-inline std::filesystem::path make_report(const std::string& folder, const std::string& about, const std::string& words = {}) {
+struct ReportReplay {
+    std::filesystem::path inputs;
+    bool christmas = false;
+
+    std::string label() const {
+        const std::string name = inputs.stem().string();
+        const std::string stamp = name.substr(9, 15);
+        const std::string time = stamp.size() == 15
+            ? stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2)
+                + " " + stamp.substr(9, 2) + ":" + stamp.substr(11, 2) + ":" + stamp.substr(13, 2)
+            : name;
+        std::string description = time + (christmas ? "  Christmas Course" : "  Original");
+        if (name.ends_with("-host")) description += " / Hosted";
+        if (name.ends_with("-join")) description += " / Joined";
+        if (name.ends_with("-watch")) description += " / Watched";
+        return description;
+    }
+};
+
+inline std::vector<ReportReplay> report_replays(const std::string& folder) {
+    namespace fs = std::filesystem;
+    std::vector<ReportReplay> replays;
+    for (bool christmas : {false, true}) {
+        std::error_code ec;
+        const auto directory = detail::utf8(folder + (christmas ? "test-course-saves/" : "saves/"));
+        for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& inputs = it->path();
+            if (!inputs.filename().string().starts_with("net-game-") || inputs.extension() != ".inputs") continue;
+            auto state = inputs;
+            state.replace_extension(".state");
+            std::error_code file_error;
+            if (!it->is_regular_file(file_error) || !fs::is_regular_file(state, file_error)) continue;
+            replays.push_back({inputs, christmas});
+        }
+    }
+    std::sort(replays.begin(), replays.end(), [](const ReportReplay& a, const ReportReplay& b) {
+        if (a.inputs.filename() == b.inputs.filename()) return a.christmas < b.christmas;
+        return a.inputs.filename() > b.inputs.filename();
+    });
+    return replays;
+}
+
+struct SavedReport {
+    std::filesystem::path zip;
+    std::string replay_status;
+    uint64_t first = 0, last = 0;
+    bool attached = false;
+};
+
+// The local support ZIP includes diagnostics and the selected replay when both files can be locked.
+inline SavedReport make_report(const std::string& folder, const std::string& about, const std::string& words,
+                               const ReportReplay* replay, const std::optional<lock::Key>& owner,
+                               std::string no_replay = {}, std::filesystem::path zip = {}, bool system_already_collected = false,
+                               bool automatic = false) {
     namespace fs = std::filesystem;
     std::fflush(stdout);
     std::vector<std::pair<std::string, std::string>> files;
-    files.push_back({"system.txt", detail::scrubbed(about + system_lines() + controllers_now())});
+    files.push_back({"system.txt", detail::scrubbed(system_already_collected ? about : about + system_lines() + controllers_now())});
     if (!words.empty()) files.push_back({"what-happened.txt", detail::scrubbed(words)}); // (the player's words)
     const std::string this_log = detail::log().name; // (spikeout.log, or this run's own when that was in use)
     std::vector<std::string> names{this_log};
-    for (int i = 1; i <= kOldLogs; ++i) names.push_back(old_log_name(i));
-    names.push_back("settings.ini");
+    if (automatic) {
+        std::string tail;
+        for (const std::string& line : last_lines()) tail += line + "\n";
+        files.push_back({this_log, detail::scrubbed(tail)});
+        names.clear();
+    } else {
+        for (int i = 1; i <= kOldLogs; ++i) names.push_back(old_log_name(i));
+        names.push_back("settings.ini");
+    }
     for (const std::string& name : names) {
         const fs::path p = detail::utf8(folder + name);
         std::error_code ec;
         if (fs::exists(p, ec)) files.push_back({name, detail::scrubbed(detail::read_all(p))});
     }
     // (this run's network timeline: when each player's inputs came, net/event_log.hpp)
-    if (const std::string ev = net::events::text(); !ev.empty()) files.push_back({"net-events.txt", detail::scrubbed(ev)});
+    if (std::string ev = net::events::text(); !ev.empty()) {
+        constexpr std::size_t timeline_limit = 2u << 20;
+        if (automatic && ev.size() > timeline_limit) ev.erase(0, ev.size() - timeline_limit);
+        files.push_back({"net-events.txt", detail::scrubbed(ev)});
+    }
     std::vector<fs::path> crashes; // (the newest two crashes' files)
     std::error_code ec;
     for (const auto& f : fs::directory_iterator(detail::utf8(folder), ec))
-        if (f.path().filename().string().rfind("crash-", 0) == 0) crashes.push_back(f.path());
+        if (!automatic && f.path().filename().string().rfind("crash-", 0) == 0) crashes.push_back(f.path());
     std::sort(crashes.begin(), crashes.end());
     std::size_t texts = 0;
+    uintmax_t attached_dumps = 0;
     for (auto it = crashes.rbegin(); it != crashes.rend() && texts < 2; ++it) {
         const bool text = it->extension() == ".txt";
         if (text) ++texts;
+        if (system_already_collected && !text) {
+            std::error_code file_error;
+            const auto size = fs::file_size(*it, file_error);
+            constexpr uintmax_t max_dumps = 4 * 1024 * 1024;
+            if (file_error || size > max_dumps - attached_dumps) continue;
+            attached_dumps += size;
+        }
         files.push_back({it->filename().string(), text ? detail::scrubbed(detail::read_all(*it)) : detail::read_all(*it)});
     }
-    // (the newest network game's recording, saves/net-game-*: locked to the project owner's key, tools/report_lock.hpp:
-    // its state holds pieces of the ROM, and the zip may be posted where anyone can download it)
-    if (const auto owner = lock::owner_key()) {
-        fs::path newest;
-        for (const auto& f : fs::directory_iterator(detail::utf8(folder + "saves/"), ec)) {
-            const std::string name = f.path().filename().string();
-            if (name.rfind("net-game-", 0) == 0 && f.path().extension() == ".inputs" && (newest.empty() || name > newest.filename().string()))
-                newest = f.path();
-        }
-        fs::path state = newest;
-        state.replace_extension(".state");
-        fs::path timeline = newest;
-        timeline.replace_extension(".events"); // (the whole game's network timeline)
-        if (!newest.empty() && fs::exists(state, ec))
-            for (const fs::path& p : {newest, state, timeline}) {
-                if (!fs::exists(p, ec)) continue;
-                const std::string bytes = detail::read_all(p);
-                const std::vector<uint8_t> locked = lock::seal(std::vector<uint8_t>(bytes.begin(), bytes.end()), *owner);
-                if (!locked.empty()) files.push_back({p.filename().string() + ".locked", std::string(locked.begin(), locked.end())});
+    SavedReport saved;
+    std::string status = no_replay.empty() ? "No replay selected" : std::move(no_replay);
+    if (replay) {
+        status = "Replay could not be attached";
+        if (!owner) {
+            status = "Replay encryption key unavailable";
+        } else {
+            auto state = replay->inputs;
+            state.replace_extension(".state");
+            std::string inputs = detail::read_all(replay->inputs);
+            inputs.resize(net_record::complete_size(inputs, &saved.first, &saved.last));
+            const std::string snapshot = detail::read_all(state);
+            const auto lock_bytes = [&](const std::string& bytes) {
+                return lock::seal(std::vector<uint8_t>(bytes.begin(), bytes.end()), *owner);
+            };
+            if (!inputs.empty() && !snapshot.empty()) {
+                const auto locked_inputs = lock_bytes(inputs);
+                const auto locked_state = lock_bytes(snapshot);
+                if (!locked_inputs.empty() && !locked_state.empty()) {
+                    files.emplace_back(replay->inputs.filename().string() + ".locked",
+                                       std::string(locked_inputs.begin(), locked_inputs.end()));
+                    files.emplace_back(state.filename().string() + ".locked",
+                                       std::string(locked_state.begin(), locked_state.end()));
+                    auto timeline = replay->inputs;
+                    timeline.replace_extension(".events");
+                    if (const auto events = detail::read_all(timeline); !events.empty()) {
+                        const auto locked_events = lock_bytes(events);
+                        if (!locked_events.empty())
+                            files.emplace_back(timeline.filename().string() + ".locked",
+                                               std::string(locked_events.begin(), locked_events.end()));
+                    }
+                    status = replay->label();
+                    saved.attached = true;
+                }
+            } else {
+                status = "Replay files missing or incomplete";
             }
-    }
-    // (the newest problems the game noticed itself, tools/problem_report.hpp: locked already, as they are)
-    {
-        std::vector<fs::path> problems;
-        for (const auto& f : fs::directory_iterator(detail::utf8(folder + "saves/"), ec)) {
-            const std::string name = f.path().filename().string();
-            if (name.rfind("problem-", 0) == 0 && name.size() > 11 && name.substr(name.size() - 11) == ".zip.locked") problems.push_back(f.path());
         }
-        std::sort(problems.rbegin(), problems.rend());
-        for (std::size_t i = 0; i < problems.size() && i < 3; ++i) files.push_back({problems[i].filename().string(), detail::read_all(problems[i])});
     }
-    const fs::path zip = detail::utf8(folder + "spikeout-report-" + detail::stamp() + ".zip");
-    return detail::write_zip(zip, files) ? zip : fs::path();
+    files.emplace_back("replay.txt", status + "\n");
+    if (zip.empty()) zip = detail::utf8(folder + "spikeout-report-" + detail::stamp() + ".zip");
+    if (detail::write_zip(zip, files)) saved.zip = std::move(zip);
+    saved.replay_status = std::move(status);
+    return saved;
 }
 
-// The same report as a GitHub issue (src/net/report.hpp; sent by the player, or by the lobby's bot): the player's
-// words, the version, the computer and its controllers, the newest crash's first lines in the issue; the logs, the
-// crash report and the settings in its comments, each its last kCommentLimit characters. Everything scrubbed as the
-// zip's. `about`: the version and what the window knows (its pads).
+// A public GitHub issue with the player's description, version, system information, and crash summary.
+// Text logs and the crash report go in comments. Settings and binary diagnostics stay in the local ZIP.
 inline net::report::Report github_report(const std::string& folder, const std::string& about, const std::string& words,
                                          const std::string& version) {
     namespace fs = std::filesystem;
@@ -866,9 +946,13 @@ inline net::report::Report github_report(const std::string& folder, const std::s
         return "(the start left out: too long for GitHub)\n" + text;
     };
     net::report::Report r;
-    std::string first = words.substr(0, words.find('\n'));
+    std::string first = detail::scrubbed(words.substr(0, words.find('\n')));
     while (!first.empty() && (first.back() == ' ' || first.back() == '\r')) first.pop_back();
-    if (first.size() > 70) first = first.substr(0, 67) + "...";
+    if (first.size() > 70) {
+        std::size_t cut = 67;
+        while ((static_cast<unsigned char>(first[cut]) & 0xC0) == 0x80) --cut;
+        first = first.substr(0, cut) + "...";
+    }
     std::string platform = os_name();
     platform = platform.substr(0, platform.find(" ("));
     r.title = (first.empty() ? std::string("A report from the game") : first) + " (" + version + ", " + platform + ")";
@@ -925,7 +1009,6 @@ inline net::report::Report github_report(const std::string& folder, const std::s
     add(detail::log().name + " (this run)", detail::utf8(folder + detail::log().name));
     add("spikeout-prev.log (the run before)", detail::utf8(folder + "spikeout-prev.log"));
     if (!crash.empty()) add(crash.filename().string(), crash);
-    add("settings.ini", detail::utf8(folder + "settings.ini"));
     // (the earlier runs' too, while comments are left: a problem a few starts back, issue 16)
     for (int i = 2; i <= kOldLogs; ++i) add(old_log_name(i) + " (" + std::to_string(i) + " runs before)", detail::utf8(folder + old_log_name(i)));
     return r;

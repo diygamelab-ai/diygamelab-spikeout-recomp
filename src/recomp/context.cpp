@@ -175,6 +175,37 @@ void Context::state(m3::State& s) {
     s.io(before);
     s.io(cycles_), s.io(returned_to), s.io(external_interrupts), s.io(decrementer_interrupts);
     s.io(scheduler_due_), s.io(tb_offset_), s.io(dec_), s.io(dec_tb_), s.io(dec_due_tb_), s.io(dec_pending_);
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail inputs 2")) {
+        if (!s.loading()) s.tag("Mikhail inputs 2");
+        for (auto& m : mikhail_controls) {
+            s.io(m.tick), s.io(m.held), s.io(m.charge), s.io(m.beat_buffer);
+            s.io(m.combo), s.io(m.combo_age), s.io(m.charge_move), s.io(m.hit);
+        }
+    } else if (s.loading()) {
+        mikhail_controls = {};
+    }
+    if (s.loading()) {
+        teammate_name_tiles.fill(0);
+        mikhail_cursor = false;
+        mikhail_fighters = 0;
+        for (auto& m : mikhail_controls) {
+            m.sword_retry = 0;
+            m.sword_button = m.sword_sheathed = false;
+            m.parked_sword = 0;
+            m.parked_sword_flags = 0;
+        }
+    }
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail roster and sword")) {
+        if (!s.loading()) s.tag("Mikhail roster and sword");
+        s.io(mikhail_cursor), s.io(mikhail_fighters);
+        for (auto& m : mikhail_controls) s.io(m.sword_retry);
+    }
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail sword toggle")) {
+        if (!s.loading()) s.tag("Mikhail sword toggle");
+        for (auto& m : mikhail_controls) {
+            s.io(m.sword_button), s.io(m.sword_sheathed), s.io(m.parked_sword), s.io(m.parked_sword_flags);
+        }
+    }
     if (s.loading()) {
         blocks = before;
         resume_.clear();

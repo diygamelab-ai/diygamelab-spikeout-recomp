@@ -4,7 +4,8 @@ import pathlib,subprocess,sys
 app=pathlib.Path(sys.argv[1]).resolve()
 exe=app/'Contents/MacOS/spikeout'
 checked=[]
-for binary in [exe,*sorted((app/'Contents/Frameworks').glob('*.dylib'))]:
+helpers = [exe.parent/'ffmpeg'] if (exe.parent/'ffmpeg').exists() else []
+for binary in [exe,*helpers,*sorted((app/'Contents/Frameworks').glob('*.dylib'))]:
     lines=subprocess.check_output(['/usr/bin/otool','-L',str(binary)],text=True).splitlines()[1:]
     for line in lines:
         dependency=line.strip().split(' (',1)[0]

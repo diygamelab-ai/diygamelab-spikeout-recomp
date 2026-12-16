@@ -4,6 +4,7 @@
 // layout follows Supermodel's Games.xml. Only checksums live here — the ROM
 // data itself has to come from the user's own dump.
 #include "games/games.hpp"
+#include "games/spikeofe_hooks.hpp"
 
 #include <array>
 
@@ -162,7 +163,25 @@ constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795C
                                0x00036EF8u, 0x00036F44u, 0x000118ACu, 0x0006F434u, 0x0006F504u, 0x0006DCB0u, 0x00008954u,
                                0x00007A68u, 0x0001A804u, 0x0001ADE8u, 0x0001B67Cu, 0x0001BCE8u, 0x0002A4ACu,
                                0x0006252Cu, 0x0001DC48u, 0x000137DCu, 0x00013804u, 0x0001381Cu,
-                               0x00013828u, 0x00013834u, 0x00011D8Cu};
+                               0x00013828u, 0x00013834u, 0x00011D8Cu, kSpikeoutDamageStore,
+                               0x0001E5F8u, 0x0001E634u, 0x0001EDE4u, 0x000239D8u, 0x00058934u,
+                               0x00035F58u, 0x00035F68u, 0x00039CDCu, 0x00075CA0u, 0x00075F58u, 0x0004AC48u, 0x00076044u,
+                               0x0004ABF8u, 0x00014E90u, 0x00015394u, // opening selection timer and native time display
+                               0x00073360u, 0x0005A2E4u, 0x00072CCCu, 0x0007352Cu, 0x000735C4u, 0x000588A8u,
+                               0x0004B7CCu, 0x0004B89Cu, 0x0004B8E8u, 0x0004B904u, 0x0005B374u,
+                               kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt
+#ifdef SPIKEOUT_TEST_COURSE
+                               , 0x00059C7Cu // the native Area entry, before it consumes r3
+                               , 0x0004B494u // the arcade link's late-join check
+                               , 0x0005B248u // the Area task accepts linked entry requests
+                               , 0x0005B5C8u // linked fighter time and Continue packets
+                               , 0x0005B5FCu // decrement of a linked fighter time
+                               , 0x0005B95Cu // the Area task stages a continuing fighter
+                               , 0x0005BB44u // the Area task restores a continuing fighter
+                               , 0x0005A224u // reconstructing the received players and enemies
+                               , 0x00051008u // fighter contact with a collision wall
+#endif
+};
 
 } // namespace
 

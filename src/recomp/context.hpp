@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+namespace m3::games { struct SelectionIdle; }
+
 namespace recomp {
 
 class Context;
@@ -215,12 +217,37 @@ public:
     // hook(pc) at the start of each such block, after its tick, before its
     // instructions. They read the guest's state and never change it, so the
     // game runs the same with or without them.
+    struct MikhailControls {
+        uint8_t tick = 0, held = 0, charge = 0, beat_buffer = 0, combo = 0, combo_age = 0;
+        uint8_t charge_move = 0, sword_retry = 0;
+        bool hit = false;
+        bool sword_button = false, sword_sheathed = false;
+        uint16_t parked_sword = 0;
+        uint32_t parked_sword_flags = 0;
+    };
+    std::array<MikhailControls, 4> mikhail_controls{};
+    bool mikhail_enabled = false, mikhail_linked = false;
+    bool mikhail_cursor = false;
+    std::shared_ptr<m3::games::SelectionIdle> selection_idle;
+    uint64_t mikhail_page_first_frame = UINT64_MAX; // visual cursor transition only
+    uint8_t mikhail_fighters = 0;
+    // Presentation cache derived from the loaded ROM, outside save/rollback state.
+    std::array<std::array<std::vector<uint32_t>, 4>, 2> mikhail_portraits; // hat off/on, then costume
+    // Positions drawn by the native HUD on this cabinet, keyed by fighter seat.
+    std::array<uint16_t, 4> teammate_name_tiles{};
+
     using Hook = void (*)(Context& c, uint32_t pc, void* user);
     void set_hook(Hook fn, void* user) {
         hook_ = fn;
         hook_user_ = user;
     }
+    void observe_hook(uint32_t pc, Hook fn, void* user) {
+        observers_.push_back({pc, fn, user});
+    }
     void hook(uint32_t pc) {
+        if (scheduler_)
+            for (const auto& observer : observers_)
+                if (pc == observer.pc && observer.fn) observer.fn(*this, pc, observer.user);
         if (hook_) hook_(*this, pc, hook_user_);
     }
 
@@ -256,6 +283,7 @@ public:
         resume_ = o.resume_;
     }
     std::span<const FunctionEntry> functions() const { return functions_; }
+    std::span<const FunctionEntry> blocks_table() const { return blocks_; }
     // For code run aside (between set_aside and put_back): the run's own limits instead of its caller's.
     void limit_aside(uint64_t cycles) {
         block_limit_ = UINT64_MAX - 1;
@@ -346,6 +374,8 @@ private:
     std::function<void(uint32_t)> snapshot_;
     Hook hook_ = nullptr;
     void* hook_user_ = nullptr;
+    struct Observer { uint32_t pc; Hook fn; void* user; };
+    std::vector<Observer> observers_;
     std::vector<uint32_t> resume_;
     std::array<uint32_t, 4096> return_stack_{};
     size_t return_depth_ = 0;

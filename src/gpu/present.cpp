@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace gpu {
 
@@ -256,6 +257,9 @@ Presenter::~Presenter() {
     for (SDL_GPUTexture* t : textures_)
         if (t) SDL_ReleaseGPUTexture(d, t);
     if (upload_) SDL_ReleaseGPUTransferBuffer(d, upload_);
+    if (broadcast_fence_) SDL_ReleaseGPUFence(d, broadcast_fence_);
+    if (broadcast_download_) SDL_ReleaseGPUTransferBuffer(d, broadcast_download_);
+    if (broadcast_target_) SDL_ReleaseGPUTexture(d, broadcast_target_);
 }
 
 // Room for two frames of this size: textures_ 0 and 1, and their upload.
@@ -310,9 +314,12 @@ void Presenter::draw(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipelin
         return;
     }
     pass_into(cmd, pipeline, inputs, width, height, smooth_input, extend, swapchain, sw, sh);
+    const bool broadcast = capture_width_ <= 0 && std::exchange(broadcast_requested_, false) &&
+                           record_broadcast(cmd, pipeline, inputs, width, height, smooth_input, extend);
     if (overlay) overlay(cmd, swapchain, sw, sh);
-    if (capture_width_ > 0) return capture(cmd, pipeline, inputs, width, height, smooth_input, extend); // (it submits)
-    SDL_SubmitGPUCommandBuffer(cmd);
+    if (capture_width_ > 0) return capture(cmd, pipeline, inputs, width, height, smooth_input, extend);
+    if (broadcast) broadcast_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    else SDL_SubmitGPUCommandBuffer(cmd);
 }
 
 void Presenter::pass_into(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipeline, std::initializer_list<SDL_GPUTexture*> inputs,
@@ -334,6 +341,14 @@ void Presenter::pass_into(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pi
     vp.y = (static_cast<float>(sh) - vp.h) / 2;
     vp.max_depth = 1;
     SDL_SetGPUViewport(pass, &vp);
+    // Keep the fullscreen triangle inside the picture when its viewport is letterboxed.
+    const auto pixel_edge = [](float edge, int limit) {
+        return std::clamp(static_cast<int>(std::ceil(edge - 0.5f)), 0, limit);
+    };
+    const int left = pixel_edge(vp.x, static_cast<int>(sw)), right = pixel_edge(vp.x + vp.w, static_cast<int>(sw));
+    const int top = pixel_edge(vp.y, static_cast<int>(sh)), bottom = pixel_edge(vp.y + vp.h, static_cast<int>(sh));
+    const SDL_Rect picture{left, top, right - left, bottom - top};
+    SDL_SetGPUScissor(pass, &picture);
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
     SDL_GPUTextureSamplerBinding bindings[3]{};
     Uint32 n = 0;
@@ -436,6 +451,78 @@ void Presenter::capture(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipe
     }
     SDL_ReleaseGPUTransferBuffer(d, down);
     SDL_ReleaseGPUTexture(d, target);
+}
+
+bool Presenter::request_broadcast(bool with_overlay) {
+    if (broadcast_fence_ || broadcast_requested_) return false;
+    broadcast_requested_ = true;
+    broadcast_overlay_ = with_overlay;
+    return true;
+}
+
+bool Presenter::record_broadcast(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipeline,
+                                 std::initializer_list<SDL_GPUTexture*> inputs, int width, int height,
+                                 uint32_t smooth_input, int extend) {
+    auto* device = device_->get();
+    const auto w = static_cast<Uint32>(broadcast_overlay_ ? 960 : std::clamp(width + 2 * extend, 1, 1920));
+    const auto h = static_cast<Uint32>(broadcast_overlay_ ? 540 : std::clamp(height, 1, 1080));
+    if (w != broadcast_width_ || h != broadcast_height_ || !broadcast_target_ || !broadcast_download_) {
+        if (broadcast_target_) SDL_ReleaseGPUTexture(device, broadcast_target_);
+        if (broadcast_download_) SDL_ReleaseGPUTransferBuffer(device, broadcast_download_);
+        const auto format = SDL_GetGPUSwapchainTextureFormat(device, device_->window());
+        broadcast_rgba_ = format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+        const bool bgra = format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM || format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+        SDL_GPUTextureCreateInfo texture{};
+        texture.type = SDL_GPU_TEXTURETYPE_2D;
+        texture.format = format;
+        texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        texture.width = w;
+        texture.height = h;
+        texture.layer_count_or_depth = 1;
+        texture.num_levels = 1;
+        broadcast_target_ = (bgra || broadcast_rgba_) ? SDL_CreateGPUTexture(device, &texture) : nullptr;
+        SDL_GPUTransferBufferCreateInfo download{};
+        download.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        download.size = w * h * 4;
+        broadcast_download_ = broadcast_target_ ? SDL_CreateGPUTransferBuffer(device, &download) : nullptr;
+        broadcast_width_ = w;
+        broadcast_height_ = h;
+    }
+    if (!broadcast_download_) return false;
+    pass_into(cmd, pipeline, inputs, width, height, smooth_input, extend, broadcast_target_, w, h);
+    if (broadcast_overlay_ && overlay) overlay(cmd, broadcast_target_, w, h);
+    auto* copy = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureRegion from{};
+    from.texture = broadcast_target_;
+    from.w = w;
+    from.h = h;
+    from.d = 1;
+    SDL_GPUTextureTransferInfo to{};
+    to.transfer_buffer = broadcast_download_;
+    to.pixels_per_row = w;
+    to.rows_per_layer = h;
+    SDL_DownloadFromGPUTexture(copy, &from, &to);
+    SDL_EndGPUCopyPass(copy);
+    return true;
+}
+
+bool Presenter::take_broadcast(std::vector<uint32_t>& pixels, int& width, int& height) {
+    auto* device = device_->get();
+    if (!broadcast_fence_ || !SDL_QueryGPUFence(device, broadcast_fence_)) return false;
+    SDL_ReleaseGPUFence(device, broadcast_fence_);
+    broadcast_fence_ = nullptr;
+    const auto* data = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device, broadcast_download_, false));
+    if (!data) return false;
+    const auto count = static_cast<std::size_t>(broadcast_width_) * broadcast_height_;
+    pixels.assign(data, data + count);
+    SDL_UnmapGPUTransferBuffer(device, broadcast_download_);
+    for (auto& color : pixels) {
+        if (broadcast_rgba_) color = (color & 0xff00u) | ((color & 0xffu) << 16) | ((color >> 16) & 0xffu);
+        color |= 0xff000000u;
+    }
+    width = static_cast<int>(broadcast_width_);
+    height = static_cast<int>(broadcast_height_);
+    return true;
 }
 
 bool Presenter::take_capture(std::vector<uint32_t>& pixels, int& width, int& height) {

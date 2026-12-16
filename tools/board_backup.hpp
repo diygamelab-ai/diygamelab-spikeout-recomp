@@ -466,11 +466,11 @@ public:
     void input(std::size_t seat, uint64_t frame, const InputTable::Inputs& in) {
         if (seat < copies_.size()) history_.set(seat, frame, in);
     }
-    void hold_from(std::size_t seat, uint64_t frame, uint64_t last_frames = 0) { // (its player gone: as InputTable::hold_from)
-        if (seat < copies_.size()) history_.hold_from(seat, frame, {}, last_frames);
+    void hold_from(std::size_t seat, uint64_t frame, uint64_t last_frames = 0, InputTable::Inputs held = {}) { // (its player gone: as InputTable::hold_from)
+        if (seat < copies_.size()) history_.hold_from(seat, frame, held, last_frames);
     }
-    void hold_until(std::size_t seat, uint64_t frame) {
-        if (seat < copies_.size()) history_.hold_until(seat, frame);
+    void hold_until(std::size_t seat, uint64_t frame, bool final = false) {
+        if (seat < copies_.size()) history_.hold_until(seat, frame, final);
     }
     std::optional<uint64_t> frame(std::size_t seat) const {
         std::lock_guard guard(lock_);

@@ -2,6 +2,11 @@
 
 namespace net::voice_service {
 std::string base_url() { return {}; }
+Result live_request(const std::string&, const std::string&, const std::string&) {
+    Result result;
+    result.error = "Live service unavailable";
+    return result;
+}
 Result player_request(const std::string&, const std::string&, const std::string&) { return {.error = "Player service unavailable"}; }
 Result login(const std::string&, const std::string&) { return {.error = "Voice service unavailable"}; }
 Result game_login(const std::string&, const std::string&, const std::string&, const std::string&, const std::string&) { return {.error = "Voice service unavailable"}; }

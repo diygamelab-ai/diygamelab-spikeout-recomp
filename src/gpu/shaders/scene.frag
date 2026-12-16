@@ -142,7 +142,10 @@ uvec3 axis_taps(float t, int s, uint mode) {
     return uvec3(uint(i0), uint(i1), uint((t - fl) * 256.0));
 }
 
-uint texel(uint x, uint y) { return texelFetch(texture_ram, ivec2(int(x & 2047u), int(y & 2047u)), 0).r; }
+uint texel_at(uint x, uint y, uint y_mask) {
+    return texelFetch(texture_ram, ivec2(int(x & 2047u), int(y & y_mask)), 0).r;
+}
+uint texel(uint x, uint y) { return texel_at(x, y, 2047u); }
 
 // The cut-out spread: a texel takes the colour of a more opaque neighbour,
 // so cut-out edges don't darken.
@@ -154,11 +157,23 @@ uint level_sample(Polygon p, float u, float v, int l, bool contour) {
     const int sw = max(1, int(p.tex.z) >> l), sh = max(1, int(p.tex.w) >> l);
     const float s = 1.0 / float(1 << l);
     const uvec3 a = axis_taps(u * s, sw, p.tex2.z & 0xFFu), b = axis_taps(v * s, sh, (p.tex2.z >> 8) & 0xFFu);
-    const uint bx = (2048u - (2048u >> l)) + (p.tex.x >> l);
-    const uint by = p.tex2.x + (1024u - (1024u >> l)) + ((p.tex.y & 1023u) >> l);
+    uint bx = (2048u - (2048u >> l)) + (p.tex.x >> l);
+    uint by = p.tex2.x + (1024u - (1024u >> l)) + ((p.tex.y & 1023u) >> l);
     const uint format = p.tex2.w;
-    uint p00 = decode(format, texel(bx + a.x, by + b.x)), p10 = decode(format, texel(bx + a.y, by + b.x));
-    uint p01 = decode(format, texel(bx + a.x, by + b.y)), p11 = decode(format, texel(bx + a.y, by + b.y));
+    uint y_mask = 2047u;
+#ifdef COURSE_WALL
+    // Appended artwork uses its own mip strip. Native coordinates still
+    // wrap within the emulated 2048 rows.
+    if (p.tex2.x == 2048u) {
+        bx = p.tex.x + 2u * (128u - (128u >> l));
+        by = 2048u;
+        y_mask = 4095u;
+    }
+#endif
+    uint p00 = decode(format, texel_at(bx + a.x, by + b.x, y_mask));
+    uint p10 = decode(format, texel_at(bx + a.y, by + b.x, y_mask));
+    uint p01 = decode(format, texel_at(bx + a.x, by + b.y, y_mask));
+    uint p11 = decode(format, texel_at(bx + a.y, by + b.y, y_mask));
     if (contour) {
         spread(p00, p10);
         spread(p00, p01);
