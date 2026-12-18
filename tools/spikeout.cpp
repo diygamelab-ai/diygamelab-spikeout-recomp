@@ -7503,7 +7503,7 @@ int main(int argc, char** argv) {
 #endif
     // The label names the first release with these fighter rules. The roster shows each player's build.
     const auto room_access_label = [&](bool diy_only) {
-        return menu.translate(diy_only ? "DIY v0.2.108 only" : "Standard fighter rules");
+        return menu.translate(diy_only ? "DIY v0.2.108 only" : "All compatible versions");
     };
     auto lobby_page = [&] {
         ui::MenuPage p{"Network game", "", {}};
@@ -7810,7 +7810,7 @@ int main(int argc, char** argv) {
     // internet lobby: in its list, or only by its code).
     auto who_can_join = [&](bool& diy_only) -> ui::MenuItem {
         return {"Who can join",
-                "Standard fighter rules allow compatible original and DIY clients. DIY rooms require the fighter rules introduced in DIY v0.2.108. Other DIY releases with the same rules can join.",
+                "In All compatible versions, original and DIY clients can join if their game data matches. DIY rooms use the fighter rules introduced in DIY v0.2.108. Other DIY releases with the same rules can join.",
                 [&room_access_label, &diy_only] { return room_access_label(diy_only); },
                 [&diy_only](int) { diy_only = !diy_only; }};
     };
