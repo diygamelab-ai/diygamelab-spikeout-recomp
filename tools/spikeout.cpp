@@ -7501,6 +7501,10 @@ int main(int argc, char** argv) {
 #else
     const char* const kUnannounced = "Others can't see this room: check your network";
 #endif
+    // The label names the first release with these fighter rules. The roster shows each player's build.
+    const auto room_access_label = [&](bool diy_only) {
+        return menu.translate(diy_only ? "DIY v0.2.108 only" : "Standard fighter rules");
+    };
     auto lobby_page = [&] {
         ui::MenuPage p{"Network game", "", {}};
         p.items.push_back({"Status", "", [&] {
@@ -7510,6 +7514,10 @@ int main(int argc, char** argv) {
                                return menu.status_text(netgame->get_status());
                            },
                            {}, {}, true});
+        p.items.push_back({"Who can join", "", [&] {
+                               if (!netgame || !netgame->ready) return std::string();
+                               return room_access_label(netgame->mikhail);
+                           }, {}, {}, true});
         if (netgame && netgame->spectator) { // (watching: who plays, whose screen this is, and stopping)
             for (std::size_t s = 0; s < net::kMaxSeats; ++s)
                 p.items.push_back({menu.format("Seat {}", s + 1), "Left / Right (a pad's shoulders) change whose screen you watch.",
@@ -7643,9 +7651,6 @@ int main(int argc, char** argv) {
         const auto version_badge = [](const std::string& version) {
             return version.empty() ? std::string() : " [DIY Game Lab " + version + "]";
         };
-        const auto access_label = [&](const NetworkRules& rules) {
-            return menu.translate(rules.mikhail ? "DIY Game Lab only" : "All compatible versions");
-        };
         // (difficulty: the room's + 1, 0 not known: an older build's room)
         auto label = [&](const std::string& name, int taken, int seats, const std::string& where, bool playing, int stage = 0, int area = 0,
                         int difficulty = 0) {
@@ -7658,7 +7663,18 @@ int main(int argc, char** argv) {
             const std::string name = rules && rules->christmas ? g.name + " · " + menu.translate("Christmas course") : g.name;
             const std::string text = label(name, g.taken, g.seats, "nearby", g.started, g.stage, g.area, g.difficulty);
             if (!rules) {
-                p.items.push_back({text, g.voice_only ? net::kDiyRulesUpdate : "Another version or ROM set: players need compatible builds and ROMs.", [] { return std::string(); }, {}, {}, true});
+                ui::MenuItem it{text, g.voice_only ? net::kDiyRulesUpdate : "Another version or ROM set: players need compatible builds and ROMs.",
+                                [] { return std::string(); }, {}, {}, true};
+                constexpr uint64_t legacy_diy_mask = 0x4D696B6861696C0Bull;
+                if (g.build == (build ^ legacy_diy_mask))
+                    it.room_access_label = menu.translate("DIY v0.2.52 / v0.2.95 rules");
+#ifdef SPIKEOUT_TEST_COURSE
+                else if (g.build == (christmas_build ^ legacy_diy_mask))
+                    it.room_access_label = menu.translate("DIY v0.2.95 Christmas rules");
+#endif
+                if (!g.diy_version.empty())
+                    it.room_players.push_back(menu.translate("Host") + " · " + g.name + version_badge(g.diy_version));
+                p.items.push_back(std::move(it));
             } else {
                 ui::MenuItem it{text, g.taken >= g.seats ? "Full: watch it." : g.started ? kInProgress : "Join or watch this game (on this network).",
                                 {}, {}, [&, g] {
@@ -7666,8 +7682,8 @@ int main(int argc, char** argv) {
                                                 [&, g] { net_join_nearby(g), to_room(); },
                                                 [&, g] { net_watch_nearby(g), to_room(); });
                                 }};
+                it.room_access_label = room_access_label(rules->mikhail);
                 if (!g.diy_version.empty() || !g.roster.empty()) {
-                    it.room_access_label = access_label(*rules);
                     const auto host = std::find_if(g.roster.begin(), g.roster.end(), [&](const auto& player) {
                         return player.seat == g.host_seat;
                     });
@@ -7736,8 +7752,8 @@ int main(int argc, char** argv) {
                     const tools::HostVersionPreviews::Room preview{
                         rules->build, std::strtoull(session.c_str(), nullptr, 16), code};
                     preview_rooms.push_back(preview);
+                    it.room_access_label = room_access_label(rules->mikhail);
                     if (const auto version = host_version_previews.version(preview); !version.empty()) {
-                        it.room_access_label = access_label(*rules);
                         it.room_players.push_back(menu.translate("Host") + " ·" + version_badge(version));
                         if (std::getenv("SPIKEOUT_NET_DEBUG"))
                             std::printf("net: internet host version %s %s\n", name.c_str(), it.room_players.front().c_str());
@@ -7754,11 +7770,9 @@ int main(int argc, char** argv) {
         int internet_others = internet_rooms.front().other_builds;
         for (std::size_t i = 1; i < internet_rooms.size(); ++i) internet_others -= internet_rooms[i].total;
         if (internet_others > 0) {
-            // Games the lobby has on other versions: not listed, but said, so a player whose friends updated knows why.
-            std::string help = menu.format("Their players have another version of the game (this is {}): players need the same one to play together.",
-                                           net::kVersion);
+            std::string help = menu.translate("These rooms use different fighter rules, course data, or a different game build.");
             if (newer_version) help += menu.format(" Version {} is out: Enter to install it.", newer_version->version);
-            p.items.push_back({menu.format(internet_others == 1 ? "{} game on another version" : "{} games on another version", internet_others),
+            p.items.push_back({menu.format(internet_others == 1 ? "{} incompatible internet room" : "{} incompatible internet rooms", internet_others),
                                help, {}, {}, [&] {
                                    if (newer_version) menu.push(update_page_made());
                                }});
@@ -7794,9 +7808,10 @@ int main(int argc, char** argv) {
     };
     // Offering a game: how many cabinets, and where (this network, or the
     // internet lobby: in its list, or only by its code).
-    auto who_can_join = [&](bool& diy_only, const char* help) -> ui::MenuItem {
-        return {"Who can join", help,
-                [&menu, &diy_only] { return menu.translate(diy_only ? "DIY Game Lab only" : "All compatible versions"); },
+    auto who_can_join = [&](bool& diy_only) -> ui::MenuItem {
+        return {"Who can join",
+                "Standard fighter rules allow compatible original and DIY clients. DIY rooms require the fighter rules introduced in DIY v0.2.108. Other DIY releases with the same rules can join.",
+                [&room_access_label, &diy_only] { return room_access_label(diy_only); },
                 [&diy_only](int) { diy_only = !diy_only; }};
     };
     auto host_page = [&] {
@@ -7821,8 +7836,7 @@ int main(int argc, char** argv) {
                            [&] { return menu.translate(net_christmas ? "Christmas course" : "Original"); },
                            [&](int) { net_christmas = !net_christmas; }});
 #endif
-        p.items.push_back(who_can_join(net_diy_only,
-            "DIY Game Lab only enables extra fighters and requires matching fighter rules."));
+        p.items.push_back(who_can_join(net_diy_only));
         p.items.push_back({"Start hosting", "Offer the game; it starts when you choose (players can also join it later).", {}, {},
                            [&] {
                                net_listed = net_where != 2;
@@ -8021,6 +8035,10 @@ int main(int argc, char** argv) {
                                return menu.translate(w.seat[w.my_seat].ready ? "Ready: waiting for the host" : "Not ready");
                            },
                            {}, {}, true});
+        p.items.push_back({"Who can join", "", [&] {
+                               if (!direct_room || direct_busy) return std::string();
+                               return room_access_label(direct_room_mikhail);
+                           }, {}, {}, true});
         if (direct_lobby && host)
             p.items.push_back({"Room code", "Your friends join with this code (Arcade link, Join by code).",
                                [&] {
@@ -8182,8 +8200,7 @@ int main(int argc, char** argv) {
                            [&] { return menu.translate(direct_christmas ? "Christmas course" : "Original"); },
                            [&](int) { direct_christmas = !direct_christmas; }});
 #endif
-        p.items.push_back(who_can_join(direct_diy_only,
-            "DIY Game Lab only enables extra fighters and requires matching fighter rules."));
+        p.items.push_back(who_can_join(direct_diy_only));
         p.items.push_back({"Start hosting", "Open the room; the others find it in Arcade link.", {}, {}, [&] {
                                if (direct_where != 0 && net::LobbyClient::available()) return direct_internet("");
                                direct_room = make_direct_room(direct_host_build());
@@ -8255,7 +8272,7 @@ int main(int argc, char** argv) {
                                   [&, code, started, taken, seats, listed_build] {
                                       if (!started && taken < seats) direct_internet(code, listed_build);
                                   }};
-                if (use_mikhail) item.detail = menu.translate("DIY Game Lab only");
+                item.room_access_label = room_access_label(use_mikhail);
                 item.country = g["country"].as_string();
                 item.estimate_ms = static_cast<int>(g["ms"].as_number(-1));
                 p.items.push_back(std::move(item));
@@ -8276,6 +8293,8 @@ int main(int argc, char** argv) {
                                    menu.open(make_root());
                                    menu.push(direct_room_page());
                                }});
+            const bool mikhail = r.build == direct_builds[1] || (direct_builds.size() > 3 && r.build == direct_builds[3]);
+            p.items.back().room_access_label = room_access_label(mikhail);
         }
         p.items.push_back({"Player name", "", [&] { return player_name(settings); }, {}, [&] { menu.push(name_page()); }});
         p.items.push_back(display_name_item());
