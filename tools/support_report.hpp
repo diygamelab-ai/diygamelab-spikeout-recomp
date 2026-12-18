@@ -4,6 +4,7 @@
 #include "diy_support_report.hpp"
 
 #include <condition_variable>
+#include <cstdlib>
 #include <sstream>
 #include <array>
 
@@ -214,8 +215,16 @@ public:
                         if (idle && !idle()) paused = true;
                         return !paused;
                     };
+                    // The attachment receiver is local-only until a Support deployment is authorized.
+                    const char* test_support = std::getenv("SPIKEOUT_TEST_SUPPORT_URL");
+                    const std::string_view origin = test_support ? test_support : "";
+                    const bool local_support = origin.starts_with("http://127.0.0.1:") &&
+                        origin.size() > 17 && origin.find_first_not_of("0123456789", 17) == origin.npos;
+                    const auto snapshot = local_support && pending.automatic && replay
+                        ? report::communication_snapshot(folder, pending.game, words, may_prepare)
+                        : fs::path{};
                     auto saved = report::make_stream_report(folder, about, words, replay ? &*replay : nullptr,
-                                                           key, {}, preparing, true, pending.automatic, may_prepare);
+                                                           key, {}, preparing, true, pending.automatic, may_prepare, snapshot);
                     if (!may_prepare() && deferred) deferred();
                     if (!saved.attached) pending.recording="logs";
                     pending.first = saved.first;

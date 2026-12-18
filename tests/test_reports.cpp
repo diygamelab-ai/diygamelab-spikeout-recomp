@@ -55,6 +55,27 @@ TEST_CASE("DIY streaming input length agrees with original complete frame calcul
     std::error_code error;fs::remove_all(dir,error);
 }
 
+TEST_CASE("Communication error snapshot is selected only for a unique same-room native save") {
+    const std::string detail = "the game's Communication error on the screen at frame 720: QA";
+    const std::string game = "0123456789abcdef/1/1";
+    const std::string seen = "[  13.000] spikeout: " + detail + " [room/round/seat " + game + "]\n";
+    const std::string saved = "[  13.200] problem: problem-20261218-130001-comm-error saved (" +
+                              detail + "; 100 KB, locked: Report a problem takes it in)\n";
+    const std::string after = "[  30.000] problem: problem-20261218-130020-comm-error-after saved (" + detail + "; ignored)\n";
+    auto select = [&](const std::string& text) {
+        std::istringstream log(text);
+        return report::communication_snapshot_name(log, game, detail, {});
+    };
+    CHECK_EQ(select(seen + saved + after), std::string("problem-20261218-130001-comm-error.zip.locked"));
+    CHECK(select(seen + after).empty());
+    CHECK(select(saved + seen).empty());
+    CHECK(select(seen + saved + saved).empty());
+    CHECK(select(seen + saved + "problem: problem-20261218-130001-comm-error saved (other error; 100 KB)\n").empty());
+    CHECK(select(seen + saved + "spikeout: " + detail + " [room/round/seat ffffffffffffffff/1/1]\n").empty());
+    CHECK(select(seen + "problem: problem-20261218-130001-comm-error saved (" +
+                 detail + " (no boards' state: a save under way); 100 KB)\n").empty());
+}
+
 TEST_CASE("automatic_report_without_replay_cannot_become_a_successful_logs_only_delivery") {
     namespace fs=std::filesystem;
     const auto folder=fs::temp_directory_path()/support_report::new_id();

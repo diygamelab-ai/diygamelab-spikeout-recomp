@@ -2,11 +2,81 @@
 // DIY private sender packaging; original report helpers remain unchanged.
 #include "player_report.hpp"
 #include "diy_report_stream.hpp"
+#include <map>
 namespace tools::report {
+
+// Use only the original saver's completion line. Match it to exactly one error
+// with the queued match ID in this run's log, never to the latest file on disk.
+inline std::string communication_snapshot_name(std::istream& log, const std::string& game,
+                                                const std::string& detail,
+                                                const std::function<bool()>& idle) {
+    const std::string error = "spikeout: " + detail + " [room/round/seat ";
+    const std::string saved = " saved (" + detail + "; ";
+    constexpr std::string_view prefix = "problem: problem-";
+    constexpr std::string_view kind = "-comm-error";
+    bool same_game = false;
+    std::string candidate;
+    std::map<std::string, unsigned> completed;
+    for (std::string line; (!idle || idle()) && std::getline(log, line);) {
+        std::string_view text = line;
+        if (text.starts_with("["))
+            if (const auto end = text.find("] "); end != text.npos) text.remove_prefix(end + 2);
+        if (text.starts_with(error)) {
+            if (same_game || text.substr(error.size()) != game + "]") return {};
+            same_game = true;
+            continue;
+        }
+        const auto marker = text.find(" saved (");
+        if (!text.starts_with(prefix) || marker == text.npos) continue;
+        const auto stamp = text.substr(prefix.size(), marker - prefix.size());
+        if (!stamp.ends_with(kind) || stamp.size() != 15 + kind.size() || stamp[8] != '-' ||
+            stamp.substr(0, 8).find_first_not_of("0123456789") != stamp.npos ||
+            stamp.substr(9, 6).find_first_not_of("0123456789") != stamp.npos)
+            continue;
+        const auto name = "problem-" + std::string(stamp) + ".zip.locked";
+        ++completed[name];
+        if (!text.substr(marker).starts_with(saved)) continue;
+        if (!same_game || !candidate.empty()) return {};
+        candidate = name;
+    }
+    return same_game && !candidate.empty() && completed[candidate] == 1 && (!idle || idle())
+        ? candidate : std::string{};
+}
+
+inline std::filesystem::path communication_snapshot(const std::string& folder,
+    const std::string& game, const std::string& detail, const std::function<bool()>& idle) {
+    if (game.empty() || detail.empty()) return {};
+    // The original saver can still be flushing when the player leaves immediately.
+    // Wait only on the existing report worker. Its normal game-idle gate also cancels this wait.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const std::string marker = "-comm-error saved (" + detail + "; ";
+    do {
+        if (idle && !idle()) return {};
+        const auto lines = last_lines();
+        if (std::any_of(lines.begin(), lines.end(), [&](const auto& line) { return line.find(marker) != line.npos; }))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } while (std::chrono::steady_clock::now() < until);
+    if (idle && !idle()) return {};
+    std::ifstream log(detail::utf8(folder + detail::log().name));
+    const auto name = communication_snapshot_name(log, game, detail, idle);
+    if (name.empty()) return {};
+    const auto path = detail::utf8(folder + "saves/" + name);
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) ||
+        std::filesystem::file_size(path, error) <= lock::kHead || error) return {};
+    std::array<char, sizeof lock::kMagic> magic{};
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(magic.data(), magic.size()) ||
+        !std::equal(magic.begin(), magic.end(), std::begin(lock::kMagic))) return {};
+    return path;
+}
+
 inline SavedReport make_stream_report(const std::string& folder, const std::string& about, const std::string& words,
                                const ReportReplay* replay, const std::optional<lock::Key>& owner,
                                std::string no_replay = {}, std::filesystem::path zip = {}, bool system_already_collected = false,
-                               bool automatic = false, const std::function<bool()>& idle = {}) {
+                               bool automatic = false, const std::function<bool()>& idle = {},
+                               const std::filesystem::path& snapshot = {}) {
     if (idle && !idle()) return {};
     namespace fs = std::filesystem;
     std::fflush(stdout);
@@ -85,6 +155,8 @@ inline SavedReport make_stream_report(const std::string& folder, const std::stri
                 } else status="Replay files missing or incomplete";
             }
         }
+        if (saved.attached && !snapshot.empty())
+            entries.push_back({"comm-error-snapshot.zip.locked", {}, snapshot});
         files.emplace_back("replay.txt",status+"\n");
         for(auto& [name,text]:files)entries.push_back({std::move(name),std::move(text),{}});
         if(diy_report_stream::zip64(zip,std::move(entries),idle))saved.zip=zip;

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.112
+    VERSION 0.2.113
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -463,7 +463,36 @@ if(SPIKEOUT_FRONTEND)
     endif()
 endif()
 set(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY "" CACHE STRING "Public key for replay attachments in manually saved support ZIPs")
+if(SPIKEOUT_FRONTEND)
+    # Keep the original header on disk. The DIY frontend compiles a copy whose only
+    # difference is the recipient chosen for an existing Communication error snapshot.
+    set(original_problem_report "${CMAKE_CURRENT_SOURCE_DIR}/tools/problem_report.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original_problem_report}")
+    file(READ "${original_problem_report}" diy_problem_report)
+    set(native_recipient "        const auto owner = lock::owner_key();\n        const std::vector<uint8_t> locked")
+    string(FIND "${diy_problem_report}" "${native_recipient}" native_recipient_at)
+    if(native_recipient_at EQUAL -1)
+        message(FATAL_ERROR "Original problem report recipient selection has changed")
+    endif()
+    string(REPLACE "${native_recipient}" [=[
+        const bool communication_snapshot = n.kind == "comm-error" &&
+            std::any_of(n.files.begin(), n.files.end(), [](const auto& file) {
+                return file.first == "comm-error.state" && !file.second.empty();
+            });
+        auto owner = communication_snapshot ? lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY) : lock::owner_key();
+        if (communication_snapshot && !owner) owner = lock::owner_key();
+        const std::vector<uint8_t> locked]=] diy_problem_report "${diy_problem_report}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/diy_problem_report.hpp"
+        CONTENT "${diy_problem_report}")
+    set(original_window "${CMAKE_CURRENT_SOURCE_DIR}/tools/spikeout.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original_window}")
+    file(READ "${original_window}" diy_window)
+    string(REPLACE [=[#include "problem_report.hpp"]=] [=[#include "diy_problem_report.hpp"]=] diy_window "${diy_window}")
+    set(diy_window_source "${CMAKE_CURRENT_BINARY_DIR}/generated/diy_spikeout.cpp")
+    file(GENERATE OUTPUT "${diy_window_source}" CONTENT "${diy_window}")
+endif()
 function(spikeout_window_app target)
+    target_include_directories(${target} PRIVATE tools "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_compile_definitions(${target} PRIVATE SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY="${SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY}")
     target_link_libraries(${target} PRIVATE app_icon Opus::opus)
     # (Windows: a program with no console window of its own; spikeout.cpp prints to the one it was started from)
@@ -722,7 +751,7 @@ if(SPIKEOUT_ROM_DIR)
     # The game in a window (SDL3, see above); with SPIKEOUT_GPU it draws
     # through the GPU.
     if(SPIKEOUT_FRONTEND)
-        add_executable(spikeout tools/spikeout.cpp)
+        add_executable(spikeout "${diy_window_source}")
         target_link_libraries(spikeout PRIVATE game_ram boot_rom m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static minimp3 spikeout_warnings)
         spikeout_window_app(spikeout)
         if(SPIKEOUT_GPU)
@@ -805,7 +834,7 @@ if(SPIKEOUT_LLVM_JIT)
     # The window with the JIT: the game translated behind a "preparing the
     # game" screen on its first start, from the ROM set chosen in the window.
     if(SPIKEOUT_FRONTEND)
-        add_executable(spikeout-jit tools/spikeout.cpp)
+        add_executable(spikeout-jit "${diy_window_source}")
         target_link_libraries(spikeout-jit PRIVATE spikeout_jit m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static minimp3 spikeout_warnings)
         spikeout_window_app(spikeout-jit)
         target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_JIT)
