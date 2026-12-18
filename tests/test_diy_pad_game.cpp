@@ -82,6 +82,24 @@ int main() {
         CHECK_EQ(input.controls2 & m3::games::kSwordControl, 0);
         CHECK_EQ(input.controls & 0x0b, 0); // Beat, Charge, Jump.
     }
+    // Existing overlapping shortcuts must yield to the actual gameplay input, including after reloading old values.
+    for (std::size_t player = 0; player < 2; ++player) {
+        for (int overlap = 0; overlap < 4; ++overlap) {
+            release(); s = tools::Settings{};
+            for (auto& keys : s.keys) keys.fill(0);
+            for (auto& bindings : s.pad_buttons) bindings.fill(0);
+            const int rb = tools::pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+            const auto action = static_cast<std::size_t>(tools::Action::Sword);
+            CHECK(tools::assign_diy_pad(s, {tools::DiyPadKind::Action, player, action}, rb));
+            if (overlap == 0) s.hotkey_pads[static_cast<std::size_t>(tools::Hotkey::Screenshot)] = rb;
+            if (overlap == 1) s.pad_menu_button = rb;
+            if (overlap == 2) { s.voice_button = rb; s.voice_pad_player = static_cast<int>(player); }
+            if (overlap == 3 && player == 0) s.bot_buttons[0] = rb;
+            push(player, rb); read_inputs(shared, 0, s, pads, false, false);
+            CHECK_EQ(shared.screens[player].input().controls2 & m3::games::kSwordControl, 0);
+            CHECK(!tools::pad_shortcut_available(s, pads, SDL_GetGamepadID(pads[player]), rb));
+        }
+    }
     for (auto* pad : pads) {
         const auto id = SDL_GetGamepadID(pad);
         SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);

@@ -61,9 +61,18 @@ int main(int argc, char** argv) {
             release(pad); press(pad, code);
             CHECK(diy_pad_active(s, target, pad, code));
             if (target.kind == DiyPadKind::Bot) {
-                bool was = false;
-                CHECK(diy_bot_press(s, target.index, pad, true, was));
-                CHECK(!diy_bot_press(s, target.index, pad, true, was));
+                DiyBotEvents events;
+                int fired = 0;
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    const auto presses = events.observe(s, pad, event);
+                    dispatch_diy_bot(s, pad, presses, true, [&](std::size_t i) {
+                        CHECK_EQ(i, target.index); ++fired; return true;
+                    });
+                }
+                CHECK_EQ(fired, 1);
+                CHECK(!dispatch_diy_bot(s, pad, {}, true, [&](std::size_t) { ++fired; return true; }));
+                CHECK_EQ(fired, 1);
             }
             release(pad);
             CHECK(!diy_pad_active(s, target, pad, code));

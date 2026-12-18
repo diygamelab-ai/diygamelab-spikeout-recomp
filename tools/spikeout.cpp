@@ -6262,6 +6262,9 @@ int main(int argc, char** argv) {
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
     bool diy_clear_controller = false;
+#ifdef SPIKEOUT_TEAMMATES
+    tools::DiyBotEvents diy_bot_events;
+#endif
     SDL_JoystickID controls_device = 0; // (0: the keyboard)
     SDL_JoystickID menu_button_held_by = 0;
     auto device_pad = [&]() -> SDL_Gamepad* {
@@ -6452,6 +6455,15 @@ int main(int argc, char** argv) {
                  },
                  false,
                  [&, player, a] {
+                     // DIY transactional clear: preserve existing bindings if clearing restores occupied movement.
+                     if (device_pad() && a >= static_cast<std::size_t>(tools::Action::Sword)) {
+                         const tools::DiyPadTarget target{tools::DiyPadKind::Action, player, a};
+                         const auto issue = tools::diy_pad_assignment_issue(settings, target, 0);
+                         if (issue) shared.say("This change would conflict with " + issue.owner + " (" + issue.consequence + ").");
+                         else if (tools::assign_diy_pad(settings, target, 0)) changed();
+                         return;
+                     }
+                     // End DIY transactional clear.
                      if (device_pad()) settings.pad_buttons[player][a] = 0;
                      else settings.keys[player][a] = 0;
                      changed();
@@ -8537,9 +8549,9 @@ int main(int argc, char** argv) {
                         SDL_Gamepad* pad = player_pads()[0];
                         const int code = pad ? tools::diy_pad_event(event, SDL_GetGamepadID(pad)) : 0;
                         if (code) {
-                            const std::string occupied = tools::diy_pad_occupied(settings, {tools::DiyPadKind::Bot, 0, i}, code);
-                            if (!occupied.empty()) {
-                                menu.set_capture_prompt(menu.translate("That control is already used by") + " " + menu.translate(occupied) + ".");
+                            const auto issue = tools::diy_pad_assignment_issue(settings, {tools::DiyPadKind::Bot, 0, i}, code);
+                            if (issue) {
+                                tools::show_diy_pad_issue(menu, issue);
                                 return false;
                             }
                             if (!tools::assign_diy_pad(settings, {tools::DiyPadKind::Bot, 0, i}, code)) return false;
@@ -9081,7 +9093,6 @@ int main(int argc, char** argv) {
     bool test_key_ready = false; // (frame 300 reached once)
     auto test_key_due = std::chrono::steady_clock::time_point{};
 
-    std::array<bool, 9> diy_bot_was_down{};
     uint64_t frames_seen = 0;
     uint64_t loops_run = 0;
     // Tests (SPIKEOUT_SMOOTH_LOG): a pass of the loop that takes over 100 ms, its steps' times printed
@@ -9392,6 +9403,9 @@ int main(int argc, char** argv) {
                 default: break;
                 }
             }
+#ifdef SPIKEOUT_TEAMMATES
+            const auto diy_bot_presses = diy_bot_events.observe(settings, player_pads()[0], e);
+#endif
             if (menu_ready && settings.pad_menu_button &&
                 (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
                 tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) == settings.pad_menu_button) {
@@ -9420,6 +9434,8 @@ int main(int argc, char** argv) {
                     const auto key = std::find(settings.bot_keys.begin(), settings.bot_keys.end(), e.key.scancode);
                     if (key != settings.bot_keys.end() && bots.shortcut(static_cast<std::size_t>(key - settings.bot_keys.begin()))) continue;
                 }
+                if (tools::dispatch_diy_bot(settings, player_pads()[0], diy_bot_presses, true,
+                    [&](std::size_t i) { return bots.shortcut(i); })) continue;
             }
 #endif
             if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
@@ -9748,13 +9764,6 @@ int main(int argc, char** argv) {
                     tools::hex64(voice_session->session_id()), secret, code, seat);
             }
         }
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-        for (std::size_t i = 0; i < settings.bot_buttons.size(); ++i) {
-            const bool enabled = ((netgame && netgame->running && !netgame->spectator) || direct_running) &&
-                !menu.is_open() && !pairing_pending();
-            if (tools::diy_bot_press(settings, i, player_pads()[0], enabled, diy_bot_was_down[i])) bots.shortcut(i);
-        }
-#endif
         bool testing_voice = false;
 #ifdef SPIKEOUT_GPU
         testing_voice = menu_ready && menu.is_open() && menu.top_name() == "Microphone test";
