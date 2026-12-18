@@ -114,6 +114,7 @@
 #include "net/display_name.hpp"
 #include "netplay.hpp"
 #include "host_version_previews.hpp"
+#include "diy_player_removal.hpp"
 #include "direct_link.hpp"
 #include "net/room_access.hpp"
 #include "net/compress.hpp"
@@ -526,6 +527,7 @@ struct Shared {
         return b;
     }
     std::atomic<bool> catching_up{false};
+    tools::DiyPlayerRemoval diy_removal; // DIY kick preparation, serviced by the shown board
     // (and too slow to meet the room yet: watching it, its game shown, the seat kept until this PC keeps up
     // (tools::net_frame::CatchUp::watching; docs/slow-players.md, step 4))
     std::atomic<bool> watching{false};
@@ -2164,6 +2166,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 tools::net_frame::Capture{shared.capture_armed, shared.capture_armed_at, shared.state_pending, shared.whole_until}
                     .frame_end(*shared.netplay, shared.rollback != nullptr, shown, frame, shared.linked.capture_frame,
                                alone ? one_board : nullptr, "spikeout");
+            // DIY kick: keep the existing whole-board hold until SeatNews has
+            // processed the removal. Do not release a hold owned by Capture.
+            if (index == shown)
+                shared.diy_removal.frame(shared.netplay->session(), one_board, alone,
+                    shared.state_pending || shared.capture_armed || shared.linked.capture_frame != 0 || shared.whole_until != 0);
             // F9: every board's state in a file, the same way (gamerun --boards N
             // --parallel --load-state runs on from it).
             if (index == shown && shared.linked.capture_frame == 0 && shared.net_save_request.exchange(false)) {
@@ -7526,16 +7533,22 @@ int main(int argc, char** argv) {
     // Network play: a game offered or joined, as it gathers its players.
     std::function<ui::MenuPage()> make_root; // (the main menu: root_page, below)
     auto confirm_remove = [&](const std::string& name, uint8_t seat, const std::string& player_name,
-                              std::function<bool()> remove) {
+                              std::function<bool()> remove, bool network = false) {
         ui::MenuPage confirm{"Remove player", menu.format("Remove {}P {} from this room?", seat + 1, name), {}};
         confirm.items.push_back({"Cancel", "", {}, {}, [&] { menu.pop(); }});
-        confirm.items.push_back({"Remove from room", "Requires a signed-in Player Account.", {}, {}, [&, seat, name, player_name, remove] {
+        confirm.items.push_back({"Remove from room", "Requires a signed-in Player Account.", {}, {}, [&, seat, name, player_name, remove, network] {
             if (!require_player_sign_in()) return;
+            const bool preparing = network && netgame && netgame->running;
             if (remove()) {
+                if (preparing) {
+                    shared.say("Preparing the cabinet before removing " + name, 5);
+                    std::printf("diy removal: preparing seat %u before removing its player\n", unsigned(seat + 1));
+                } else {
 #if defined(SPIKEOUT_TEAMMATES)
-                bots.remove(seat, player_name, netgame && netgame->running && !direct_room);
+                    bots.remove(seat, player_name, netgame && netgame->running && !direct_room);
 #endif
-                shared.say(name + " removed from the room", 3);
+                    shared.say(name + " removed from the room", 3);
+                }
             } else {
                 shared.say("Player could not be removed. Check the room list.", 3);
             }
@@ -7559,9 +7572,12 @@ int main(int argc, char** argv) {
                 const auto name = seats[s].display_name.empty() ? tools::clean_name(player.name) : seats[s].display_name;
                 p.items.push_back({std::to_string(s + 1) + "P  " + name, "", {}, {},
                     [&, room, s, name, player] {
-                        confirm_remove(name, s, player.name, [&, room, s, id = player.player] {
-                            return netgame && netgame->session().session_id() == room && netgame->session().remove_player(s, id);
-                        });
+                        confirm_remove(name, s, player.name, [&, room, s, name, player] {
+                            if (!netgame || netgame->session().session_id() != room) return false;
+                            if (netgame->running)
+                                return shared.diy_removal.request({room, s, player.player, name, player.name});
+                            return netgame->session().remove_player(s, player.player);
+                        }, true);
                     }});
             }
         }
@@ -10490,6 +10506,22 @@ int main(int argc, char** argv) {
             }
         }
         lap("reports, updates, rooms, watchdog, delay");
+        // DIY kick completion: stop a Bot only after its cabinet was prepared
+        // and the original drop agreement completed on the game's thread.
+        if (!netgame || !netgame->running) shared.diy_removal.room_ended();
+        if (auto result = shared.diy_removal.take_result()) {
+            std::printf("diy removal: seat %u: %s\n", unsigned(result->request.seat + 1),
+                        result->removed ? "removed after cabinet preparation" : result->reason.c_str());
+            if (result->removed) {
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+                if (netgame && netgame->session().session_id() == result->request.room)
+                    bots.remove(result->request.seat, result->request.player_name, true);
+#endif
+                shared.say(result->request.name + " removed from the room", 3);
+            } else {
+                shared.say(result->reason, 5);
+            }
+        }
         if (netgame) {
             if (netgame->host && netgame->internet && netgame->ready) { // (a game in progress too: players join it)
                 tools::lobby_pump(netgame->lobby, netgame->session());
