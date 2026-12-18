@@ -505,6 +505,8 @@ struct Shared {
     };
     // Guard the preference and report queue with recordings_lock.
     bool allow_automatic_support = false;
+    std::shared_ptr<std::atomic<bool>> automatic_idle = std::make_shared<std::atomic<bool>>(true);
+    std::atomic<bool> solo_in_play{false};
     std::deque<CommunicationReport> communication_reports;
     std::string support_match; // guarded by recordings_lock
     std::unique_ptr<tools::training::NetworkCopies> network_copies;
@@ -2499,6 +2501,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const auto mode = bus.read8(0x10400A);
             const auto frame = timing.frames();
             const bool start = !(bus.inputs.bank0 & 0x10);
+            if (mode == 3 && !start) shared.solo_in_play = false;
+            else if (mode == 7 || start) {
+                shared.solo_in_play = true;
+                *shared.automatic_idle = false;
+            }
             if (solo_training.open()) {
                 solo_inputs[0] = {bus.inputs.bank0, bus.inputs.bank1, bus.inputs.controls, bus.inputs.controls2};
                 if (frame % tools::net_record::kHashEvery == 0)
@@ -3375,6 +3382,8 @@ struct NetGame : RoomVoice {
     std::thread worker;
     std::atomic<bool> mikhail{false}, christmas{false};
     bool host = false, internet = false, running = false;
+    uint8_t initial_training_host = 0xff;
+    bool training_host_changed = false;
     bool from_public_list = false;
     bool spectator = false; // (watching it: Session::watch)
     std::size_t listed_taken = 1; // (the host, on the internet: the players the lobby last heard of)
@@ -4141,12 +4150,14 @@ int main(int argc, char** argv) {
 
     Shared shared;
     shared.allow_automatic_support = settings.send_reports >= 1;
+    const auto automatic_idle = [idle = shared.automatic_idle] { return idle->load(); };
     shared.training = std::make_unique<tools::training::Queue>(
         tools::report::detail::utf8(data_folder + "training-replays/"),
         tools::lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY), settings.train_bots != 0 && (!test_run || training_test),
-        [&voice_account] { return voice_account.has_valid_session() ? voice_account.access_token() : std::string{}; });
+        [&voice_account] { return voice_account.access_token(); },
+        settings.single_train_bots != 0 && (!test_run || training_test), automatic_idle, true);
     shared.network_copies = std::make_unique<tools::training::NetworkCopies>(
-        tools::report::detail::utf8(data_folder + "training-replays/network-copies"));
+        tools::report::detail::utf8(data_folder + "training-replays/network-copies"), automatic_idle, true);
     if (!last_crash.empty()) shared.say("THE LAST RUN CRASHED: ESC > GAME > REPORT A PROBLEM", 12);
     // (the problem saver and the watchdog, from the start on: their counts from here; none once `shared` is gone)
     report_shared = &shared;
@@ -4753,7 +4764,10 @@ int main(int argc, char** argv) {
         std::printf("spikeout: SPIKEOUT_TEST_NET_STATE: a hosted game starts from %s (%zu KB)\n", test_net_state,
                     test_state_file.size() / 1024);
     }
-    tools::DamageJournal damage_journal(damage_folder);
+    tools::DamageJournal damage_journal(damage_folder, automatic_idle, [&voice_account] {
+        const auto account = voice_account.sign_in();
+        return std::pair{account.name, account.token};
+    });
     tools::PlayerSocial player_social(voice_account);
     struct WaitingDamageIdentity {
         tools::FriendlyFireHit hit;
@@ -4772,12 +4786,13 @@ int main(int argc, char** argv) {
             std::chrono::system_clock::now().time_since_epoch()).count());
     };
     const auto finish_damage_match = [&] {
-        if (!timed_damage_room) return;
+        if (!timed_damage_room) { damage_journal.publish_match(); return; }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - damage_clock).count();
         const auto ended = damage_started_at ? damage_started_at + elapsed : wall_ms();
         for (const auto& record : timed_damage_records)
-            damage_journal.append_match(record, timed_damage_room, {damage_started_at, ended});
+            damage_journal.append_match(record, timed_damage_room, {damage_started_at, ended}, true);
+        damage_journal.publish_match();
         timed_damage_room = 0;
         timed_damage_records.clear();
     };
@@ -4820,7 +4835,7 @@ int main(int argc, char** argv) {
                 damage_record = tools::damage_upload_id();
                 if (!damage_record.empty() && hit.room == timed_damage_room) {
                     timed_damage_records.push_back(damage_record);
-                    if (damage_started_at) damage_journal.append_match(damage_record, hit.room, {damage_started_at, 0});
+                    if (damage_started_at) damage_journal.append_match(damage_record, hit.room, {damage_started_at, 0}, true);
                 }
             }
             auto row = damage_base_row(hit);
@@ -4838,12 +4853,12 @@ int main(int argc, char** argv) {
             row.set("ko", hit.ko);
             if (hit.dealt) {
                 // The recipient's client owns the upload for this hit.
-                damage_journal.append(damage_record, row, tools::DamageJournal::Destination::csv);
+                damage_journal.append(damage_record, row, tools::DamageJournal::Destination::csv, true);
                 continue;
             }
             const auto receipt = receipt_for(hit);
             if (!receipt.empty()) row.set("receipt", receipt);
-            damage_journal.append(damage_record, row);
+            damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
             if (receipt.empty() && hit.from.player && hit.to.player && damage_pending_identity.size() < 256)
                 damage_pending_identity.push_back({std::move(hit), now + std::chrono::seconds(60)});
         }
@@ -4862,7 +4877,7 @@ int main(int argc, char** argv) {
             auto row = damage_base_row(hit);
             row.set("type", "receipt");
             row.set("receipt", receipt);
-            damage_journal.append(damage_record, row);
+            damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
             return true;
         });
     };
@@ -5201,6 +5216,7 @@ int main(int argc, char** argv) {
         netgame->mikhail = rules.mikhail;
         netgame->christmas = rules.christmas;
         netgame->session().set_display_name(active_display_name());
+        *shared.automatic_idle = false;
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
         {
@@ -5437,6 +5453,8 @@ int main(int argc, char** argv) {
     std::function<void()> set_up_display; // (the 3D renderer for what the window shows: below, with the GPU)
     // The game started (ours or the host's): this window runs all its boards.
     auto net_begin = [&](const net::StartInfo& start) {
+        *shared.automatic_idle = false;
+        netgame->initial_training_host = netgame->session().host_seat();
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
         const int bots_closed = bots.start(start.names);
         if (bots_closed > 0) {
@@ -5640,6 +5658,49 @@ int main(int argc, char** argv) {
                                                                         ",\"host\":" + (netgame->host ? "true" : "false")),
                                     "history");
     };
+    // Use the existing room metadata before leaving; recording paths are queued only after the original close.
+    const auto completed_training_source = [&]() -> std::optional<tools::training::NetworkSource> {
+        if (!netgame || !netgame->running || shared.spectating || !settings.train_bots || (test_run && !training_test))
+            return std::nullopt;
+        auto& session = netgame->session();
+        tools::training::NetworkSource source;
+        source.room = tools::hex64(session.session_id());
+        source.migration = netgame->training_host_changed;
+        source.seat = static_cast<uint8_t>(shared.local);
+        source.host = session.host_seat();
+        const auto seats = session.seats();
+        if (source.seat < seats.size()) source.name = seats[source.seat].name;
+        if (source.host < seats.size()) {
+            source.host_player = session.damage_players()[source.host].player;
+            source.host_name = seats[source.host].name;
+            if (session.hosting() || !seats[source.host].diy_version.empty()) source.source = tools::training::HostSource::diy;
+            else {
+                // Use an actual room announcement, not a timeout waiting for DIY metadata.
+                // Both supported released DIY builds advertise their edition in this same UI data.
+                const auto address = session.host_address();
+                const auto announcements = discovery ? discovery->poll() : nearby_games;
+                const auto beacon = std::find_if(announcements.begin(), announcements.end(), [&](const net::GameInfo& room) {
+                    return room.session == session.session_id() && room.host_seat == source.host && room.host.same_place(address);
+                });
+                if (beacon != announcements.end()) source.source = beacon->diy_version.empty()
+                    ? tools::training::HostSource::original : tools::training::HostSource::diy;
+            }
+        }
+        source.selected = true;
+        source.mikhail = netgame->mikhail;
+#ifdef SPIKEOUT_TEST_COURSE
+        source.christmas = shared.test_course;
+#endif
+        source.migration |= source.host != netgame->initial_training_host;
+        return source;
+    };
+    const auto queue_training = [&](const std::vector<std::string>& recordings,
+                                    const std::optional<tools::training::NetworkSource>& source) {
+        if (!source) return;
+        for (const auto& path : recordings)
+            shared.network_copies->observe(tools::net_record::u8path(path), *source);
+    };
+    bool retry_automatic_reports = true;
     auto net_leave = [&](const char* why = "left") {
         if (!netgame) return;
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
@@ -5651,6 +5712,7 @@ int main(int argc, char** argv) {
         if (netgame->running && net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
             keep_game_reports();
         if (!netgame->session().removed_by_host()) parting();
+        const auto training_source = completed_training_source();
         const bool hosted = netgame->session().hosting();
         netgame->session().leave();
         // (ours: off this computer's own list at once, as the others' (kClosed). With players still in it the game goes on
@@ -5685,10 +5747,12 @@ int main(int argc, char** argv) {
                 recordings = std::exchange(shared.game_recordings, {});
                 shared.support_match.clear();
             }
+            queue_training(recordings, training_source);
             if (net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
                 for (const std::string& r : recordings) tools::problems::keep_inputs(report_folder, r);
         }
         net_game_on = false;
+        retry_automatic_reports = true;
         send_reports(); // (the game over: its numbers, inputs and any problem bundle sent, if the player said yes)
     };
 #ifdef SPIKEOUT_GPU
@@ -6799,14 +6863,25 @@ int main(int argc, char** argv) {
     tools::support_report::Sender automatic_support;
     const bool automatic_support_available = net::report::support_available() &&
         (!test_run || std::getenv("SPIKEOUT_TEST_SUPPORT_URL"));
+    struct DeferredReports {
+        std::mutex lock;
+        std::deque<Shared::CommunicationReport> pending;
+    };
+    const auto deferred_reports = std::make_shared<DeferredReports>();
     auto send_communication_report = [&](tools::support_report::Sender& sender) {
         if (!automatic_support_available || settings.send_reports < 1 || sender.status->busy) return false;
         Shared::CommunicationReport report;
         {
             std::lock_guard guard(shared.recordings_lock);
-            if (shared.communication_reports.empty()) return false;
-            report = std::move(shared.communication_reports.front());
-            shared.communication_reports.pop_front();
+            std::lock_guard deferred_lock(deferred_reports->lock);
+            if (!deferred_reports->pending.empty()) {
+                report = std::move(deferred_reports->pending.front());
+                deferred_reports->pending.pop_front();
+            } else {
+                if (shared.communication_reports.empty()) return false;
+                report = std::move(shared.communication_reports.front());
+                shared.communication_reports.pop_front();
+            }
         }
         const std::string match = tools::support_report::new_id();
         if (match.empty()) return false;
@@ -6814,14 +6889,17 @@ int main(int argc, char** argv) {
         delivery.automatic = delivery.final = true;
         delivery.game = report.game;
         delivery.recording = report.replay ? report.replay->inputs.stem().string() : "logs";
-        sender.send(report_folder, match, std::move(report.replay), std::move(delivery), report_replay_key,
+        sender.send(report_folder, match, report.replay, std::move(delivery), report_replay_key,
                     report_about() + tools::report::system_lines() + tools::report::controllers_now() +
                         "\nNetwork Play room/round/seat " + report.game + "\n",
-                    std::move(report.detail), net::kVersion);
+                    report.detail, net::kVersion, automatic_idle, [deferred_reports, report] {
+                        std::lock_guard lock(deferred_reports->lock);
+                        deferred_reports->pending.push_back(report);
+                    });
         return true;
     };
-    std::map<std::string, std::chrono::steady_clock::time_point> automatic_retry;
-    auto retry_communication_report = [&](std::chrono::steady_clock::time_point now) {
+    std::deque<std::string> automatic_retries;
+    auto collect_communication_retries = [&] {
         using namespace tools::support_report;
         if (!automatic_support_available || settings.send_reports < 1 || automatic_support.status->busy || support.status->busy)
             return;
@@ -6831,11 +6909,15 @@ int main(int argc, char** argv) {
             const auto match = it->path().filename().string();
             if (!valid_id(match)) continue;
             const auto pending = read(it->path() / "pending");
-            if (!pending.automatic || now < automatic_retry[match]) continue;
-            automatic_retry[match] = now + std::chrono::minutes(1);
-            automatic_support.send(report_folder, match, std::nullopt, {}, {}, {}, {}, net::kVersion);
-            break;
+            if (pending.automatic && std::find(automatic_retries.begin(), automatic_retries.end(), match) == automatic_retries.end())
+                automatic_retries.push_back(match);
         }
+    };
+    auto retry_communication_report = [&] {
+        if (!automatic_support_available || settings.send_reports < 1 || automatic_retries.empty()) return;
+        const auto match = std::move(automatic_retries.front());
+        automatic_retries.pop_front();
+        automatic_support.send(report_folder, match, std::nullopt, {}, {}, {}, {}, net::kVersion, automatic_idle);
     };
     bool support_refresh_needed = false;
     const auto support_send = [&](const std::string& match, std::optional<tools::report::ReportReplay> replay,
@@ -8467,13 +8549,20 @@ int main(int argc, char** argv) {
                     });
                 }, false, [&, i] { settings.bot_keys[i] = settings.bot_buttons[i] = 0; changed(); }});
         }
-        p.items.push_back({"Train Bots", "Uses gameplay data to train bots.",
+        p.items.push_back({"train Bots", "Uses completed Network Play recordings to train bots.",
             [&] { return on_off(settings.train_bots); }, {}, [&] {
                 settings.train_bots = !settings.train_bots;
                 shared.training->set_enabled(settings.train_bots != 0 && (!test_run || training_test));
                 shared.network_copies->set_enabled(settings.train_bots != 0 && (!test_run || training_test));
                 changed();
                 if (!test_run) tools::save_settings(settings_path, settings);
+            }});
+        p.items.push_back({"Single train Bots", "Uses single-player gameplay data to train bots.",
+            [&] { return on_off(settings.single_train_bots); }, {}, [&] {
+                settings.single_train_bots = !settings.single_train_bots;
+                shared.training->set_single_enabled(settings.single_train_bots != 0 && (!test_run || training_test));
+                if (!test_run) tools::save_settings(settings_path, settings);
+                menu.refresh();
             }});
         p.items.push_back({"Network training uploads", "Previous launch only. Held copies wait for host information; failed uploads remain pending.",
                            [&] { const auto counts = shared.training->network_counts(); return menu.format("Pending {} / Held {} / Sent {}", counts[0], counts[1], counts[2]); }, {}, {}, true});
@@ -9982,11 +10071,10 @@ int main(int argc, char** argv) {
         // lobby told of players joining; the menu's lobby page kept up to
         // date; the controls let go while the menu is open (the game goes on).
         static auto net_refreshed = now;
-        if (!support.status->busy) send_communication_report(automatic_support);
-        static auto next_automatic_retry = now + std::chrono::seconds(5);
-        if (now >= next_automatic_retry) {
-            retry_communication_report(now);
-            next_automatic_retry = now + std::chrono::seconds(5);
+        *shared.automatic_idle = !net_game_on && !direct_running && !shared.solo_in_play;
+        if (automatic_idle() && !support.status->busy && !automatic_support.status->busy) {
+            if (std::exchange(retry_automatic_reports, false)) collect_communication_retries();
+            if (!send_communication_report(automatic_support)) retry_communication_report();
         }
 #ifdef SPIKEOUT_GPU
         static std::optional<std::chrono::steady_clock::time_point> report_sent_until;
@@ -10191,6 +10279,7 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_TEAMMATES
                 bots.start(arcade_seat_names(v));
 #endif
+                *shared.automatic_idle = false;
                 direct_running = true;
                 std::printf("spikeout: direct: the game starts, seat %u of %u\n", v.my_seat + 1, v.seats);
                 reset_game([&] {
@@ -10223,42 +10312,6 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        static auto training_copied = now;
-        if (netgame && netgame->running && !shared.spectating && now - training_copied >= std::chrono::seconds(1)) {
-            training_copied = now;
-            auto& session = netgame->session();
-            tools::training::NetworkSource source;
-            source.room = tools::hex64(session.session_id());
-            source.seat = static_cast<uint8_t>(shared.local);
-            source.host = session.host_seat();
-            const auto seats = session.seats();
-            if (source.seat < seats.size()) source.name = seats[source.seat].name;
-            if (source.host < seats.size()) {
-                source.host_player = session.damage_players()[source.host].player;
-                source.host_name = seats[source.host].name;
-                if (session.hosting() || !seats[source.host].diy_version.empty()) source.source = tools::training::HostSource::diy;
-                else {
-                    // Use an actual room announcement, not a timeout waiting for DIY metadata.
-                    // Both supported released DIY builds advertise their edition in this same UI data.
-                    const auto address = session.host_address();
-                    const auto announcements = discovery ? discovery->poll() : nearby_games;
-                    const auto beacon = std::find_if(announcements.begin(), announcements.end(), [&](const net::GameInfo& room) {
-                        return room.session == session.session_id() && room.host_seat == source.host && room.host.same_place(address);
-                    });
-                    if (beacon != announcements.end()) source.source = beacon->diy_version.empty()
-                        ? tools::training::HostSource::original : tools::training::HostSource::diy;
-                }
-            }
-            source.selected = settings.train_bots != 0 && (!test_run || training_test);
-            source.mikhail = netgame->mikhail;
-#ifdef SPIKEOUT_TEST_COURSE
-            source.christmas = shared.test_course;
-#endif
-            std::lock_guard guard(shared.recordings_lock);
-            for (const auto& path : shared.game_recordings)
-                shared.network_copies->observe(tools::net_record::u8path(path), source);
-        }
-
         // The rooms and games on this network, read all the time (a beacon counts as heard when it is read); one come or
         // gone: its list made again now, not at its next turn.
         static auto direct_refreshed = now;
@@ -10648,12 +10701,15 @@ int main(int argc, char** argv) {
                     // ("HOST DON · ROOM ABCD": who hosts now (host migration: not the game's own name then), YOU if
                     // this machine; a game on the LAN has no room code)
                     const uint8_t host = netgame->session().host_seat();
+
                     const std::string host_name = netgame->session().hosting() ? std::string("YOU")
                                                   : host < seats.size() && !seats[host].name.empty() ? tools::clean_name(seats[host].name)
                                                   : tools::clean_name(netgame->session().game_name());
                     net_header = "HOST " + host_name + (code.empty() ? std::string(" \xC2\xB7 LAN") : " \xC2\xB7 ROOM " + code);
                     if (shared.spectating) net_header = "WATCHING \xC2\xB7 " + net_header;
                 }
+                if (netgame->running)
+                    netgame->training_host_changed |= netgame->session().host_seat() != netgame->initial_training_host;
                 const bool hosting = netgame->session().hosting();
                 // (a joiner too slow to meet the room, watching it, its seat kept: told on screen to the host and the
                 // room as it starts and as it takes the seat, and to that player itself (the owner's rule, 2026-11-23;
@@ -11420,9 +11476,17 @@ int main(int argc, char** argv) {
     if (netgame && netgame->running) tools::history::History::get().game_ended("closed the game");
     if (keep_reports) keep_game_reports();
     shared.live.stop();
+    const auto closing_training = completed_training_source();
     if (netgame) parting(), netgame->session().leave();
     stop_games();
     shared.net_rec.close();
+    if (closing_training) {
+        net::events::record_to("");
+        queue_training(shared.game_recordings, closing_training);
+    }
+    *shared.automatic_idle = true;
+    shared.network_copies->finish();
+    shared.training->finish();
     automatic_support.wait_until_prepared();
     for (;;) {
         tools::support_report::Sender closing_report;

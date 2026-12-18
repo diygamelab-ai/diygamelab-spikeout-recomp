@@ -110,7 +110,7 @@ private:
   }
   void run(std::stop_token stop) {
     using Clock = std::chrono::steady_clock;
-    auto refresh = Clock::time_point{}, resolve_at = Clock::time_point{},
+    auto resolve_at = Clock::time_point{},
          mint_at = Clock::time_point{};
     while (!stop.stop_requested()) {
       const auto token = account_.access_token();
@@ -126,7 +126,6 @@ private:
         damage_history_ = {};
         damage_history_error_.clear();
         error_.clear();
-        refresh = {};
         mint_ = resolve_ = true;
         changed = true;
       }
@@ -145,9 +144,6 @@ private:
         commands_.pop_front();
       } else if (!token.empty() && std::exchange(history_wanted_, false)) {
         action = "friendly-fire-history";
-      } else if (!token.empty() && now >= refresh) {
-        action = "state";
-        refresh = now + std::chrono::minutes(5);
       } else if (!token.empty() && session && seat >= 0 && seat < 4 &&
                  (mint_ || now >= mint_at)) {
         action = "ticket";

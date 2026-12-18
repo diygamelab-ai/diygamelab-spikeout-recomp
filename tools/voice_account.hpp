@@ -37,9 +37,8 @@ public:
         return "other";
 #endif
     }
-    VoiceAccount(std::filesystem::path file, std::string version,
-                 std::chrono::milliseconds interval = std::chrono::seconds(300))
-        : file_(std::move(file)), version_(std::move(version)), interval_(interval) {
+    VoiceAccount(std::filesystem::path file, std::string version)
+        : file_(std::move(file)), version_(std::move(version)) {
         std::array<uint8_t, 24> random{};
         if (!net::random_bytes(random.data(), random.size())) { status_ = "Secure random unavailable"; return; }
         for (auto byte : random) { launch_ += "0123456789abcdef"[byte >> 4]; launch_ += "0123456789abcdef"[byte & 15]; }
@@ -69,7 +68,7 @@ public:
     std::string access_token() const { std::lock_guard guard(lock_); return token_; }
     bool has_valid_session() const {
         std::lock_guard guard(lock_);
-        return !token_.empty() && !session_rejected_;
+        return !token_.empty();
     }
     struct SignIn { std::string name, token; bool ready; };
     SignIn sign_in() const { std::lock_guard guard(lock_); return {username_, token_, initial_ready_}; }
@@ -112,9 +111,7 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     std::filesystem::path file_;
-    bool session_rejected_ = false;
     std::string version_, launch_;
-    std::chrono::milliseconds interval_;
     mutable std::mutex lock_;
     std::condition_variable_any wake_;
     bool initial_ready_ = false, retry_restore_ = false;
@@ -168,13 +165,13 @@ private:
     void run(std::stop_token stop) {
         { std::lock_guard guard(lock_); load(); initial_ready_ = true; busy = !device_.empty(); signing_out = logout_command_; changed = true; }
         const auto never = Clock::time_point::max();
-        auto next_presence = Clock::now(), next_login = Clock::now(), next_voice = never;
+        auto next_login = Clock::now(), next_voice = never;
         while (!stop.stop_requested()) {
             std::string name, password, device, token, room, grant;
             bool logout = false, reset = false, room_changed = false;
             {
                 std::unique_lock guard(lock_);
-                const auto due = std::min({next_presence,next_login,next_voice});
+                const auto due = std::min(next_login,next_voice);
                 wake_.wait_until(guard, stop, due, [&] { return logout_command_ || reset_command_ || !name_command_.empty() || room_changed_; });
                 if (std::exchange(retry_restore_, false)) next_login = Clock::now();
                 if (stop.stop_requested()) break;
@@ -191,7 +188,7 @@ private:
                 }else{
                     std::unique_lock guard(lock_);wake_.wait_for(guard,stop,std::chrono::seconds(15),[]{return false;});
                 }
-                next_login=Clock::now();next_presence=Clock::now()+interval_;next_voice=never;continue;
+                next_login=Clock::now();next_voice=never;continue;
             }
             const bool manual=!name.empty();
             if(manual || (token.empty()&&!device.empty()&&Clock::now()>=next_login)){
@@ -202,9 +199,9 @@ private:
                 if(result.ok()){
                     if(manual)device=result.device_token;
                     const bool saved=save(result.username,device);
-                    std::lock_guard guard(lock_);device_=device;token_=result.token;session_rejected_=false;username_=result.username;
+                    std::lock_guard guard(lock_);device_=device;token_=result.token;username_=result.username;
                     status_=saved?"":"Login could not be saved";busy=false;changed=true;
-                    next_login=never;next_presence=Clock::now()+interval_;next_voice=room_.empty()?never:Clock::now();
+                    next_login=never;next_voice=room_.empty()?never:Clock::now();
                 }else{
                     std::lock_guard guard(lock_);
                     if(!manual&&(result.http_status==401||result.http_status==403)){device_.clear();username_.clear();save("","");}
@@ -213,7 +210,7 @@ private:
                 continue;
             }
             if(token.empty()){
-                next_presence=never;next_voice=never;
+                next_voice=never;
                 if(device.empty())next_login=never;
                 continue;
             }
@@ -227,15 +224,6 @@ private:
                 }
             }
             if(room_changed)next_voice=room.empty()?never:Clock::now();
-            if(Clock::now()>=next_presence){
-                // Telemetry failure must never change login, microphone, lease or credential state.
-                const auto result = net::voice_service::presence(token);
-                if (result.ok() || result.http_status == 401) {
-                    std::lock_guard guard(lock_);
-                    if (token_ == token) session_rejected_ = result.http_status == 401;
-                }
-                next_presence=Clock::now()+interval_;
-            }
             if(!room.empty()&&Clock::now()>=next_voice){
                 net::voice_service::Result result;
                 if(grant.empty() || !room_changed){

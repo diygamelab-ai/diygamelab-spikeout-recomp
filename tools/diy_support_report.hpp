@@ -6,7 +6,8 @@ namespace tools::report {
 inline SavedReport make_stream_report(const std::string& folder, const std::string& about, const std::string& words,
                                const ReportReplay* replay, const std::optional<lock::Key>& owner,
                                std::string no_replay = {}, std::filesystem::path zip = {}, bool system_already_collected = false,
-                               bool automatic = false) {
+                               bool automatic = false, const std::function<bool()>& idle = {}) {
+    if (idle && !idle()) return {};
     namespace fs = std::filesystem;
     std::fflush(stdout);
     std::vector<std::pair<std::string, std::string>> files;
@@ -60,6 +61,7 @@ inline SavedReport make_stream_report(const std::string& folder, const std::stri
     struct Cleanup { fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(path,ec);} } cleanup{work};
     std::vector<diy_report_stream::Entry> entries;
     try {
+        diy_report_stream::require(!idle || idle());
         fs::create_directories(work);fs::permissions(work,fs::perms::owner_all,fs::perm_options::replace);
         if(replay) {
             status="Replay could not be attached";
@@ -67,12 +69,12 @@ inline SavedReport make_stream_report(const std::string& folder, const std::stri
             else {
                 auto state=replay->inputs;state.replace_extension(".state");
                 const auto range=diy_report_stream::input_range(replay->inputs);
-                const auto unpacked=diy_report_stream::state_bytes(state);
+                const auto unpacked=diy_report_stream::state_bytes(state, idle);
                 const bool paired=range.bytes && delivery::network_frame(unpacked,range.boards)==std::optional<uint64_t>(range.first);
                 if(paired) {
                     auto add=[&](const fs::path& source,uint64_t count) {
                         const auto name=source.filename().string()+".locked";const auto target=work/name;
-                        diy_report_stream::crypt_file(source,target,*owner,count);
+                        diy_report_stream::crypt_file(source,target,*owner,count,idle);
                         entries.push_back({name,{},target});
                     };
                     add(replay->inputs,range.bytes);add(state,fs::file_size(state));
@@ -85,7 +87,7 @@ inline SavedReport make_stream_report(const std::string& folder, const std::stri
         }
         files.emplace_back("replay.txt",status+"\n");
         for(auto& [name,text]:files)entries.push_back({std::move(name),std::move(text),{}});
-        if(diy_report_stream::zip64(zip,std::move(entries)))saved.zip=zip;
+        if(diy_report_stream::zip64(zip,std::move(entries),idle))saved.zip=zip;
     } catch(const std::exception&) {saved.attached=false;status="Replay files missing, incomplete, or could not be encrypted";}
 
     saved.replay_status = std::move(status);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "friendly_fire.hpp"
 #include "delivery_files.hpp"
 #include "net/json.hpp"
@@ -74,8 +76,9 @@ private:
 
 class DamageJournal {
 public:
-    explicit DamageJournal(std::filesystem::path folder)
-        : folder_(std::move(folder)), worker_([this](std::stop_token stop) { write_rows(stop); }) {}
+    explicit DamageJournal(std::filesystem::path folder, std::function<bool()> idle = {},
+                           std::function<std::pair<std::string, std::string>()> session = {})
+        : folder_(std::move(folder)), idle_(std::move(idle)), session_(std::move(session)), worker_([this](std::stop_token stop) { write_rows(stop); }) {}
     ~DamageJournal() {
         worker_.request_stop();
         cv_.notify_all();
@@ -112,20 +115,31 @@ public:
         return result;
     }
 
-    void append_match(const std::string& id, uint64_t room, MatchTime times) {
+    void append_match(const std::string& id, uint64_t room, MatchTime times, bool stage = false) {
         auto row = net::Json::object();
         row.set("room", damage_room_hex(room));
         if (times.started) row.set("startedAt", static_cast<double>(times.started));
         if (times.ended) row.set("endedAt", static_cast<double>(times.ended));
-        append(id, row, Destination::match);
+        append(id, row, Destination::match, stage);
     }
 
-    void append(std::string id, const net::Json& row, Destination destination = Destination::pending_and_csv) {
+    void append(std::string id, const net::Json& row, Destination destination = Destination::pending_and_csv, bool stage = false) {
         if (id.empty()) return;
         {
             std::lock_guard guard(lock_);
             auto saved=row; saved.set("deliveryVersion",2);
-            queue_.push_back({std::move(id),saved.dump(),destination});
+            (stage ? staged_ : queue_).push_back({std::move(id),saved.dump(),destination});
+        }
+        cv_.notify_one();
+    }
+
+    void publish_match() {
+        {
+            std::lock_guard guard(lock_);
+            while (!staged_.empty()) {
+                queue_.push_back(std::move(staged_.front()));
+                staged_.pop_front();
+            }
         }
         cv_.notify_one();
     }
@@ -226,8 +240,8 @@ public:
         return result;
     }
 
-    static std::string sync(const Pending& entry, const std::string& token) {
-        const auto result = net::voice_service::player_request("friendly-fire-sync", entry.body.dump(), token);
+    static std::string sync(const Pending& entry, const std::string& token, const std::function<bool()>& idle = {}) {
+        const auto result = net::voice_service::player_request("friendly-fire-sync", entry.body.dump(), token, idle);
         if (!result.ok()) return result.error;
         const auto reply = net::Json::parse(result.social_json);
         if (!reply || !(*reply)["ok"].as_bool() ||
@@ -303,17 +317,29 @@ private:
 
     void write_rows(std::stop_token stop) {
         std::map<std::string, std::unique_ptr<DamageFileLock>> locks;
+        bool sync_due = false;
         for (;;) {
             std::deque<QueuedRow> batch;
             {
                 std::unique_lock guard(lock_);
-                cv_.wait(guard, stop, [&] { return !queue_.empty(); });
+                cv_.wait_for(guard, stop, std::chrono::milliseconds(250), [&] {
+                    return (!idle_ || idle_()) && (!queue_.empty() || sync_due);
+                });
+                if (idle_ && !idle_() && !stop.stop_requested()) continue;
                 batch.swap(queue_);
             }
-            if (batch.empty()) return;
+            if (batch.empty() && stop.stop_requested()) return;
+            if (batch.empty() && !sync_due) continue;
             std::error_code ec;
             std::filesystem::create_directories(folder_, ec);
-            for (const auto& [id, row, destination] : batch) {
+            while (!batch.empty()) {
+                if (idle_ && !idle_() && !stop.stop_requested()) {
+                    std::lock_guard guard(lock_);
+                    queue_.insert(queue_.begin(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+                    break;
+                }
+                auto [id, row, destination] = std::move(batch.front());
+                batch.pop_front();
                 auto& lock = locks[id];
                 if (!lock) lock = std::make_unique<DamageFileLock>(folder_ / (id + ".lock"));
                 if (!*lock) {
@@ -330,15 +356,37 @@ private:
                 out << row << '\n';
                 out.close();
                 if (!out) std::fprintf(stderr, "spikeout: unable to append friendly fire record\n");
-                else append_csv(id, row);
+                else {
+                    append_csv(id, row);
+                    sync_due |= bool(session_) && destination == Destination::pending_and_csv;
+                }
+            }
+            if (session_) locks.clear();
+            if (sync_due && !stop.stop_requested() && (!idle_ || idle_())) {
+                sync_due = false;
+                const auto [name, token] = session_();
+                if (name.empty() || token.empty()) continue;
+                for (auto& job : pending(folder_, name)) {
+                    if ((idle_ && !idle_()) || stop.stop_requested()) {
+                        sync_due = true;
+                        break;
+                    }
+                    if (session_().second != token) break;
+                    if (!sync(job, token, idle_).empty()) {
+                        sync_due = idle_ && !idle_();
+                        break;
+                    }
+                }
             }
         }
     }
 
     std::filesystem::path folder_;
+    std::function<bool()> idle_;
+    std::function<std::pair<std::string, std::string>()> session_;
     std::mutex lock_;
     std::condition_variable_any cv_;
-    std::deque<QueuedRow> queue_;
+    std::deque<QueuedRow> queue_, staged_;
     std::jthread worker_;
 };
 

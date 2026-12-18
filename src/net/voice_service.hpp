@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "net/udp.hpp"
 
 #include <string>
@@ -21,7 +23,8 @@ struct Result {
 // Fixed DIY Game Lab coordinator. Release builds do not accept runtime overrides.
 std::string base_url();
 Result live_request(const std::string& action, const std::string& value, const std::string& token);
-Result player_request(const std::string& action, const std::string& body, const std::string& token);
+Result player_request(const std::string& action, const std::string& body, const std::string& token,
+                      const std::function<bool()>& idle = {});
 Result login(const std::string& username, const std::string& password);
 Result game_login(const std::string& username, const std::string& password, const std::string& launch_id,
                   const std::string& version, const std::string& platform);

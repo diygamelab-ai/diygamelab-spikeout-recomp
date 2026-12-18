@@ -100,14 +100,15 @@ inline bool has_new_data(const Delivery& sent, const Delivery& current) {
 
 // Always upload this immutable DIY package, never reopen the original recording on retry.
 inline std::optional<int> upload_package(const fs::path& zip, const std::string& match, Delivery& pending,
-                                        const std::function<void()>& verifying = {}) {
-    if(pending.automatic && pending.recording=="logs") return {};
+                                        const std::function<void()>& verifying = {}, const std::function<bool()>& idle = {}) {
+    if ((idle && !idle()) || (pending.automatic && pending.recording=="logs")) return {};
     std::ifstream file(zip, std::ios::binary);
     if (!file) return {};
     crypto_blake2b_ctx hash; crypto_blake2b_init(&hash,64);
     std::array<char,64*1024> buffer;
     uint64_t total=0;
     while(file.read(buffer.data(),buffer.size()) || file.gcount()) {
+        if (idle && !idle()) return {};
         crypto_blake2b_update(&hash,reinterpret_cast<const uint8_t*>(buffer.data()),file.gcount());
         total+=static_cast<uint64_t>(file.gcount());
     }
@@ -118,8 +119,9 @@ inline std::optional<int> upload_package(const fs::path& zip, const std::string&
     pending.digest=checksum; pending.size=total;
     if(!write(zip.parent_path()/"pending",pending.encode())) return {};
     auto transfer=[&](uint64_t offset,const std::string* part=nullptr) {
+        if (idle && !idle()) return std::optional<net::report::SupportReceipt>{};
         return net::report::support_part(match,pending.request,pending.recording,range(pending),pending.final,
-            pending.version,pending.game,checksum,total,offset,part);
+            pending.version,pending.game,checksum,total,offset,part,idle);
     };
     auto received=transfer(0);
     if(!received) return {};
@@ -171,7 +173,8 @@ public:
     std::shared_ptr<Status> status = std::make_shared<Status>();
 
     void send(std::string folder, std::string match, std::optional<report::ReportReplay> replay, Delivery candidate,
-              std::optional<lock::Key> key, std::string about, std::string words, std::string version) {
+              std::optional<lock::Key> key, std::string about, std::string words, std::string version,
+              std::function<bool()> idle = {}, std::function<void()> deferred = {}) {
         if (status->busy.exchange(true)) return;
         {
             std::lock_guard guard(status->lock);
@@ -179,7 +182,7 @@ public:
             status->preparing = true;
         }
         status->changed = true;
-        std::thread([state = status, folder, match, replay, candidate, key, about, words, version] {
+        std::thread([state = status, folder, match, replay, candidate, key, about, words, version, idle, deferred] {
             const auto dir = case_path(folder, match);
             const auto pending_path = dir / "pending";
             const auto zip = dir / "report.zip";
@@ -193,6 +196,12 @@ public:
                 state->prepared.notify_all();
             };
             try {
+                if (idle && !idle()) {
+                    if (deferred) deferred();
+                    prepared();
+                    state->busy = false;
+                    return;
+                }
                 auto pending = read(pending_path);
                 if (pending.request.empty()) {
                     pending = candidate;
@@ -200,11 +209,18 @@ public:
                     pending.version = version;
                     fs::create_directories(dir);
                     auto preparing=dir/"report-preparing.zip";
-                    auto saved = report::make_stream_report(folder, about, words, replay ? &*replay : nullptr, key, {}, preparing, true, pending.automatic);
+                    bool paused = false;
+                    const auto may_prepare = [&] {
+                        if (idle && !idle()) paused = true;
+                        return !paused;
+                    };
+                    auto saved = report::make_stream_report(folder, about, words, replay ? &*replay : nullptr,
+                                                           key, {}, preparing, true, pending.automatic, may_prepare);
+                    if (!may_prepare() && deferred) deferred();
                     if (!saved.attached) pending.recording="logs";
                     pending.first = saved.first;
                     pending.last = saved.last;
-                    if (pending.request.empty() || saved.zip.empty() || (pending.automatic && !replay) || (replay && !saved.attached))
+                    if (paused || pending.request.empty() || saved.zip.empty() || (pending.automatic && !replay) || (replay && !saved.attached))
                         text = "Could not prepare the report or its replay";
                     else if (saved.attached && !has_new_data(read(dir / "received"), pending))
                         text = "No new recording data to send";
@@ -213,7 +229,7 @@ public:
                         text = "Could not save the report for retry";
                 }
                 prepared();
-                if (text.empty()) {
+                if (text.empty() && (!idle || idle())) {
                     // Recover shutdown after the durable pending record but before ZIP publication.
                     if (!fs::exists(zip) && fs::exists(dir/"report-preparing.zip"))
                         delivery::publish_file(dir/"report-preparing.zip",zip);
@@ -221,7 +237,7 @@ public:
                         std::lock_guard guard(state->lock);
                         state->text="Upload sent; waiting for complete server verification.";
                         state->changed=true;
-                    });
+                    }, idle);
                     if (!answer) text = "Report kept locally for retry; complete delivery not confirmed.";
                     else {
                         pending.number = *answer;

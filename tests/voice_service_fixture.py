@@ -89,12 +89,16 @@ with http.server.HTTPServer(('127.0.0.1',0),Handler) as server,http.server.HTTPS
             assert len(starts)==2 and starts[0]['launchId']!=starts[1]['launchId']
             assert sum(path=='/v1/game/logout' for path,_,_ in requests)==1
             assert [body['roomGrant'] for path,body,_ in requests if path=='/v2/voice/credentials']==['initial-grant','renewed-grant']
-            assert any(path=='/v1/game/presence' for path,_,_ in requests)
+            assert not any(path=='/v1/game/presence' for path,_,_ in requests)
             assert sum(path=='/v1/game/reset-voice' for path,_,_ in requests)==1
-            print('PASS: direct edge credentials, explicit reset, failed VPS telemetry does not affect voice/login, no heartbeat, saved login and logout')
+            print('PASS: direct edge credentials, explicit reset, saved login and logout, zero presence heartbeats')
         elif social_test:
             assert any(path=='/v1/social/ticket' for path,_,_ in requests)
             assert any(path=='/v1/social/resolve' for path,_,_ in requests)
+            actions=[path for path,_,_ in requests if path.startswith('/v1/social/')]
+            assert actions.count('/v1/social/state')==1
+            assert actions.index('/v1/social/ticket') < actions.index('/v1/social/state')
+            assert actions.index('/v1/social/resolve') < actions.index('/v1/social/state')
             syncs=[body for path,body,_ in requests if path=='/v1/social/friendly-fire-sync']
             assert len(syncs)==5 and all(s==syncs[0] for s in syncs[:4]) and syncs[4]['uploadId']!=syncs[0]['uploadId'], 'All attempts must retry the same durable summary'
             print('PASS: room identity, local persistence, retries and acknowledged startup sync')

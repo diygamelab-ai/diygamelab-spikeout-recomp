@@ -21,9 +21,7 @@ int main(int argc, char **argv) {
   tools::PlayerSocial social(account);
   account.login("CasePlayer", "Ab12");
   CHECK(wait([&] { return !account.access_token().empty(); }));
-  CHECK(wait([&] {
-    return social.snapshot()["profile"]["username"].as_string() == "CasePlayer";
-  }));
+  CHECK(social.snapshot()["profile"]["username"].as_string().empty());
   social.context(0x1234567890abcdef, 0, {});
   CHECK(wait([&] { return social.ticket() == std::string(43, 'A'); }));
   std::array<std::string, 4> tickets{
@@ -34,6 +32,11 @@ int main(int argc, char **argv) {
   auto proof = [&] { return social.damage_receipt(0x1234567890abcdef, 1, tickets[0], tickets[1]); };
   CHECK(wait([&] { return proof() == "sealed-room-identity"; }));
   CHECK(social.damage_receipt(0x1234567890abcdef, 1, tickets[0], "replacement").empty());
+  CHECK(social.snapshot()["profile"]["username"].as_string().empty());
+  social.command("state");
+  CHECK(wait([&] {
+    return social.snapshot()["profile"]["username"].as_string() == "CasePlayer";
+  }));
   const auto folder = std::filesystem::path(argv[2]).parent_path() / "friendly-fire";
   const std::string id(32, 'a');
   auto row = [&](std::string type, int frame, int hp, bool ko) {
@@ -55,7 +58,9 @@ int main(int argc, char **argv) {
     tools::DamageJournal journal(folder);
     auto first = row("hit", 100, 63, false);
     first.set("receipt", proof());
-    journal.append(id, first);
+    journal.append(id, first, tools::DamageJournal::Destination::pending_and_csv, true);
+    CHECK(!std::filesystem::exists(folder));
+    journal.publish_match();
     journal.append(id, first); // replaying the same local row is idempotent
     journal.append(id, row("hit", 102, 12, true));
     auto delayed = row("receipt", 102, 0, false);

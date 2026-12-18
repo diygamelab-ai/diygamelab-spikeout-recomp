@@ -7,7 +7,7 @@ Result live_request(const std::string&, const std::string&, const std::string&) 
     result.error = "Live service unavailable";
     return result;
 }
-Result player_request(const std::string&, const std::string&, const std::string&) { return {.error = "Player service unavailable"}; }
+Result player_request(const std::string&, const std::string&, const std::string&, const std::function<bool()>&) { return {.error = "Player service unavailable"}; }
 Result login(const std::string&, const std::string&) { return {.error = "Voice service unavailable"}; }
 Result game_login(const std::string&, const std::string&, const std::string&, const std::string&, const std::string&) { return {.error = "Voice service unavailable"}; }
 Result game_start(const std::string&, const std::string&, const std::string&, const std::string&) { return {.error = "Voice service unavailable"}; }

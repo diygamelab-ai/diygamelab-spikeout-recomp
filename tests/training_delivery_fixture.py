@@ -162,7 +162,10 @@ try:
         assert list((failed/'solo-pending').glob('*/job.json'))
         for block in failed.glob('*.tmp'): shutil.rmtree(block)
         run(failed,'solo-deliver')
-        run(Path(temp)/'solo-live','solo-live') # same-launch completion still uploads immediately
+        run(Path(temp)/'solo-live','solo-live') # compatibility fixture for standalone Queue callers
+        deferred=Path(temp)/'solo-deferred'
+        run(deferred,'solo-deferred')
+        run(deferred,'solo-deliver')
         durable=Path(temp)/'solo-durable'
         run(durable,'solo-durable'); assert list((durable/'solo-pending').glob('*/job.json'))
         run(durable,'solo-deliver'); assert not list((durable/'solo-pending').iterdir())

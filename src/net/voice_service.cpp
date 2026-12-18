@@ -19,7 +19,8 @@ std::size_t keep(char* data, std::size_t size, std::size_t n, void* user) {
 }
 
 std::optional<Json> request(const std::string& path, const Json& body, const std::string& token, std::string& error,
-                            long* http_status = nullptr) {
+                            long* http_status = nullptr, const std::function<bool()>& idle = {}) {
+    if (idle && !idle()) return std::nullopt;
 #ifdef SPIKEOUT_VOICE_SERVICE_TESTING
     // Only the standalone test executable contains this loopback transport hook.
     const char* edge_base = std::getenv("SPIKEOUT_TEST_VOICE_EDGE_URL");
@@ -54,6 +55,13 @@ std::optional<Json> request(const std::string& path, const Json& body, const std
     set_ca_file(c);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, keep);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &text);
+    if (idle) {
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &idle);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+            return (*static_cast<const std::function<bool()>*>(data))() ? 0 : 1;
+        });
+    }
     const CURLcode result = curl_easy_perform(c);
     if (result == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
     if (http_status) *http_status = status;
@@ -106,13 +114,14 @@ Result live_request(const std::string& action, const std::string& value, const s
     return result;
 }
 
-Result player_request(const std::string& action, const std::string& body, const std::string& token) {
+Result player_request(const std::string& action, const std::string& body, const std::string& token,
+                      const std::function<bool()>& idle) {
     Result r;
     if (action != "state" && action != "profile" && action != "friends" && action != "ticket" && action != "resolve" &&
         action != "friendly-fire-history" && action != "friendly-fire-sync") { r.error = "Invalid player action"; return r; }
     const auto input = Json::parse(body);
     if (!input || !input->is_object()) { r.error = "Invalid player request"; return r; }
-    const auto response = request("/v1/social/" + action, *input, token, r.error, &r.http_status);
+    const auto response = request("/v1/social/" + action, *input, token, r.error, &r.http_status, idle);
     if (response) r.social_json = response->dump();
     return r;
 }

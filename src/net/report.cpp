@@ -14,6 +14,7 @@ namespace {
 struct Cancellation {
     std::stop_token stop;
     const std::atomic<bool>& enabled;
+    const std::function<bool()>& idle;
 };
 
 struct Http {
@@ -56,7 +57,7 @@ Http request(const std::string& method, const std::string& url, const std::strin
         curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
             const auto& state = *static_cast<const Cancellation*>(data);
-            return state.stop.stop_requested() || !state.enabled ? 1 : 0;
+            return state.stop.stop_requested() || !state.enabled || (state.idle && !state.idle()) ? 1 : 0;
         });
     }
     curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT | CURLSSLOPT_NATIVE_CA));
@@ -259,7 +260,7 @@ Sent send_support(const std::string& body, const std::string& match, const std::
 
 std::optional<SupportReceipt> support_part(const std::string& match, const std::string& id,
     const std::string& recording, const std::string& range, bool final, const std::string& version,
-    const std::string& game, const std::string& digest, uint64_t total, uint64_t offset, const std::string* body) {
+    const std::string& game, const std::string& digest, uint64_t total, uint64_t offset, const std::string* body, const std::function<bool()>& idle) {
     const auto origin = support_origin();
     if (origin.empty() || !total || (body && (body->empty() || body->size() > kReportPartLimit))) return {};
     std::vector<std::string> headers{
@@ -268,8 +269,10 @@ std::optional<SupportReceipt> support_part(const std::string& match, const std::
         "X-Report-Version: " + version, "X-Report-Hash: " + digest,
         "X-Report-Size: " + std::to_string(total), "X-Report-Offset: " + std::to_string(offset)};
     if (!game.empty()) headers.push_back("X-Report-Game: " + game);
+    static const std::atomic<bool> permitted{true};
+    const Cancellation cancel{{}, permitted, idle};
     const auto answer = request(body ? "POST" : "GET", origin + "/v3/reports/" + id,
-        body ? *body : std::string{}, body ? "application/octet-stream" : "", {}, headers);
+        body ? *body : std::string{}, body ? "application/octet-stream" : "", {}, headers, idle ? &cancel : nullptr);
     const auto value = Json::parse(answer.text);
     if (!answer.error.empty() || (answer.status != 200 && answer.status != 201 && answer.status != 202) || !value ||
         (*value)["request"].as_string() != id || (*value)["digest"].as_string() != digest ||
@@ -301,10 +304,10 @@ static std::optional<ReplayReceipt> training_receipt(const Http& answer, const s
 }
 
 std::optional<ReplayReceipt> training_progress(const std::string& id, const std::string& digest, uint64_t total,
-                                               std::stop_token stop, const std::atomic<bool>& enabled) {
+                                               std::stop_token stop, const std::atomic<bool>& enabled, const std::function<bool()>& idle) {
     const auto origin = support_origin();
     if (origin.empty()) return std::nullopt;
-    const Cancellation cancel{stop, enabled};
+    const Cancellation cancel{stop, enabled, idle};
     return training_receipt(request("GET", origin + "/v1/training-replays/" + id, {}, {}, {}, {
         "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total)}, &cancel), id, total, digest);
 }
@@ -312,10 +315,10 @@ std::optional<ReplayReceipt> training_progress(const std::string& id, const std:
 std::optional<ReplayReceipt> send_training_part(const std::string& id, const std::string& digest,
                                                uint64_t total, uint64_t offset, const std::string& body,
                                                const std::string& token, const std::string& network_name,
-                                               std::stop_token stop, const std::atomic<bool>& enabled) {
+                                               std::stop_token stop, const std::atomic<bool>& enabled, const std::function<bool()>& idle) {
     const auto origin = support_origin();
     if (origin.empty() || body.empty() || body.size() > kSupportZipLimit) return std::nullopt;
-    const Cancellation cancel{stop, enabled};
+    const Cancellation cancel{stop, enabled, idle};
     std::vector<std::string> headers{
         "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total),
         "X-Replay-Offset: " + std::to_string(offset)};

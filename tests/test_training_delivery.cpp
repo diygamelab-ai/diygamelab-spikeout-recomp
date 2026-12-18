@@ -74,9 +74,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (phase=="solo-packfail") fs::create_directories(root/(id+".tmp"));
-    training::Queue queue(root,key,true,[]{return std::string{};});
+    training::Queue queue(root,key,true,[]{return std::string{};}, true, {}, phase=="solo-deferred");
     const auto copy = root / "network-copies" / id;
-    if (phase=="solo-durable" || phase=="solo-live" || phase=="solo-packfail" || phase=="solo-large-reject") {
+    if (phase=="solo-durable" || phase=="solo-live" || phase=="solo-packfail" || phase=="solo-large-reject" || phase=="solo-deferred") {
         training::Replay replay; replay.id=id; replay.inputs=queue.solo_inputs(id); replay.network_name="sender2";
         replay.solo_state=training_fixture_state(120); replay.end=122;
         if (phase=="solo-large-reject") {
@@ -87,6 +87,11 @@ int main(int argc, char** argv) {
         writer.frame({{}}); writer.frame({{}}); writer.finish();
         queue.enqueue(std::move(replay));
         if (phase=="solo-packfail") { std::this_thread::sleep_for(std::chrono::seconds(2)); return fs::exists(root/"solo-pending"/id/"job.json") && !fs::exists(root/(id+".zip")) ? 0 : 13; }
+        if (phase=="solo-deferred") {
+            queue.finish();
+            return fs::exists(root/"solo-pending"/id/"job.json") &&
+                !fs::exists(root/(id+".zip")) && !fs::exists(root/(id+".received")) ? 0 : 28;
+        }
         if (phase=="solo-durable") return fs::exists(root/"solo-pending"/id/"job.json") ? 0 : 12;
     }
     if (phase == "collect") {

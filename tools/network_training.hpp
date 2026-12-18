@@ -72,8 +72,14 @@ inline bool valid_copy(const fs::path& dir) {
 // One worker copies only bytes the original writer has already published.
 class NetworkCopies {
 public:
-    explicit NetworkCopies(fs::path root) : root_(std::move(root)), worker_([this](std::stop_token stop) { run(stop); }) {}
-    ~NetworkCopies() { worker_.request_stop(); wake_.notify_all(); }
+    explicit NetworkCopies(fs::path root, std::function<bool()> idle = {}, bool completed_only = false)
+        : root_(std::move(root)), idle_(std::move(idle)), completed_only_(completed_only), worker_([this](std::stop_token stop) { run(stop); }) {}
+    ~NetworkCopies() { finish(); }
+    void finish() {
+        worker_.request_stop();
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
     void set_enabled(bool selected) {
         std::lock_guard guard(mutex_);
         for (auto& [key,item]:items_) { item.source.selected=selected; ++item.revision; }
@@ -94,25 +100,12 @@ public:
                 (previous.host_player && source.host_player && previous.host_player!=source.host_player);
             if (source.text()!=previous.text()) { it->second.source=source; ++it->second.revision; }
         }
-        auto& item=it->second;
-        if (item.dir.empty() && item.source.selected &&
-            !(item.source.source==HostSource::diy && item.source.seat!=item.source.host && !item.source.migration)) {
-            std::array<uint8_t,12> random{};
-            if (!net::random_bytes(random.data(),random.size())) return;
-            uint32_t suffix=0; for(int i=0;i<4;++i) suffix=(suffix<<8)|random[8+i];
-            const auto id="net-"+lock::hex(random.data(),8)+"-"+std::to_string(uint64_t(suffix)+1);
-            const auto dir=root_/id;
-            std::error_code error; fs::create_directories(dir,error); if(error) return;
-            auto active=std::make_shared<InstanceLock>(dir/"active.lock",error); if(error) return;
-            item.dir=dir; item.active=std::move(active);
-        }
-        // Policy changes are independent of successful snapshots, including while Train Bots is Off.
-        if (!item.dir.empty()) copy_write(item.dir/"source.json",item.source.text());
         wake_.notify_all();
     }
     // Every generation is immutable. The pointer is replaced only after the complete set was written.
     static bool snapshot(const fs::path& inputs,const fs::path& dir,const NetworkSource& source,bool reuse_state=false,
-                         std::function<bool(const std::string&)> commit={}) {
+                         std::function<bool(const std::string&)> commit={}, const std::function<bool()>& idle={}, bool final = false) {
+        if (idle && !idle()) return false;
         std::error_code error; fs::create_directories(dir,error); if (error) return false;
         const auto previous=copy_generation(dir);
         auto state_path=inputs; state_path.replace_extension(".state");
@@ -144,6 +137,7 @@ public:
             if (earlier.empty() || bytes.size()<earlier.size() || bytes.compare(0,earlier.size(),earlier)!=0) return false;
             if (!state_bytes.empty() && state_bytes!=report::detail::read_all(previous/"replay.state")) return false;
         }
+        if (idle && !idle()) return false;
         std::array<uint8_t,8> random{}; if (!net::random_bytes(random.data(),random.size())) return false;
         const auto name="generation-"+lock::hex(random.data(),random.size());
         const auto stage=dir/(".staging-"+name), generation=dir/name;
@@ -153,8 +147,10 @@ public:
             fs::create_hard_link(previous/"replay.state",stage/"replay.state",error);
             if (error) { error.clear(); fs::copy_file(previous/"replay.state",stage/"replay.state",error); if (error) return abandon(); }
         } else if (!copy_write(stage/"replay.state",state_bytes)) return abandon();
+        if (idle && !idle()) return abandon();
         if (!copy_write(stage/"replay.inputs",bytes) || !copy_write(stage/"source.json",source.text())) return abandon();
         auto timeline=inputs; timeline.replace_extension(".events");
+        if (idle && !idle()) return abandon();
         if (fs::exists(timeline,error)) {
             auto events=report::detail::read_all(timeline);
             if (events.starts_with("# net-events") && !events.ends_with("\n")) {
@@ -163,11 +159,12 @@ public:
             if (!copy_write(stage/"replay.events",events)) return abandon();
         }
         auto range=net::Json::object(); range.set("first",double(first)); range.set("last",double(last));
-        range.set("complete_bytes",double(complete)); range.set("final",false);
+        range.set("complete_bytes",double(complete)); range.set("final",final);
         if (!copy_write(stage/"range.json",range.dump())) return abandon();
         auto manifest=net::Json::object();
         for (const auto* file : {"replay.state","replay.inputs","replay.events","source.json","range.json"})
-            manifest.set(file,copy_digest(report::detail::read_all(stage/file)));
+            if (idle && !idle()) return abandon();
+            else manifest.set(file,copy_digest(report::detail::read_all(stage/file)));
         if (!copy_write(stage/"manifest.json",manifest.dump())) return abandon();
         fs::rename(stage,generation,error); if (error) return abandon();
         const bool committed=commit ? commit(name) : (copy_write(dir/"source.json",source.text()) && copy_write(dir/"current",name));
@@ -191,11 +188,38 @@ private:
     void run(std::stop_token stop) {
         do {
             std::vector<std::pair<std::string,Item>> items;
-            { std::unique_lock guard(mutex_); wake_.wait_for(guard,stop,std::chrono::seconds(1),[]{return false;});
-              for (const auto& item:items_) items.push_back(item); }
-            for (const auto& [key,item]:items) try {
+            {
+                std::unique_lock guard(mutex_);
+                wake_.wait_for(guard,stop,std::chrono::seconds(1),[]{return false;});
+                if (idle_ && !idle_()) continue;
+                for (const auto& [key,item]:items_) items.emplace_back(key,item);
+            }
+            for (auto& [key,item]:items) try {
+                if (idle_ && !idle_()) break;
                 // Off stops new generations; known DIY guests do not accumulate held snapshots.
+                if (item.dir.empty() && item.source.selected &&
+                    !(item.source.source==HostSource::diy && item.source.seat!=item.source.host && !item.source.migration)) {
+                    std::array<uint8_t,12> random{};
+                    if (!net::random_bytes(random.data(),random.size())) continue;
+                    uint32_t suffix=0;
+                    for(int i=0;i<4;++i) suffix=(suffix<<8)|random[8+i];
+                    const auto id="net-"+lock::hex(random.data(),8)+"-"+std::to_string(uint64_t(suffix)+1);
+                    const auto dir=root_/id;
+                    std::error_code error;
+                    fs::create_directories(dir,error);
+                    if(error) continue;
+                    auto active=std::make_shared<InstanceLock>(dir/"active.lock",error);
+                    if(error) continue;
+                    std::lock_guard guard(mutex_);
+                    auto& current=items_.at(key);
+                    current.dir=item.dir=dir;
+                    current.active=item.active=std::move(active);
+                }
+                if (idle_ && !idle_()) break;
+                if (!item.dir.empty() && item.metadata!=item.source.text())
+                    copy_write(item.dir/"source.json",item.source.text());
                 if (item.dir.empty() || !item.source.selected || (item.source.source==HostSource::diy && item.source.seat!=item.source.host && !item.source.migration)) continue;
+                if (completed_only_ && !item.signature.empty() && item.metadata==item.source.text()) continue;
                 auto state=item.inputs; state.replace_extension(".state");
                 auto events=item.inputs; events.replace_extension(".events");
                 const auto state_stamp=stamp(state), signature=stamp(item.inputs)+"/"+state_stamp+"/"+stamp(events);
@@ -203,15 +227,17 @@ private:
                 snapshot(item.inputs,item.dir,item.source,!item.state_signature.empty() && state_stamp==item.state_signature,
                     [&](const std::string& generation) {
                         std::lock_guard guard(mutex_); auto& current=items_.at(key);
-                        if (current.revision!=item.revision || !current.source.selected) return false;
+                        if (current.revision!=item.revision || !current.source.selected || (idle_ && !idle_())) return false;
                         if (!copy_write(item.dir/"current",generation)) return false;
                         current.signature=signature; current.state_signature=state_stamp; current.metadata=item.source.text();
                         return true;
-                    });
+                    }, idle_, completed_only_);
             } catch (const std::exception& error) { std::printf("network training copy retained: %s\n",error.what()); }
         } while (!stop.stop_requested());
     }
     fs::path root_;
+    std::function<bool()> idle_;
+    const bool completed_only_;
     std::mutex mutex_;
     std::condition_variable_any wake_;
     std::map<std::string,Item> items_;

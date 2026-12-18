@@ -91,17 +91,28 @@ struct Replay {
 
 class Queue {
 public:
-    Queue(fs::path directory, std::optional<lock::Key> key, bool enabled, std::function<std::string()> token)
-        : directory_(std::move(directory)), key_(key), enabled_(enabled), available_(key.has_value() && net::report::support_available()),
-          token_(std::move(token)), startup_captures_(existing_captures(directory_)),
+    Queue(fs::path directory, std::optional<lock::Key> key, bool enabled, std::function<std::string()> token,
+          bool single_enabled = true, std::function<bool()> idle = {}, bool defer_solo = false)
+        : directory_(std::move(directory)), key_(key), enabled_(enabled), single_enabled_(single_enabled), available_(key.has_value() && net::report::support_available()),
+          token_(std::move(token)), idle_(std::move(idle)), defer_solo_(defer_solo),
+          startup_captures_(existing_captures(directory_)),
           worker_([this](std::stop_token stop) { run(stop); }) {}
 
     ~Queue() {
-        worker_.request_stop();
-        wake_.notify_all();
+        finish();
     }
 
-    bool enabled() const { return enabled_ && available_; }
+    void finish() {
+        worker_.request_stop();
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    bool enabled() const { return single_enabled_ && available_; }
+    void set_single_enabled(bool value) {
+        single_enabled_ = value;
+        wake_.notify_all();
+    }
     std::array<unsigned, 3> network_counts() const {
         return {network_pending_.load(), network_held_.load(), network_sent_.load()};
     }
@@ -119,7 +130,7 @@ public:
 
     void enqueue(Replay replay) {
         // A completed solo game must survive a packing failure or the next process exit.
-        persist_solo(replay);
+        if (!defer_solo_) persist_solo(replay);
         std::lock_guard guard(mutex_);
         pending_.push_back(std::move(replay));
         wake_.notify_all();
@@ -176,29 +187,46 @@ private:
         network_lock_.emplace(directory_/"network-upload.lock",error);
         if (error) { network_lock_.reset(); return; }
         startup_solo();
-        for (const auto& path:startup_captures_) try {
-            InstanceLock active(path/"active.lock",error);
-            if (error) { ++network_held_; continue; }
-            const auto generation=copy_generation(path);
-            const auto policy=net::Json::parse(report::detail::read_all(path/"source.json"));
-            const auto source=net::Json::parse(report::detail::read_all(generation/"source.json"));
-            const auto range=net::Json::parse(report::detail::read_all(generation/"range.json"));
-            // Consent on a completed generation stays recorded; current consent gates actual upload.
-            const bool eligible=policy && !(*policy)["migration"].as_bool() &&
-                ((*policy)["source"].as_string()=="original" || ((*policy)["source"].as_string()=="diy" &&
-                  (*policy)["seat"].as_number(-1)==(*policy)["host"].as_number(-2)));
-            if (!eligible || !source || !(*source)["selected"].as_bool() || !range || !valid_copy(generation)) {
-                ++network_held_; continue;
+    }
+    void prepare_network() {
+        std::error_code error;
+        while (!startup_captures_.empty() && (!idle_ || idle_())) {
+            const auto path = startup_captures_.back();
+            try { prepare_network_copy(path, error); }
+            catch (const std::exception& e) {
+                ++network_held_;
+                std::printf("training capture retained: %s\n",e.what());
             }
-            Replay replay; replay.id=path.filename().string();
-            if (fs::exists(directory_/(replay.id+".received")) && !fs::exists(directory_/(replay.id+".zip"))) {
-                ++network_held_; continue; // legacy orphan confirmation needs evidence; never delete on filename alone
-            }
-            replay.inputs=generation/"replay.inputs"; replay.network_name=(*source)["sender"].as_string();
-            replay.mikhail=(*source)["mikhail"].as_bool(); replay.christmas=(*source)["christmas"].as_bool();
-            replay.metadata=policy->dump()+"\n"+range->dump(); replay.delivery_copy=path;
-            if (prepare(replay)) { startup_network_[replay.id]=path; ++network_pending_; } else ++network_held_;
-        } catch (const std::exception& error) { ++network_held_; std::printf("training capture retained: %s\n",error.what()); }
+            if (idle_ && !idle_()) break;
+            startup_captures_.pop_back();
+        }
+    }
+
+    void prepare_network_copy(const fs::path& path, std::error_code& error) {
+        error.clear();
+        InstanceLock active(path/"active.lock",error);
+        if (error) { ++network_held_; return; }
+        const auto generation=copy_generation(path);
+        const auto policy=net::Json::parse(report::detail::read_all(path/"source.json"));
+        const auto source=net::Json::parse(report::detail::read_all(generation/"source.json"));
+        const auto range=net::Json::parse(report::detail::read_all(generation/"range.json"));
+        // Consent on a completed generation stays recorded; current consent gates actual upload.
+        const bool eligible=policy && !(*policy)["migration"].as_bool() &&
+            ((*policy)["source"].as_string()=="original" || ((*policy)["source"].as_string()=="diy" &&
+              (*policy)["seat"].as_number(-1)==(*policy)["host"].as_number(-2)));
+        if (!eligible || !source || !(*source)["selected"].as_bool() || !range || !valid_copy(generation)) {
+            ++network_held_; return;
+        }
+        Replay replay; replay.id=path.filename().string();
+        if (fs::exists(directory_/(replay.id+".received")) && !fs::exists(directory_/(replay.id+".zip"))) {
+            ++network_held_; return; // legacy orphan confirmation needs evidence; never delete on filename alone
+        }
+        replay.inputs=generation/"replay.inputs"; replay.network_name=(*source)["sender"].as_string();
+        replay.mikhail=(*source)["mikhail"].as_bool(); replay.christmas=(*source)["christmas"].as_bool();
+        replay.metadata=policy->dump()+"\n"+range->dump(); replay.delivery_copy=path;
+        if (prepare(replay)) {
+            if (startup_network_.emplace(replay.id, path).second) ++network_pending_;
+        } else if (!idle_ || idle_()) ++network_held_;
     }
 
     bool prepare(const Replay& replay) {
@@ -222,6 +250,7 @@ private:
         if (complete != inputs.size() || last < replay.end || !complete || (solo ? first >= last : first > last)) return false;
         const auto initial_frame=solo ? state_frame(*unpacked) : network_frame(*unpacked,input_boards(inputs));
         if (!initial_frame || (solo ? *initial_frame+1!=first : *initial_frame!=first)) return false;
+        if (idle_ && !idle_()) return false;
         const auto packed = net::compress({reinterpret_cast<const uint8_t*>(inputs.data()), inputs.size()});
         if (packed.empty()) return false;
         const auto locked_state = lock::seal(state_bytes, *key_);
@@ -261,6 +290,7 @@ private:
     }
 
     bool upload(const fs::path& path, std::stop_token stop) {
+        const auto& enabled = path.stem().string().starts_with("solo-") ? single_enabled_ : enabled_;
         const auto total = fs::file_size(path);
         if (!total) return false;
         std::ifstream file(path, std::ios::binary);
@@ -268,7 +298,7 @@ private:
         crypto_blake2b_init(&hash, 64);
         std::array<char, 64 * 1024> buffer;
         while (file.read(buffer.data(), buffer.size()) || file.gcount()) {
-            if (stop.stop_requested() || !enabled_) return false;
+            if (stop.stop_requested() || !enabled || (idle_ && !idle_())) return false;
             crypto_blake2b_update(&hash, reinterpret_cast<const uint8_t*>(buffer.data()), file.gcount());
         }
         if (!file.eof()) return false;
@@ -276,8 +306,8 @@ private:
         crypto_blake2b_final(&hash, digest.data());
         const auto checksum = lock::hex(digest.data(), digest.size());
         const auto id = path.stem().string();
-        if (stop.stop_requested() || !enabled_) return false;
-        const auto progress = net::report::training_progress(id, checksum, total, stop, enabled_);
+        if (stop.stop_requested() || !enabled || (idle_ && !idle_())) return false;
+        const auto progress = net::report::training_progress(id, checksum, total, stop, enabled, idle_);
         if (!progress) return false;
         auto source = path;
         source.replace_extension(".name");
@@ -289,19 +319,19 @@ private:
             const auto count = std::min<uint64_t>(net::report::kSupportZipLimit, total);
             std::string part(count, '\0'); file.clear(); file.seekg(0);
             if (!file.read(part.data(), count)) return false;
-            const auto checked = net::report::send_training_part(id, checksum, total, 0, part, token, network, stop, enabled_);
+            const auto checked = net::report::send_training_part(id, checksum, total, 0, part, token, network, stop, enabled, idle_);
             if (!checked || !checked->complete || checked->next != total) return false;
         }
         bool confirmed = progress->complete;
         for (uint64_t offset = progress->next; offset < total;) {
-            if (stop.stop_requested() || !enabled_) return false;
+            if (stop.stop_requested() || !enabled || (idle_ && !idle_())) return false;
             const auto count = std::min<uint64_t>(net::report::kSupportZipLimit, total - offset);
             std::string part(count, '\0');
             file.clear();
             file.seekg(offset);
             if (!file.read(part.data(), count)) return false;
             const auto receipt = net::report::send_training_part(id, checksum, total, offset, part,
-                offset == 0 ? token : std::string{}, offset == 0 ? network : std::string{}, stop, enabled_);
+                offset == 0 ? token : std::string{}, offset == 0 ? network : std::string{}, stop, enabled, idle_);
             if (!receipt || receipt->next != offset+count) return false;
             offset = receipt->next;
             confirmed = receipt->complete && offset == total;
@@ -322,16 +352,27 @@ private:
             std::deque<Replay> jobs;
             {
                 std::unique_lock guard(mutex_);
-                if (!first_pass) wake_.wait_for(guard, stop, std::chrono::seconds(15), [this] { return !pending_.empty(); });
+                if (!first_pass) wake_.wait_for(guard, stop, std::chrono::seconds(5), [this] { return !pending_.empty(); });
                 first_pass = false;
+                if (idle_ && !idle_()) {
+                    if (stop.stop_requested()) break;
+                    wake_.wait_for(guard, stop, std::chrono::milliseconds(250), [this] { return !idle_ || idle_(); });
+                    continue;
+                }
                 jobs.swap(pending_);
                 while (!retained_.empty()) { jobs.push_back(std::move(retained_.front())); retained_.pop_front(); }
             }
             try {
+                if (!stop.stop_requested() && network_lock_ && enabled_) prepare_network();
                 if (key_ && !jobs.empty()) fs::create_directories(directory_);
                 for (auto& job : jobs) {
                     bool prepared=false;
-                    try { prepared=persist_solo(job) && key_ && prepare(job); }
+                    try {
+                        if (!idle_ || idle_()) {
+                            const bool same_launch = defer_solo_ && job.delivery_copy.empty();
+                            prepared=persist_solo(job) && (same_launch || (single_enabled_ && key_ && prepare(job)));
+                        }
+                    }
                     catch (const std::exception& error) { std::printf("training preparation retained: %s\n",error.what()); }
                     if (!prepared) {
                         std::printf("training replay %s: retained for preparation retry\n",job.id.c_str());
@@ -339,9 +380,9 @@ private:
                     }
                 }
                 if (stop.stop_requested()) break;
-                if (network_lock_ && enabled() && fs::exists(directory_))
+                if (network_lock_ && available_ && fs::exists(directory_))
                     for (const auto& entry : fs::directory_iterator(directory_)) {
-                        if (stop.stop_requested() || !enabled_) break;
+                        if (stop.stop_requested() || (idle_ && !idle_())) break;
                         if (entry.path().extension() == ".zip" &&
                             (!entry.path().stem().string().starts_with("net-") || startup_network_.contains(entry.path().stem().string())) &&
                             upload(entry.path(), stop)) {
@@ -366,7 +407,7 @@ private:
 
     fs::path directory_;
     std::optional<lock::Key> key_;
-    std::atomic<bool> enabled_;
+    std::atomic<bool> enabled_, single_enabled_;
     const bool available_;
     std::function<std::string()> token_;
     std::mutex mutex_;
@@ -374,7 +415,9 @@ private:
     std::deque<Replay> pending_, retained_;
     std::optional<tools::InstanceLock> network_lock_;
     std::atomic<unsigned> network_pending_{0}, network_held_{0}, network_sent_{0};
-    const std::vector<fs::path> startup_captures_;
+    std::function<bool()> idle_;
+    bool defer_solo_;
+    std::vector<fs::path> startup_captures_;
     std::map<std::string, fs::path> startup_network_;
     std::jthread worker_;
 };
