@@ -29,9 +29,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path=='/v1/social/ticket':response={'ticket':'A'*43}
         elif self.path=='/v1/social/resolve':
             assert body.get('viewerSeat')==0 and isinstance(body.get('played'),bool)
-            if body['gameSession']=='1234567890abcdef' and body['tickets']:assert body['played'] is True
             response={'names':[{'seat':1,'username':'AllowedFriend'}] if body['tickets'] else []}
-            if body.get('friendlyFire') and body['tickets']:
+            if body.get('friendlyFire') and body.get('played') and body['tickets']:
                 response['friendlyFire']=[{'seat':1,'receipt':'sealed-room-identity'}]
         elif self.path=='/v1/social/friendly-fire-sync':
             assert self.headers.get('Authorization')=='Bearer g_test'
@@ -95,6 +94,12 @@ with http.server.HTTPServer(('127.0.0.1',0),Handler) as server,http.server.HTTPS
         elif social_test:
             assert any(path=='/v1/social/ticket' for path,_,_ in requests)
             assert any(path=='/v1/social/resolve' for path,_,_ in requests)
+            resolved=[body for path,body,_ in requests if path=='/v1/social/resolve']
+            preflight=[body for body in resolved if not body['played']]
+            assert len(preflight)==1, preflight
+            assert [r['seat'] for r in preflight[0]['tickets']]==[0,1], preflight
+            assert any(body['played'] and [r['seat'] for r in body['tickets']]==[0,1,2] for body in resolved), resolved
+            assert any(body.get('friendlyFire') and body['played'] for body in resolved), resolved
             actions=[path for path,_,_ in requests if path.startswith('/v1/social/')]
             assert actions.count('/v1/social/state')==1
             assert actions.index('/v1/social/ticket') < actions.index('/v1/social/state')

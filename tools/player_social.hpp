@@ -1,18 +1,17 @@
 #pragma once
 #include "net/json.hpp"
-#include "friendly_fire.hpp"
 #include "voice_account.hpp"
 #include <deque>
 #include <functional>
-#include <tuple>
+#include <algorithm>
 namespace tools {
 // Own worker: HTTP, refresh and friend mutations never run on the game/render
 // thread.
 class PlayerSocial {
 public:
   std::atomic<bool> changed{false};
-  explicit PlayerSocial(VoiceAccount &account)
-      : account_(account),
+  explicit PlayerSocial(VoiceAccount &account, std::function<bool()> postgame_idle = {})
+      : account_(account), postgame_idle_(std::move(postgame_idle)),
         worker_([this](std::stop_token stop) { run(stop); }) {}
   ~PlayerSocial() {
     worker_.request_stop();
@@ -47,34 +46,38 @@ public:
     history_wanted_ = true;
     cv_.notify_all();
   }
-  std::string damage_receipt(uint64_t room, int seat, const std::string& victim_ticket,
-                             const std::string& attacker_ticket) const {
-    if (victim_ticket.empty() || attacker_ticket.empty()) return {};
+  void set_match_active(bool active) {
+    match_active_.store(active);
+    cv_.notify_all();
+  }
+  void finish_match(uint64_t session, int seat, const std::array<std::string, 4>& tickets) {
+    if (!session || seat < 0 || seat >= 4 || tickets[seat].empty()) return;
+    const auto token = account_.access_token();
+    if (token.empty()) return;
     std::lock_guard g(lock_);
-    const auto found = receipts_.find({room, seat, victim_ticket, attacker_ticket});
-    return found == receipts_.end() ? std::string() : found->second;
+    if (completed_.size() < 16)
+      completed_.push_back({session, seat, tickets, token});
+    cv_.notify_all();
+  }
+  void wait_for_completed_rooms(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock g(lock_);
+    cv_.wait_until(g, deadline, [&] { return completed_.empty(); });
   }
   void context(uint64_t session, int seat,
-               const std::array<std::string, 4> &tickets,
-               bool playing = false) {
+               const std::array<std::string, 4> &tickets) {
     std::lock_guard g(lock_);
+    if (session_ == session && seat_ == seat && tickets_ == tickets) return;
     if (session_ != session || seat_ != seat) {
       session_ = session;
       seat_ = seat;
       ticket_.clear();
       names_.fill({});
       mint_ = true;
-      resolve_ = true;
     }
-    if (tickets_ != tickets) {
-      tickets_ = tickets;
-      names_.fill({});
-      resolve_ = true;
-    }
-    if (playing_ != playing) {
-      playing_ = playing;
-      resolve_ = true;
-    }
+    for (std::size_t s = 0; s < tickets.size(); ++s)
+      if (tickets_[s] != tickets[s]) names_[s].clear();
+    tickets_ = tickets;
+    resolve_ = true;
     cv_.notify_all();
   }
   std::string ticket() const {
@@ -88,16 +91,24 @@ public:
 
 private:
   VoiceAccount &account_;
+  std::function<bool()> postgame_idle_;
   mutable std::mutex lock_;
   std::condition_variable cv_;
   net::Json state_ = net::Json::object();
   std::string error_, token_, ticket_;
   uint64_t session_ = 0;
   int seat_ = -1;
-  bool mint_ = true, resolve_ = true, playing_ = false;
+  bool mint_ = true, resolve_ = true;
+  std::atomic<bool> match_active_{false};
+  struct Room {
+    uint64_t session;
+    int seat;
+    std::array<std::string, 4> tickets;
+    std::string token;
+  };
+  std::deque<Room> completed_;
   std::array<std::string, 4> tickets_{}, names_{};
   std::deque<std::pair<std::string, net::Json>> commands_;
-  std::map<std::tuple<uint64_t, int, std::string, std::string>, std::string> receipts_;
   net::Json damage_history_;
   std::string damage_history_error_;
   bool history_wanted_ = false;
@@ -108,10 +119,26 @@ private:
                   static_cast<unsigned long long>(s));
     return out;
   }
+  static net::Json resolve_body(uint64_t session, int seat, const std::array<std::string, 4>& tickets, bool played) {
+    auto body = net::Json::object(), list = net::Json::array();
+    body.set("gameSession", hex(session));
+    body.set("viewerSeat", seat);
+    body.set("played", played);
+    for (int s = 0; s < 4; ++s) {
+      if (tickets[s].empty()) continue;
+      auto item = net::Json::object();
+      item.set("seat", s);
+      item.set("ticket", tickets[s]);
+      list.push(std::move(item));
+    }
+    body.set("tickets", list);
+    return body;
+  }
   void run(std::stop_token stop) {
     using Clock = std::chrono::steady_clock;
-    auto resolve_at = Clock::time_point{},
-         mint_at = Clock::time_point{};
+    const auto idle = [&] { return !match_active_.load() && !stop.stop_requested(); };
+    const auto can_finish = [&] { return idle() && (!postgame_idle_ || postgame_idle_()); };
+    auto mint_at = Clock::time_point{};
     while (!stop.stop_requested()) {
       const auto token = account_.access_token();
       std::unique_lock g(lock_);
@@ -122,106 +149,95 @@ private:
         names_.fill({});
         ticket_.clear();
         commands_.clear();
-        receipts_.clear();
+        std::erase_if(completed_, [&](const Room& room) { return room.token != token; });
         damage_history_ = {};
         damage_history_error_.clear();
         error_.clear();
         mint_ = resolve_ = true;
         changed = true;
       }
-      if (token.empty() && !session_) {
-        cv_.wait_for(g, std::chrono::milliseconds(500));
-        continue;
-      }
       const auto session = session_;
       const int seat = seat_;
+      const auto tickets = tickets_;
       std::string action;
       auto body = net::Json::object();
-      std::array<std::string, 4> resolved_tickets{};
+      bool automatic = false, postgame = false;
       if (!token.empty() && !commands_.empty()) {
         action = commands_.front().first;
         body = commands_.front().second;
         commands_.pop_front();
       } else if (!token.empty() && std::exchange(history_wanted_, false)) {
         action = "friendly-fire-history";
-      } else if (!token.empty() && session && seat >= 0 && seat < 4 &&
+      } else if (can_finish() && !completed_.empty()) {
+        const auto& room = completed_.front();
+        action = "resolve";
+        body = resolve_body(room.session, room.seat, room.tickets, true);
+        automatic = postgame = true;
+      } else if (idle() && !token.empty() && session && seat >= 0 && seat < 4 &&
                  (mint_ || now >= mint_at)) {
         action = "ticket";
         body.set("gameSession", hex(session));
         body.set("seat", seat);
         mint_ = false;
         mint_at = now + std::chrono::hours(7);
-      } else if (session && (resolve_ || now >= resolve_at)) {
+        automatic = true;
+      } else if (idle() && session && resolve_ &&
+                 std::any_of(tickets.begin(), tickets.end(), [](const auto& ticket) { return !ticket.empty(); })) {
         action = "resolve";
-        body.set("gameSession", hex(session));
-        body.set("viewerSeat", seat);
-        body.set("played", playing_);
-        body.set("friendlyFire", !token.empty());
-        resolved_tickets = tickets_;
-        auto list = net::Json::array();
-        for (int s = 0; s < 4; ++s)
-          if (!tickets_[s].empty()) {
-            auto v = net::Json::object();
-            v.set("seat", s);
-            v.set("ticket", tickets_[s]);
-            list.push(v);
-          }
-        body.set("tickets", list);
+        body = resolve_body(session, seat, tickets, false);
         resolve_ = false;
-        resolve_at = now + std::chrono::seconds(60);
+        automatic = true;
       } else {
         cv_.wait_for(g, std::chrono::milliseconds(500));
         continue;
       }
       g.unlock();
-      const auto result =
-          net::voice_service::player_request(action, body.dump(), token);
+      std::function<bool()> permitted;
+      if (postgame) permitted = can_finish;
+      else if (automatic) permitted = idle;
+      const auto result = net::voice_service::player_request(action, body.dump(), token, permitted);
       g.lock();
+      if (postgame) {
+        if (can_finish()) completed_.pop_front();
+        cv_.notify_all();
+        continue; // A completed game's response must not change the room's names.
+      }
       if (action == "friendly-fire-history") {
         if (account_.access_token() == token) {
           damage_history_ = net::Json::parse(result.social_json).value_or(net::Json());
-          damage_history_error_ = result.ok() ? std::string() : result.error;
+          damage_history_error_ = result.ok() ? "" : result.error;
           changed = true;
         }
         continue;
       }
-      if (account_.access_token() != token || token_ != token ||
-          session_ != session || seat_ != seat)
+      if (account_.access_token() != token || session_ != session || seat_ != seat ||
+          (action == "resolve" && tickets_ != tickets))
         continue;
+      if (automatic && !idle()) {
+        if (action == "ticket") mint_ = true;
+        else resolve_ = true;
+        continue;
+      }
       if (!result.ok()) {
         error_ = result.error;
-        if (action == "ticket") {
-          mint_ = false;
-          mint_at = Clock::now() + std::chrono::seconds(60);
-        }
+        if (action == "ticket") mint_at = Clock::now() + std::chrono::seconds(60);
         changed = true;
         continue;
       }
       error_.clear();
       const auto json = net::Json::parse(result.social_json);
-      if (!json)
-        continue;
-      if (action == "ticket")
+      if (!json) continue;
+      if (action == "ticket") {
         ticket_ = (*json)["ticket"].as_string();
-      else if (action == "resolve") {
+      } else if (action == "resolve") {
         names_.fill({});
         for (const auto &n : (*json)["names"].items()) {
           const int s = static_cast<int>(n["seat"].as_number(-1));
-          if (s >= 0 && s < 4)
-            names_[s] = n["username"].as_string();
-        }
-        if (seat >= 0 && seat < 4 && !resolved_tickets[seat].empty()) {
-          for (const auto& proof : (*json)["friendlyFire"].items()) {
-            const int other = static_cast<int>(proof["seat"].as_number(-1));
-            const auto& value = proof["receipt"].as_string();
-            if (other < 0 || other >= 4 || other == seat || value.empty() || resolved_tickets[other].empty()) continue;
-            if (receipts_.size() >= 256) receipts_.erase(receipts_.begin());
-            receipts_.try_emplace({session, other, resolved_tickets[seat], resolved_tickets[other]}, value);
-          }
+          if (s >= 0 && s < 4) names_[s] = n["username"].as_string();
         }
       } else {
         state_ = *json;
-        if (action != "state") {
+        if (action != "state" && idle()) {
           names_.fill({});
           resolve_ = true;
         }
@@ -229,5 +245,5 @@ private:
       changed = true;
     }
   }
-};
+}; // PlayerSocial
 } // namespace tools

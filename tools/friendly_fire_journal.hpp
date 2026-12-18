@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include <thread>
+#include <tuple>
 
 namespace tools {
 
@@ -144,6 +145,11 @@ public:
         cv_.notify_one();
     }
 
+    void wait_for_finished(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock guard(lock_);
+        cv_.wait_until(guard, deadline, [&] { return queue_.empty() && !writing_; });
+    }
+
     struct Pending {
         std::filesystem::path path;
         net::Json body;
@@ -151,12 +157,13 @@ public:
         net::Json keys;
     };
 
-    static std::vector<Pending> pending(const std::filesystem::path& folder, const std::string& account) {
+    static std::vector<Pending> pending(const std::filesystem::path& folder, const std::string& account,
+                                        const std::string& token = {}, const std::function<bool()>& idle = {}) {
         std::vector<Pending> result;
         if (account.empty()) return result;
         std::error_code ec;
         for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
-            if (ec) break;
+            if (ec || (idle && !idle())) break;
             const auto& file = *it;
             if (!file.is_regular_file(ec)) continue;
             const auto name = file.path().filename().string();
@@ -181,7 +188,13 @@ public:
                 }
             } else if (std::filesystem::exists(batch_path)) continue; // corrupt work is retained for inspection
             std::ifstream in(file.path(), std::ios::binary);
-            struct Event { int hp = 0; bool ko = false; std::string receipt; };
+            struct Event {
+                int hp = 0;
+                bool ko = false;
+                std::string receipt, victim_ticket, attacker_ticket;
+                int victim = -1, attacker = -1;
+            };
+            using Pair = std::tuple<int, int, std::string, std::string>;
             std::map<std::pair<uint64_t, int>, Event> hits;
             std::string room,line; bool legacy=false;
             while (std::getline(in, line)) {
@@ -196,16 +209,49 @@ public:
                 const auto& receipt = (*r)["receipt"].as_string();
                 if ((*r)["type"].as_string() == "receipt") {
                     if (auto hit = hits.find(key); hit != hits.end()) hit->second.receipt = receipt;
+                } else if ((*r)["type"].as_string() == "identity") {
+                    if (auto hit = hits.find(key); hit != hits.end()) {
+                        hit->second.victim_ticket = (*r)["victimTicket"].as_string();
+                        hit->second.attacker_ticket = (*r)["attackerTicket"].as_string();
+                    }
                 } else if ((*r)["type"].as_string() == "hit") {
                     legacy |= (*r)["deliveryVersion"].as_number()!=2;
                     const auto hp = (*r)["hp"].as_number();
-                    if (hp > 0 && hp <= 65535)
-                        hits.try_emplace(key, Event{static_cast<int>(hp), (*r)["ko"].as_bool(), receipt});
+                    const double victim = (*r)["victimSeat"].as_number(), attacker = (*r)["attackerSeat"].as_number();
+                    if (hp > 0 && hp <= 65535 && 0 <= victim && victim <= 4 && 0 <= attacker && attacker <= 4)
+                        hits.try_emplace(key, Event{static_cast<int>(hp), (*r)["ko"].as_bool(), receipt,
+                            (*r)["victimTicket"].as_string(), (*r)["attackerTicket"].as_string(),
+                            static_cast<int>(victim) - 1, static_cast<int>(attacker) - 1});
                 }
             }
+            in.close();
             // Old clients might already have sent an unknown subset under the journal ID.
             // Without a verifiable batch receipt, preserve it rather than risk duplicate totals.
             if (legacy) continue;
+            if (!token.empty()) {
+                std::map<Pair, std::string> resolved;
+                for (auto& [key, hit] : hits) {
+                    if (idle && !idle()) break;
+                    if (!hit.receipt.empty() || hit.victim < 0 || hit.attacker < 0 || hit.victim == hit.attacker ||
+                        hit.victim_ticket.empty() || hit.attacker_ticket.empty()) continue;
+                    auto [proof, first] = resolved.try_emplace({hit.victim, hit.attacker, hit.victim_ticket, hit.attacker_ticket});
+                    if (first)
+                        proof->second = resolve_receipt(room, hit.victim, hit.attacker, hit.victim_ticket, hit.attacker_ticket, token, idle);
+                    if (proof->second.empty() || (idle && !idle())) continue;
+                    auto receipt_row = net::Json::object();
+                    receipt_row.set("type", "receipt");
+                    receipt_row.set("account", account);
+                    receipt_row.set("room", room);
+                    receipt_row.set("frame", static_cast<double>(key.first));
+                    receipt_row.set("index", key.second);
+                    receipt_row.set("receipt", proof->second);
+                    std::ofstream out(file.path(), std::ios::binary | std::ios::app);
+                    out << receipt_row.dump() << '\n';
+                    out.close();
+                    if (out) hit.receipt = proof->second;
+                }
+            }
+            if (idle && !idle()) break;
             auto keys=net::Json::array();
             std::map<std::string, FriendlyFireTotals> sums;
             for (const auto& [key, hit] : hits) {
@@ -280,6 +326,30 @@ public:
     }
 
 private:
+    static std::string resolve_receipt(const std::string& room, int victim, int attacker,
+                                       const std::string& victim_ticket, const std::string& attacker_ticket,
+                                       const std::string& token, const std::function<bool()>& idle) {
+        auto body = net::Json::object(), tickets = net::Json::array();
+        for (const auto& [seat, value] : {std::pair{victim, &victim_ticket}, std::pair{attacker, &attacker_ticket}}) {
+            auto ticket = net::Json::object();
+            ticket.set("seat", seat);
+            ticket.set("ticket", *value);
+            tickets.push(std::move(ticket));
+        }
+        body.set("gameSession", room);
+        body.set("viewerSeat", victim);
+        body.set("played", true);
+        body.set("friendlyFire", true);
+        body.set("tickets", std::move(tickets));
+        const auto response = net::voice_service::player_request("resolve", body.dump(), token, idle);
+        if (response.ok()) {
+            if (const auto json = net::Json::parse(response.social_json))
+                for (const auto& proof : (*json)["friendlyFire"].items())
+                    if (proof["seat"].as_number(-1) == attacker) return proof["receipt"].as_string();
+        }
+        return {};
+    }
+
     struct QueuedRow {
         std::string id, json;
         Destination destination;
@@ -317,7 +387,7 @@ private:
 
     void write_rows(std::stop_token stop) {
         std::map<std::string, std::unique_ptr<DamageFileLock>> locks;
-        bool sync_due = false;
+        bool sync_due = false, check_saved = bool(session_);
         for (;;) {
             std::deque<QueuedRow> batch;
             {
@@ -327,8 +397,16 @@ private:
                 });
                 if (idle_ && !idle_() && !stop.stop_requested()) continue;
                 batch.swap(queue_);
+                writing_ = !batch.empty() || sync_due;
             }
             if (batch.empty() && stop.stop_requested()) return;
+            if (check_saved && (!idle_ || idle_())) {
+                const auto [name, token] = session_();
+                if (!name.empty() && !token.empty()) {
+                    check_saved = false;
+                    sync_due |= has_records(folder_);
+                }
+            }
             if (batch.empty() && !sync_due) continue;
             std::error_code ec;
             std::filesystem::create_directories(folder_, ec);
@@ -365,8 +443,12 @@ private:
             if (sync_due && !stop.stop_requested() && (!idle_ || idle_())) {
                 sync_due = false;
                 const auto [name, token] = session_();
-                if (name.empty() || token.empty()) continue;
-                for (auto& job : pending(folder_, name)) {
+                const auto may_resolve = [&] {
+                    return !stop.stop_requested() && (!idle_ || idle_()) && session_().second == token;
+                };
+                auto jobs = name.empty() || token.empty() ? std::vector<Pending>{} : pending(folder_, name, token, may_resolve);
+                if (idle_ && !idle_()) sync_due = true;
+                for (auto& job : jobs) {
                     if ((idle_ && !idle_()) || stop.stop_requested()) {
                         sync_due = true;
                         break;
@@ -378,6 +460,11 @@ private:
                     }
                 }
             }
+            {
+                std::lock_guard guard(lock_);
+                writing_ = false;
+            }
+            cv_.notify_all();
         }
     }
 
@@ -386,6 +473,7 @@ private:
     std::function<std::pair<std::string, std::string>()> session_;
     std::mutex lock_;
     std::condition_variable_any cv_;
+    bool writing_ = false;
     std::deque<QueuedRow> queue_, staged_;
     std::jthread worker_;
 };

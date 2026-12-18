@@ -26,12 +26,23 @@ int main(int argc, char **argv) {
   CHECK(wait([&] { return social.ticket() == std::string(43, 'A'); }));
   std::array<std::string, 4> tickets{
       std::string(43, 'A'), std::string(43, 'B'), {}, {}};
-  social.context(0x1234567890abcdef, 0, tickets, true);
+  social.context(0x1234567890abcdef, 0, tickets);
   CHECK(wait([&] { return social.name(1) == "AllowedFriend"; }));
   CHECK(social.name(2).empty());
-  auto proof = [&] { return social.damage_receipt(0x1234567890abcdef, 1, tickets[0], tickets[1]); };
-  CHECK(wait([&] { return proof() == "sealed-room-identity"; }));
-  CHECK(social.damage_receipt(0x1234567890abcdef, 1, tickets[0], "replacement").empty());
+  social.set_match_active(true);
+  auto replacement = tickets;
+  replacement[2] = std::string(43, 'C');
+  social.context(0x1234567890abcdef, 0, replacement);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  CHECK(social.name(1) == "AllowedFriend");
+  CHECK(social.name(2).empty());
+  CHECK(social.ticket() == tickets[0]);
+  // Prepare the old roster before clearing it on leave.
+  social.finish_match(0x1234567890abcdef, 0, replacement);
+  social.context(0, -1, {});
+  social.set_match_active(false);
+  CHECK(social.name(1).empty());
+  const auto proof = [] { return "sealed-room-identity"; };
   CHECK(social.snapshot()["profile"]["username"].as_string().empty());
   social.command("state");
   CHECK(wait([&] {
@@ -54,6 +65,28 @@ int main(int argc, char **argv) {
     r.set("ko", ko);
     return r;
   };
+  {
+    const auto deferred = folder.parent_path() / "deferred-identity";
+    {
+      tools::DamageJournal journal(deferred);
+      journal.append(id, row("hit", 50, 12, false), tools::DamageJournal::Destination::pending_and_csv, true);
+      auto identity = row("identity", 50, 0, false);
+      identity.set("victimTicket", tickets[0]);
+      identity.set("attackerTicket", tickets[1]);
+      journal.append(id, identity, tools::DamageJournal::Destination::pending_and_csv, true);
+      CHECK(!std::filesystem::exists(deferred));
+      journal.publish_match();
+    }
+    CHECK(tools::DamageJournal::pending(deferred, "CasePlayer", account.access_token(), [] { return false; }).empty());
+    CHECK(tools::DamageJournal::pending(deferred, "AnotherAccount", account.access_token()).empty());
+    auto jobs = tools::DamageJournal::pending(deferred, "CasePlayer", account.access_token());
+    CHECK_EQ(jobs.size(), 1u);
+    if (!jobs.empty()) {
+      const auto& items = jobs.front().body["opponents"].items();
+      CHECK_EQ(items.size(), 1u);
+      if (!items.empty()) CHECK(items.front()["receipt"].as_string() == proof());
+    }
+  }
   {
     tools::DamageJournal journal(folder);
     auto first = row("hit", 100, 63, false);

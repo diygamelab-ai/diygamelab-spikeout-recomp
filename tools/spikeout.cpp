@@ -4768,7 +4768,7 @@ int main(int argc, char** argv) {
         const auto account = voice_account.sign_in();
         return std::pair{account.name, account.token};
     });
-    tools::PlayerSocial player_social(voice_account);
+    tools::PlayerSocial player_social(voice_account, automatic_idle);
     struct WaitingDamageIdentity {
         tools::FriendlyFireHit hit;
         std::chrono::steady_clock::time_point deadline;
@@ -4817,8 +4817,8 @@ int main(int argc, char** argv) {
             std::lock_guard guard(shared.friendly_fire_lock);
             confirmed.swap(shared.friendly_fire_hits);
         }
-        const auto receipt_for = [&](const auto& hit) {
-            return player_social.damage_receipt(hit.room, hit.attacker, hit.to.ticket, hit.from.ticket);
+        const auto has_tickets = [](const auto& hit) {
+            return !hit.from.ticket.empty() && !hit.to.ticket.empty();
         };
         std::optional<std::array<net::Session::DamagePlayer, net::kMaxSeats>> occupants;
         if (damage_room && netgame && netgame->session().session_id() == damage_room &&
@@ -4856,10 +4856,12 @@ int main(int argc, char** argv) {
                 damage_journal.append(damage_record, row, tools::DamageJournal::Destination::csv, true);
                 continue;
             }
-            const auto receipt = receipt_for(hit);
-            if (!receipt.empty()) row.set("receipt", receipt);
+            if (has_tickets(hit)) {
+                row.set("attackerTicket", hit.from.ticket);
+                row.set("victimTicket", hit.to.ticket);
+            }
             damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
-            if (receipt.empty() && hit.from.player && hit.to.player && damage_pending_identity.size() < 256)
+            if (!has_tickets(hit) && hit.from.player && hit.to.player && damage_pending_identity.size() < 256)
                 damage_pending_identity.push_back({std::move(hit), now + std::chrono::seconds(60)});
         }
         // Ticket delivery and resolution may follow the first hit. Only fill
@@ -4872,11 +4874,11 @@ int main(int argc, char** argv) {
                     if (player->ticket.empty() && (*occupants)[seat].player == player->player)
                         player->ticket = (*occupants)[seat].ticket;
             }
-            const auto receipt = receipt_for(hit);
-            if (receipt.empty()) return false;
+            if (!has_tickets(hit)) return false;
             auto row = damage_base_row(hit);
-            row.set("type", "receipt");
-            row.set("receipt", receipt);
+            row.set("type", "identity");
+            row.set("attackerTicket", hit.from.ticket);
+            row.set("victimTicket", hit.to.ticket);
             damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
             return true;
         });
@@ -5372,6 +5374,7 @@ int main(int argc, char** argv) {
             info.clock = tools::set_rtc_to_host(probe);
         }
         info.internet = netgame->internet; // (the room's kind, to every player: rollback on each, net_begin)
+        player_social.set_match_active(true);
         netgame->session().start(info);
         if (netgame->internet) { // (the seats with players: a game started alone has free ones to join)
             std::size_t taken = 0;
@@ -5453,6 +5456,7 @@ int main(int argc, char** argv) {
     std::function<void()> set_up_display; // (the 3D renderer for what the window shows: below, with the GPU)
     // The game started (ours or the host's): this window runs all its boards.
     auto net_begin = [&](const net::StartInfo& start) {
+        player_social.set_match_active(true);
         *shared.automatic_idle = false;
         netgame->initial_training_host = netgame->session().host_seat();
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
@@ -5700,6 +5704,11 @@ int main(int argc, char** argv) {
         for (const auto& path : recordings)
             shared.network_copies->observe(tools::net_record::u8path(path), *source);
     };
+    const auto finish_room_identity = [&] {
+        if (netgame && netgame->running && !shared.spectating && shared.local < net::kMaxSeats)
+            player_social.finish_match(netgame->session().session_id(), static_cast<int>(shared.local),
+                                       netgame->session().player_tickets());
+    };
     bool retry_automatic_reports = true;
     auto net_leave = [&](const char* why = "left") {
         if (!netgame) return;
@@ -5713,6 +5722,7 @@ int main(int argc, char** argv) {
             keep_game_reports();
         if (!netgame->session().removed_by_host()) parting();
         const auto training_source = completed_training_source();
+        finish_room_identity();
         const bool hosted = netgame->session().hosting();
         netgame->session().leave();
         // (ours: off this computer's own list at once, as the others' (kClosed). With players still in it the game goes on
@@ -5752,6 +5762,8 @@ int main(int argc, char** argv) {
                 for (const std::string& r : recordings) tools::problems::keep_inputs(report_folder, r);
         }
         net_game_on = false;
+        player_social.context(0, -1, {});
+        player_social.set_match_active(false);
         retry_automatic_reports = true;
         send_reports(); // (the game over: its numbers, inputs and any problem bundle sent, if the player said yes)
     };
@@ -10738,7 +10750,7 @@ int main(int argc, char** argv) {
                     else if (!shared.catching_up) me_watched = false;
                 }
                 int player_seat=-1;for(std::size_t s=0;s<seats.size();++s)if(seats[s].state==State::me)player_seat=static_cast<int>(s);
-                player_social.context(netgame->session().session_id(),player_seat,netgame->session().player_tickets(),netgame->running&&!shared.spectating);
+                player_social.context(netgame->session().session_id(), player_seat, netgame->session().player_tickets());
                 netgame->session().set_player_ticket(player_social.ticket());
                 for (std::size_t s = 0; s < seats.size(); ++s) {
                     const auto& v = seats[s];
@@ -11477,6 +11489,7 @@ int main(int argc, char** argv) {
     if (keep_reports) keep_game_reports();
     shared.live.stop();
     const auto closing_training = completed_training_source();
+    finish_room_identity();
     if (netgame) parting(), netgame->session().leave();
     stop_games();
     shared.net_rec.close();
@@ -11500,6 +11513,14 @@ int main(int argc, char** argv) {
     shared.direct = nullptr;
     direct_room.reset();
     finish_damage_match();
+    player_social.context(0, -1, {});
+    player_social.set_match_active(false);
+    if (netgame && netgame->running) {
+        // Use the current launch's account for the postgame proofs while it is still available.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        damage_journal.wait_for_finished(deadline);
+        player_social.wait_for_completed_rooms(deadline);
+    }
     shared.live.join();
 #ifdef SPIKEOUT_GPU
     if (live_request.valid()) {
