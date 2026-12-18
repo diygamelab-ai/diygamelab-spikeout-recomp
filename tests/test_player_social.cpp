@@ -8,7 +8,11 @@ int main(int argc, char **argv) {
   CHECK(argc == 3);
   if (argc != 3)
     return 2;
+#ifdef _WIN32
+  _putenv_s("SPIKEOUT_TEST_VOICE_SERVICE_URL", argv[1]);
+#else
   setenv("SPIKEOUT_TEST_VOICE_SERVICE_URL", argv[1], 1);
+#endif
   auto wait = [](auto fn) {
     for (int i = 0; i < 300; ++i) {
       if (fn())
