@@ -342,11 +342,11 @@ void TilegenRenderer::draw_line(std::span<const uint8_t> ram, const std::array<u
             const uint32_t colour = patch.pixels[static_cast<size_t>(line - patch.y) * patch.width + x - patch.x];
             const size_t home_index = static_cast<size_t>(line) * kWidth + x;
             if (patch.under_3d) {
-                top_[home_index] = 0;
+                if (!patch.preserve_foreground) top_[home_index] = 0;
                 const int sample = patch.background_sample_x;
                 bottom_[home_index] = !colour && sample >= 0 && sample <= kWidth - 8
                     ? bottom_[row + sample + (x & 7)] : colour;
-                if (!broadcast_top_.empty()) broadcast_top_[home_index] = 0;
+                if (!patch.preserve_foreground && !broadcast_top_.empty()) broadcast_top_[home_index] = 0;
             } else {
                 top_[home_index] = colour;
                 if (!broadcast_top_.empty()) broadcast_top_[home_index] = colour;

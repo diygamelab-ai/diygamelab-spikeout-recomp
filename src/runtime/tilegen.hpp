@@ -45,6 +45,7 @@ public:
         // With under_3d, zero pixels can restore the native scanline from a
         // clean eight-pixel strip outside the patch (including any gradient).
         int background_sample_x = -1;
+        bool preserve_foreground = false; // DIY background art must not erase native joining prompts.
     };
     void set_native_art(std::vector<NativeArtPatch> patches) { native_art_ = std::move(patches); }
 

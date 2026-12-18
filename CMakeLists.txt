@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.117
+    VERSION 0.2.118
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -902,6 +902,9 @@ if(SPIKEOUT_BUILD_TESTS)
     add_executable(spikeout_mikhail_sword_tests tests/test_main.cpp tests/test_mikhail_sword.cpp)
     target_link_libraries(spikeout_mikhail_sword_tests PRIVATE recomp_runtime spikeout_warnings)
     add_test(NAME mikhail_sword COMMAND spikeout_mikhail_sword_tests)
+    add_executable(spikeout_diy_entry_art_tests tests/test_main.cpp tests/test_diy_entry_art.cpp)
+    target_link_libraries(spikeout_diy_entry_art_tests PRIVATE recomp_runtime spikeout_warnings)
+    add_test(NAME diy_entry_art COMMAND spikeout_diy_entry_art_tests)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME original_recording_boundary COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify-original-recording.py")

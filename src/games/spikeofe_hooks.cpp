@@ -39,6 +39,7 @@
 #include "games/mikhail_name_mask.hpp"
 #include "games/mikhail_arcade_name.hpp"
 #include "games/mikhail_selection_portrait.hpp"
+#include "games/diy_mikhail_entry_art.hpp"
 #include "games/games.hpp"
 #include "games/native_character_art.hpp"
 #include "recomp/context.hpp"
@@ -984,6 +985,25 @@ void play_selection_cursor_sound(recomp::Context& c) {
 }
 
 void mikhail_hook(recomp::Context& c, uint32_t pc) {
+    if (pc == kCommitFighter || pc == kCommitContinue) {
+        c.diy_art_choice_known = true;
+        c.diy_art_choice_mikhail = c.mikhail_cursor && can_select_mikhail(c);
+    }
+    if (pc == kClearHook) {
+        int columns = 0, rows = 0;
+        if (layer_of(c, c.cpu.gpr[3], columns, rows) == 2) c.diy_entry_art_seen = false;
+    }
+    // Observe existing native entry draws without altering their timing or data.
+    if (pc == kDrawArcadePicture && c.cpu.lr == 0x12EB0) {
+        c.diy_entry_art_seen = true;
+        c.diy_entry_art_cycle = c.cycles();
+    }
+    if (pc == kDrawHook && c.cpu.gpr[26] >= 62 && c.cpu.gpr[27] >= 40) {
+        const auto map = c.cpu.gpr[23];
+        if (map < 0x39 || map > 0x3C) c.diy_entry_art_seen = false;
+    }
+
+
     if (pc == 0x3A98C) {
         const uint32_t player = c.cpu.gpr[14];
         if (!is_player(player)) return;
@@ -1618,6 +1638,10 @@ bool mikhail_continue_preview(recomp::Context& c) {
 } // namespace
 
 std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c, bool santa_hats) {
+    if (c.mikhail_enabled) {
+        auto entry = diy_mikhail_entry_art(c);
+        if (!entry.empty()) return entry;
+    }
     if ((c.read32(kContinueFlags) & kContinuePicking) || mikhail_continue_preview(c) || mikhail_preview_active(c))
         return native_mikhail_selection_art(c, santa_hats);
     const uint32_t local = c.read32(kLocalPlayer);
@@ -1679,6 +1703,7 @@ std::vector<TilegenRenderer::NativeArtPatch> native_character_selection_page(con
     auto cards = selection_patch(pixels, 24, 64, 240, 272, true);
     auto name = selection_patch(pixels, 288, 296, 192, 40, true);
     cards.background_sample_x = name.background_sample_x = 272;
+    cards.preserve_foreground = name.preserve_foreground = true;
     return {std::move(cards), std::move(name)};
 }
 
@@ -1690,7 +1715,7 @@ std::vector<TilegenRenderer::NativeArtPatch> native_mikhail_continue_page(Native
     // White's tile border and the flashing frame remain in the arcade layer.
     draw.rect(mikhail_x + 1, cell_y + 1, cell_size - 2, cell_size - 2, 0xFF000000);
     draw.portrait(mikhail_x + 1, cell_y + 1, cell_size - 2, cell_size - 2,
-                  art.portrait, art.portrait_source_width, art.portrait_source_height, 24);
+                  art.portrait, art.portrait_source_width, art.portrait_source_height, 0);
     std::vector<TilegenRenderer::NativeArtPatch> patches;
     for (const int slot : {0, 2, 3})
         patches.push_back(selection_patch(pixels, first_cell_x + slot * cell_stride, cell_y, cell_size, cell_size));
@@ -1709,22 +1734,13 @@ std::vector<TilegenRenderer::NativeArtPatch> native_mikhail_selection_art(recomp
     const bool selecting = mikhail_preview_active(c);
     const bool continuing = !selecting && mikhail_continue_preview(c);
     if (!selecting && !continuing) return {};
-    const uint32_t local = c.read32(kLocalPlayer);
-    const uint32_t seat = (local - kPlayerBase) / kPlayerStride;
-    const bool local_mikhail = is_player(local) && mikhail_seat(c, seat);
-    const auto& portrait = mikhail_portrait(c, continuing && local_mikhail ? mikhail_costume(c, seat) : 0, santa_hats);
-    if (portrait.empty()) return {};
+    (void)santa_hats; // Static artwork matches the original four fighter photos in every season.
     NativeCharacterArtSpec art{};
     art.name_mask = std::span{kMikhailNameMask};
     art.name_ink = 0xFFE8E8EC;
-    art.portrait = portrait;
-    art.portrait_source_width = art.portrait_source_height = kPortraitSize;
+    art.portrait = kMikhailSelectionPortrait;
+    art.portrait_source_width = art.portrait_source_height = kMikhailSelectionPortraitSize;
     if (continuing) return native_mikhail_continue_page(art);
-    // Approved DIY head-and-collar card. Keep the existing seasonal portrait and Continue art.
-    if (!santa_hats) {
-        art.portrait = kMikhailSelectionPortrait;
-        art.portrait_source_width = art.portrait_source_height = kMikhailSelectionPortraitSize;
-    }
     return native_character_selection_page(art, fighter_confirmation(c).flash);
 }
 } // namespace
