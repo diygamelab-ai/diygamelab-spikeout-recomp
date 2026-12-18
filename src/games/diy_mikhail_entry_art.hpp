@@ -8,8 +8,10 @@ namespace m3::games {
 inline std::vector<TilegenRenderer::NativeArtPatch> diy_mikhail_entry_art(recomp::Context& c) {
     using Patch = TilegenRenderer::NativeArtPatch;
     std::vector<Patch> patches;
-    if (!c.diy_entry_art_seen || c.cycles() < c.diy_entry_art_cycle ||
-        c.cycles() - c.diy_entry_art_cycle > 6000000) return patches;
+    // The native entry renderer itself returns while this flag is zero (0x12D18).
+    // Unlike a host observer/timer, guest RAM survives waits and rollback restores.
+    const auto entry_state = c.read8(0x10628C);
+    if (entry_state != 1 && entry_state != 2) return patches;
     const auto group = c.read32(0x104144);
     if (group < 0x110000 || group >= 0x120000) return patches;
     const unsigned count = c.read8(group + 0x51), local_index = c.read8(0x10065B);

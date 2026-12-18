@@ -236,9 +236,7 @@ public:
     std::shared_ptr<m3::games::SelectionIdle> selection_idle;
     uint64_t mikhail_page_first_frame = UINT64_MAX; // visual cursor transition only
     uint8_t mikhail_fighters = 0;
-    bool diy_entry_art_seen = false;
     bool diy_art_choice_known = false, diy_art_choice_mikhail = false;
-    uint64_t diy_entry_art_cycle = 0; // Presentation observer only; never part of shared game state.
     // Presentation cache derived from the loaded ROM, outside save/rollback state.
     std::array<std::array<std::vector<uint32_t>, 4>, 2> mikhail_portraits; // hat off/on, then costume
     // Positions drawn by the native HUD on this cabinet, keyed by fighter seat.

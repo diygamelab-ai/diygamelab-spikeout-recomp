@@ -1,6 +1,7 @@
 #include "test.hpp"
 #include "games/diy_mikhail_entry_art.hpp"
 #include "games/spikeofe_hooks.hpp"
+#include "runtime/state.hpp"
 namespace {
 struct Entry {
     m3::RomSet roms;
@@ -8,7 +9,7 @@ struct Entry {
     recomp::Context c{bus,{}};
     Entry(unsigned others) {
         c.mikhail_enabled=true;
-        c.diy_entry_art_seen=true;
+        c.write8(0x10628C,1);
         c.write32(0x104144,0x110000);
         c.write8(0x110051,static_cast<uint8_t>(others));
         c.write8(0x10065A,static_cast<uint8_t>(others+1));
@@ -52,11 +53,11 @@ TEST_CASE("DIY entry: own cutout is independent of unknown teammate identity") {
     const auto p=m3::games::diy_mikhail_entry_art(e.c);
     CHECK_EQ(p.size(),1u);
     if(!p.empty()){CHECK_EQ(p[0].width,288);CHECK_EQ(p[0].height,384);}
-    e.c.diy_entry_art_seen=false;
+    e.c.write8(0x10628C,0);
     CHECK(m3::games::diy_mikhail_entry_art(e.c).empty());
 }
 TEST_CASE("DIY static portraits: season does not change selection or Continue photos") {
-    Entry e(0);e.c.bus.inputs.controls2=0x7F;e.c.mikhail_cursor=true;
+    Entry e(0);e.c.write8(0x10628C,0);e.c.bus.inputs.controls2=0x7F;e.c.mikhail_cursor=true;
     e.c.write16(0x104008,0x0501);
     const auto normal=m3::games::native_character_art(e.c,false);
     const auto seasonal=m3::games::native_character_art(e.c,true);
@@ -95,4 +96,34 @@ TEST_CASE("DIY entry: confirmed Mikhail actor does not replace another White pla
     const auto p=m3::games::diy_mikhail_entry_art(e.c);
     CHECK_EQ(p.size(),1u);
     if(!p.empty()){CHECK_EQ(p[0].x,320);CHECK_EQ(p[0].y,192);}
+}
+
+TEST_CASE("DIY entry: long native waits do not expire confirmed artwork") {
+    Entry e(1);e.c.write8(0x140125,4);e.c.write32(0x1A4050,0xFFF2C29C);
+    const auto before=m3::games::diy_mikhail_entry_art(e.c);
+    e.c.limit_blocks(100);e.c.tick(0,7000000);
+    const auto after=m3::games::diy_mikhail_entry_art(e.c);
+    CHECK_EQ(before.size(),2u);CHECK_EQ(after.size(),before.size());
+    for(size_t i=0;i<before.size() && i<after.size();++i)CHECK(before[i].pixels==after[i].pixels);
+}
+TEST_CASE("DIY entry: restored host caches do not hide a still active native entry screen") {
+    Entry e(1);e.c.write32(0x1A0050,0xFFF2C29C);e.c.write32(0x1A4050,0xFFF2C29C);
+    const auto before=m3::games::diy_mikhail_entry_art(e.c);
+    m3::State saved;e.c.state(saved);
+    m3::State loaded(saved.data());e.c.state(loaded);
+    const auto after=m3::games::diy_mikhail_entry_art(e.c);
+    CHECK_EQ(before.size(),2u);CHECK_EQ(after.size(),before.size());
+    for(size_t i=0;i<before.size() && i<after.size();++i)CHECK(before[i].pixels==after[i].pixels);
+    e.c.write8(0x10628C,0);CHECK(m3::games::diy_mikhail_entry_art(e.c).empty());
+}
+TEST_CASE("DIY entry: four confirmed Mikhail pictures remain stable through waits and restores") {
+    Entry e(3);e.c.write8(0x140125,4);
+    for(unsigned index=2;index<=4;++index)e.c.write8(0x141000+index*0x100+0x25,4);
+    const auto before=m3::games::diy_mikhail_entry_art(e.c);CHECK_EQ(before.size(),4u);
+    e.c.limit_blocks(100);e.c.tick(0,7000000);
+    m3::State saved;e.c.state(saved);m3::State loaded(saved.data());e.c.state(loaded);
+    e.c.write8(0x10628C,2);
+    const auto after=m3::games::diy_mikhail_entry_art(e.c);CHECK_EQ(after.size(),4u);
+    for(size_t i=0;i<before.size() && i<after.size();++i)CHECK(before[i].pixels==after[i].pixels);
+    e.c.write8(0x10628C,0);CHECK(m3::games::diy_mikhail_entry_art(e.c).empty());
 }

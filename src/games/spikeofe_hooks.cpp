@@ -989,21 +989,6 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         c.diy_art_choice_known = true;
         c.diy_art_choice_mikhail = c.mikhail_cursor && can_select_mikhail(c);
     }
-    if (pc == kClearHook) {
-        int columns = 0, rows = 0;
-        if (layer_of(c, c.cpu.gpr[3], columns, rows) == 2) c.diy_entry_art_seen = false;
-    }
-    // Observe existing native entry draws without altering their timing or data.
-    if (pc == kDrawArcadePicture && c.cpu.lr == 0x12EB0) {
-        c.diy_entry_art_seen = true;
-        c.diy_entry_art_cycle = c.cycles();
-    }
-    if (pc == kDrawHook && c.cpu.gpr[26] >= 62 && c.cpu.gpr[27] >= 40) {
-        const auto map = c.cpu.gpr[23];
-        if (map < 0x39 || map > 0x3C) c.diy_entry_art_seen = false;
-    }
-
-
     if (pc == 0x3A98C) {
         const uint32_t player = c.cpu.gpr[14];
         if (!is_player(player)) return;
