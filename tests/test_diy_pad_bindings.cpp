@@ -195,6 +195,28 @@ int main(int argc, char** argv) {
         clear_diy_bot(s, 0, true); CHECK_EQ(s.bot_keys[0], SDL_SCANCODE_7); CHECK_EQ(s.bot_buttons[0], 0);
         s.bot_buttons[0] = b; clear_diy_bot(s, 0, false); CHECK_EQ(s.bot_keys[0], 0); CHECK_EQ(s.bot_buttons[0], b);
     }
+    // Guide and Esc still cancel the original Controls capture; they must not write a binding.
+    for (const auto kind : {DiyPadKind::Action, DiyPadKind::Voice}) {
+        for (bool guide : {false, true}) {
+            auto s = empty();
+            const DiyPadTarget target{kind, 0, kind == DiyPadKind::Action ? thank : 0u};
+            bool changed = false;
+            menu.open({"Controls", "", {}});
+            capture_diy_pad(menu, s, target, SDL_GetGamepadID(p1), "Press input", [&] { changed = true; });
+            SDL_Event cancel{};
+            if (guide) {
+                cancel.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                cancel.gbutton.which = SDL_GetGamepadID(p1);
+                cancel.gbutton.button = SDL_GAMEPAD_BUTTON_GUIDE;
+            } else {
+                cancel.type = SDL_EVENT_KEY_DOWN;
+                cancel.key.scancode = SDL_SCANCODE_ESCAPE;
+            }
+            menu.handle_event(cancel);
+            CHECK(!menu.capturing()); CHECK(!changed); CHECK_EQ(saved_code(s, target), 0);
+            menu.close();
+        }
+    }
     // Original permanent shortcuts remain occupied; no original code or runtime behavior is removed.
     for (const auto button : {SDL_GAMEPAD_BUTTON_GUIDE, SDL_GAMEPAD_BUTTON_TOUCHPAD}) {
         auto s = empty(); CHECK_EQ(diy_pad_occupied(s, {DiyPadKind::Action, 0, thank}, pad_button(button)), "Menu");

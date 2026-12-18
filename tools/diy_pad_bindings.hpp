@@ -76,6 +76,9 @@ template <class Menu, class Changed>
 inline void capture_diy_pad(Menu& menu, Settings& settings, DiyPadTarget target, SDL_JoystickID id,
                             std::string prompt, Changed changed) {
     menu.capture(std::move(prompt), [&, target, id, changed](const SDL_Event& event) {
+        // Preserve the original Controls capture's Guide cancellation.
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.which == id &&
+            event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true;
         const int code = diy_pad_event(event, id);
         if (!code) return false;
         const auto occupied = diy_pad_occupied(settings, target, code);
