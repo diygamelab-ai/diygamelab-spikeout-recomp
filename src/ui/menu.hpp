@@ -247,7 +247,9 @@ public:
     // Draws the menu (when open) and the frame rate over the swapchain, in the command buffer
     // the window's picture was drawn in (gpu::Presenter's overlay).
     void render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t width, uint32_t height);
-    void set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player);
+    void set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player,
+                      const HudTeammateNames& teammate_names);
+    void set_teammate_hud_bars(const HudTeammateBars& bars, int extend);
     bool capture_play_hud(uint32_t width, uint32_t height, std::span<const HudViewport> views,
                           std::string_view version, std::vector<HudPixel>& result);
 
@@ -255,7 +257,7 @@ public:
 
 private:
     void render_play_hud(SDL_GPUCommandBuffer*, SDL_GPUTexture*, uint32_t, uint32_t,
-                         std::span<const HudViewport>, std::string_view version = {});
+                         std::span<const HudViewport>, std::string_view version = {}, bool in_window = false);
     friend struct MenuListener;
     void build();
     void show_help();

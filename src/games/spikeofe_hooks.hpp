@@ -36,6 +36,8 @@ void install_spikeout_hooks(recomp::Context& c);
 void spikeout_hook(recomp::Context& c, uint32_t pc, void* user);
 // Texture upload headers for the hair of each playable Mikhail, indexed by seat. Zero means no Mikhail.
 std::array<uint32_t, 4> mikhail_hair_atlases(recomp::Context& c);
+// DIY overlay observer. The native call draws the bar even when the character name blinks.
+inline constexpr uint32_t kObserveTeammateBar = 0x1AD10;
 std::vector<TilegenRenderer::NativeArtPatch> native_character_art(recomp::Context& c, bool santa_hats = false);
 // Replaces the native White selection model with Mikhail's ROM 3D geometry.
 // The texture memory is immutable and may also be read by the window's GPU thread.
@@ -47,6 +49,17 @@ bool render_mikhail_selection(recomp::Context& c, Real3dRenderer& renderer, uint
 // (recomp::Context::skip_loop: the same state, its time not spent). On unless turned off (gamerun and spikeout
 // --no-idle-skip, SPIKEOUT_NO_IDLE_SKIP=1); every board of a process alike.
 void set_idle_skip(bool on);
+
+// The yellow frame is drawn only when the in-game map is open.
+inline constexpr int kNativeMapLeft = 343;
+inline bool native_map_open(const TilegenRenderer& tilegen) {
+    const auto top = tilegen.top();
+    const auto border_colour = [](uint32_t p) {
+        return ((p >> 16) & 255u) > 160 && ((p >> 8) & 255u) > 80 && (p & 255u) < 80;
+    };
+    return border_colour(top[230 * TilegenRenderer::kWidth + kNativeMapLeft]) &&
+           border_colour(top[377 * TilegenRenderer::kWidth + 400]);
+}
 
 // The radar (m3::Real3dSceneBuilder::set_hud_viewport): the first viewport (culling RAM 0x800000) at priority 3,
 // over the whole screen (G and S its marks); at priority 0 the same viewport is the game's main scene (cut scenes).

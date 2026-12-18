@@ -205,6 +205,9 @@ struct Menu::Impl {
     Rml::ElementDocument* hud_doc = nullptr;
     std::string hud_markup, net_brand_version;
     HudPlayer hud_player;
+    HudTeammateNames hud_teammate_names;
+    HudTeammateBars hud_teammate_bars;
+    int hud_teammate_extend = 0;
     bool hud_visible = false;
     int hud_extend = 0;
     int hud_left_shift = 0;
@@ -1573,15 +1576,22 @@ bool Menu::handle_event(const SDL_Event& e) {
     }
 }
 
-void Menu::set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player) {
+void Menu::set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player,
+                        const HudTeammateNames& teammate_names) {
     impl_->hud_visible = visible;
     impl_->hud_extend = extend;
     impl_->hud_left_shift = std::clamp(hud_shift, 0, extend);
     impl_->hud_player = player;
+    impl_->hud_teammate_names = teammate_names;
+}
+
+void Menu::set_teammate_hud_bars(const HudTeammateBars& bars, int extend) {
+    impl_->hud_teammate_bars = bars;
+    impl_->hud_teammate_extend = extend;
 }
 
 void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t width, uint32_t height,
-                          std::span<const HudViewport> views, std::string_view version) {
+                          std::span<const HudViewport> views, std::string_view version, bool in_window) {
     if (!impl_->hud_doc) return;
     std::string markup;
     const auto px = [](float v) { return std::to_string(std::lround(v)) + "px"; };
@@ -1678,6 +1688,39 @@ void Menu::render_play_hud(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, ui
             }
         }
     }
+    if (in_window) {
+        const int extend = impl_->hud_teammate_extend;
+        const float full_width = static_cast<float>(496 + 2 * extend);
+        const float scale = std::min(static_cast<float>(width) / full_width, static_cast<float>(height) / 384);
+        const float left = (static_cast<float>(width) - full_width * scale) / 2;
+        const float top = (static_cast<float>(height) - 384 * scale) / 2;
+        for (std::size_t seat = 0; seat < impl_->hud_teammate_bars.size(); ++seat) {
+            const auto& bar = impl_->hud_teammate_bars[seat];
+            const auto& name = impl_->hud_teammate_names[seat];
+            if (bar.right == 0 || name.empty()) continue;
+            constexpr float gap = 4, margin = 3, max_column = 128;
+            const int preferred = std::max(1, static_cast<int>(std::lround(12 * scale)));
+            const int minimum = std::max(1, static_cast<int>(std::lround(9 * scale)));
+            float name_x = static_cast<float>(extend + bar.right) + gap;
+            const float right = bar.name_right_limit > 0
+                ? static_cast<float>(extend + bar.name_right_limit) : full_width;
+            float column = std::min(max_column, right - name_x - margin);
+            int size = hud_name_size(name, preferred, static_cast<int>(column * scale));
+            const bool before_fighter = column <= 0 || size < minimum;
+            if (before_fighter) {
+                const float end = static_cast<float>(extend + bar.fighter_left) - gap;
+                column = std::min(max_column, end - margin);
+                if (column <= 0) continue;
+                name_x = end - column;
+                size = std::max(minimum, hud_name_size(name, preferred, static_cast<int>(column * scale)));
+            }
+            markup += "<div class='hud-text' style='left:" + px(left + name_x * scale) +
+                      ";top:" + px(top + static_cast<float>(bar.top + 1) * scale) + ";width:" + px(column * scale) +
+                      (before_fighter ? ";text-align:right" : ";text-align:left") +
+                      ";line-height:" + px(14 * scale) + ";overflow:hidden;text-overflow:ellipsis;font-size:" +
+                      px(static_cast<float>(size)) + ";'>" + escape(name) + "</div>";
+        }
+    }
     if (markup != impl_->hud_markup) {
         impl_->hud_doc->GetElementById("players")->SetInnerRML(markup);
         impl_->hud_markup = std::move(markup);
@@ -1770,7 +1813,7 @@ void Menu::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t
                                static_cast<int>(std::lround((height - 384 * scale) / 2)),
                                static_cast<int>(std::lround(496 * scale)), static_cast<int>(std::lround(384 * scale)),
                                impl_->hud_player};
-        render_play_hud(cmd, swapchain, width, height, {&view, 1});
+        render_play_hud(cmd, swapchain, width, height, {&view, 1}, {}, true);
     }
     if ((!open_ && !fps_shown_ && !net_shown_ && !loading_shown_ && !banner_shown_ && !cover_shown_ && !report_sent_shown_ && impl_->net_brand_version.empty()) || !impl_->ctx) return;
     impl_->ctx->SetDimensions(Rml::Vector2i(static_cast<int>(width), static_cast<int>(height)));

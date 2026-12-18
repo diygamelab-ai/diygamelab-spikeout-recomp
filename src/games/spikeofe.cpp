@@ -174,7 +174,8 @@ constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795C
                                0x0003D9A4u, 0x0003DA40u, 0x0003A2C0u, 0x0003A5ACu,
                                0x0003AF24u, 0x0003B0B0u,
                                0x0003A98Cu, 0x0003AE60u,
-                               kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt
+                               kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt,
+                               kObserveTeammateBar
 #ifdef SPIKEOUT_TEST_COURSE
                                , 0x00059C7Cu // the native Area entry, before it consumes r3
                                , 0x0004B494u // the arcade link's late-join check

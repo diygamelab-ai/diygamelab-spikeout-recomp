@@ -1,4 +1,5 @@
 #include "games/spikeofe_test_course.hpp"
+#include "games/spikeofe_hooks.hpp"
 
 #include "recomp/context.hpp"
 #include "runtime/bus.hpp"
@@ -418,15 +419,6 @@ void TestCourse::clear_photo_banner(TilegenRenderer& tilegen) const {
     // The arcade's two-line gate banner can cover hats when a standing
     // fighter warms up. The clock and player HUD are above this band.
     tilegen.clear_top_rows(96, 172);
-}
-
-bool TestCourse::native_map_open(const TilegenRenderer& tilegen) const {
-    const auto top = tilegen.top();
-    const auto border_colour = [](uint32_t p) {
-        return ((p >> 16) & 255u) > 160 && ((p >> 8) & 255u) > 80 && (p & 255u) < 80;
-    };
-    return border_colour(top[230 * TilegenRenderer::kWidth + 343]) &&
-           border_colour(top[377 * TilegenRenderer::kWidth + 400]);
 }
 
 void TestCourse::paint_native_map(Bus& bus, const TilegenRenderer& tilegen, std::span<uint32_t> pixels,

@@ -325,6 +325,9 @@ class Sound;
 struct Screen {
     std::vector<uint32_t> frame = std::vector<uint32_t>(kWidth * kHeight, 0xFF000000u); // last finished frame
     uint64_t frame_number = 0;
+#ifdef SPIKEOUT_GPU
+    ui::HudTeammateBars teammate_bars;
+#endif
     std::string stopped; // why the game stopped, once it has
     // Cabinet inputs and local appeal buttons in one word, written and read whole (the window's
     // thread reads the keys and pads, the game's thread takes them at its frame's start: one moment's buttons, never
@@ -451,6 +454,9 @@ struct Shared {
         uint64_t number = 0;
         uint64_t version = 0; // the same frame made again (paused, for a new picture shape): drawn again
         int extend = 0; // the widescreen extension the scene was built with
+#ifdef SPIKEOUT_GPU
+        ui::HudTeammateBars teammate_bars, wide_teammate_bars;
+#endif
     } gpu_frame;
     // Texture RAM rows the game wrote, copied for the window (its copy kept
     // up to date with them; the GPU given only them).
@@ -1347,6 +1353,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     const auto live_views = [&] {
         return (networked || ring != nullptr) && shared.one_board_frame == ~0ull ? shared.boards : std::size_t{1};
     };
+#ifdef SPIKEOUT_GPU
+    ui::HudTeammateBars teammate_bars{}, wide_teammate_bars{};
+#endif
     timing.on_display_line = [&](uint32_t line) {
         if (line == 0 && shared.spectating && shared.watched != shown) { // (a spectator's view changed: from this frame)
             shown = shared.watched;
@@ -1368,6 +1377,29 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (line == 0) {
                 tilegen.begin_frame(preview_picture || (live_picture && (live_views() > 1 || shared.live_direct_views > 1)));
                 tilegen.set_native_art(m3::games::native_character_art(c, shared.christmas_decorations));
+#ifdef SPIKEOUT_GPU
+                teammate_bars = {};
+                wide_teammate_bars = {};
+                if (networked && c.read16(0x10400A) == 0x0709) {
+                    constexpr int fighter_name_width = 9 * 8, bar_width = 8 * 8, bar_height = 2 * 8;
+                    const auto& sides = bus.tile_sides();
+                    for (std::size_t seat = 0; seat < teammate_bars.size(); ++seat) {
+                        const auto position = c.teammate_bar_tiles[seat];
+                        if (!position) continue;
+                        const int x = (position & 127) * 4;
+                        const int y = (position >> 7) * 8;
+                        const int fighter_left = x - fighter_name_width;
+                        const int right = x + bar_width;
+                        if (fighter_left < 0 || right > kWidth || y + bar_height > kHeight ||
+                            !sides.hud_teammate(0, y / 8, x / 8)) continue;
+                        teammate_bars[seat] = {fighter_left, right, y};
+                        const auto side = sides.hud(0, y / 8, (right - 1) / 8);
+                        const int shift = side == m3::TileSides::kHudLeft ? -tilegen.hud_shift() :
+                                          side == m3::TileSides::kHudRight ? tilegen.hud_shift() : 0;
+                        wide_teammate_bars[seat] = {fighter_left + shift, right + shift, y};
+                    }
+                }
+#endif
             }
             tilegen.draw_line(bus, static_cast<int>(line));
             const double drawn = std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
@@ -1554,6 +1586,13 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     bool built_christmas_decorations = false;
     const m3::Real3d* selection_textures = nullptr;
     uint64_t rebuilt = 0;  // frames made again, paused (GpuFrame::version)
+#ifdef SPIKEOUT_GPU
+    const auto window_hud_bars = [&](ui::HudTeammateBars bars, int map_shift) {
+        if (networked && m3::games::native_map_open(tilegen))
+            for (auto& bar : bars) bar.name_right_limit = m3::games::kNativeMapLeft + map_shift;
+        return bars;
+    };
+#endif
     // The frame for the window: its scene and 2D layers (widescreen: made as wide).
     auto build_gpu_frame = [&] {
         built_extend = shared.extend;
@@ -1583,6 +1622,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         game_camera.read(bus.ram(), gpu_frame.scene);
 #endif
         gpu_frame.extend = builder.extend();
+#ifdef SPIKEOUT_GPU
+        gpu_frame.teammate_bars = window_hud_bars(teammate_bars, 0);
+        gpu_frame.wide_teammate_bars = tilegen.extend() == gpu_frame.extend
+            ? window_hud_bars(wide_teammate_bars, tilegen.hud_shift()) : gpu_frame.teammate_bars;
+#endif
         gpu_frame.bottom.assign(tilegen.bottom().begin(), tilegen.bottom().end());
         gpu_frame.top.assign(tilegen.top().begin(), tilegen.top().end());
         if (gpu_frame.extend > 0) {
@@ -1855,6 +1899,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (early_inputs) pace(); else paced_after = true;
             std::lock_guard<std::mutex> guard(shared.lock);
             out.frame.swap(screen);
+#ifdef SPIKEOUT_GPU
+            out.teammate_bars = window_hud_bars(teammate_bars, 0);
+#endif
             out.frame_number = timing.frames();
         }
         if (pictured && !unseen && !skip_this) { // (network play: only the shown board; another's frame would wake the window for nothing to show)
@@ -4235,6 +4282,7 @@ int main(int argc, char** argv) {
     };
     set_up_3d();
     Shared::GpuFrame gpu_frame; // the frame the window shows
+    ui::HudTeammateBars shown_teammate_bars{};
     // Smooth motion: the frame before it (its scene and number), when the
     // newest came, the display clock (in frames), the last picture's time,
     // and the scene between the two.
@@ -4670,6 +4718,9 @@ int main(int argc, char** argv) {
         shown_number = {};
 #ifdef SPIKEOUT_GPU
         gpu_frame.number = 0;
+        gpu_frame.teammate_bars = {};
+        gpu_frame.wide_teammate_bars = {};
+        shown_teammate_bars = {};
         drawn_number = 0;
 #endif
         reported = 0;
@@ -9754,6 +9805,7 @@ int main(int argc, char** argv) {
         if (now >= hud_refresh_at) {
             hud_refresh_at = now + std::chrono::milliseconds(50);
             std::array<ui::HudPlayer, net::kMaxSeats> players{};
+            ui::HudTeammateNames teammate_names;
             using Activity = tools::VoiceChat::Activity;
             const bool voice_enabled = room_voice && settings.voice_chat && !mute;
             const auto show_voice = [&](ui::HudPlayer& player, std::size_t s) {
@@ -9803,11 +9855,13 @@ int main(int argc, char** argv) {
                 for (std::size_t s = 0; s < seats.size(); ++s) {
                     const auto& seat = seats[s];
                     if (seat.state != State::me && seat.state != State::playing && seat.state != State::joining) continue;
-                    if (!shared.hud_playing[s]) continue;
-                    players[s].local = seat.state == State::me;
-                    players[s].name = seat.display_name.empty()
-                        ? (seat.state == State::me ? player_name(settings) : tools::clean_name(seat.name))
+                    const bool local = seat.state == State::me;
+                    teammate_names[s] = seat.display_name.empty()
+                        ? (local ? player_name(settings) : tools::clean_name(seat.name))
                         : seat.display_name;
+                    if (!shared.hud_playing[s]) continue;
+                    players[s].local = local;
+                    players[s].name = teammate_names[s];
                     show_voice(players[s], s);
                 }
             }
@@ -9823,7 +9877,8 @@ int main(int argc, char** argv) {
                 }
             }
             const int hud_extend = shared.gpu_3d ? shared.extend.load() : 0;
-            menu.set_play_hud(network_playing || direct_running, hud_extend, shared.hud_by.load(), players[shown_seat]);
+            menu.set_play_hud(network_playing || direct_running, hud_extend, shared.hud_by.load(), players[shown_seat],
+                              teammate_names);
             if (shared.live.running() && !network_playing && !direct_running) {
                 players[0].name = player_name(settings);
                 players[0].local = true;
@@ -10991,6 +11046,9 @@ int main(int argc, char** argv) {
                 Screen& s = shared.screens[b];
                 if (s.frame_number != shown_number[b]) {
                     place(shared.netplay ? 0 : b, s.frame);
+#ifdef SPIKEOUT_GPU
+                    if (shared.netplay) shown_teammate_bars = s.teammate_bars;
+#endif
                     if (b == (shared.netplay ? shared.local : 0)) {
                         fps_frames += s.frame_number - shown_number[b];
                         ++frames_shown;
@@ -11283,6 +11341,8 @@ int main(int argc, char** argv) {
                 const int extend = real3d_gpu->extend();
                 const bool wide = extend > 0 && extend == gpu_frame.extend &&
                                   gpu_frame.bottom_wide.size() == static_cast<std::size_t>(kWidth + 2 * extend) * kHeight;
+                menu.set_teammate_hud_bars(wide ? gpu_frame.wide_teammate_bars : gpu_frame.teammate_bars,
+                                           wide ? extend : 0);
                 if (wide)
                     presenter->present_layers(gpu_frame.bottom_wide, gpu_frame.top_wide, real3d_gpu->display_image(), kWidth,
                                               kHeight, extend, sky_shift_x, sky_shift_y);
@@ -11310,11 +11370,13 @@ int main(int argc, char** argv) {
                     smooth_log_present += std::chrono::duration<double>(presented_at - drawn_at).count();
                 }
             } else {
+                menu.set_teammate_hud_bars({}, 0);
                 presenter->present(shown, width, height);
             }
             continue;
         }
         if (on_gpu) {
+            menu.set_teammate_hud_bars(shown_teammate_bars, 0);
             presenter->present(shown, width, height); // waits for the display (vsync)
             continue;
         }

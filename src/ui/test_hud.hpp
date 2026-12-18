@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -16,6 +17,14 @@ struct HudPlayer {
     std::string voice_status; // local voice authorization/status, below the microphone
     bool operator==(const HudPlayer&) const = default;
 };
+
+struct HudTeammateBar {
+    int fighter_left = 0, right = 0, top = 0; // arcade pixels, with the widescreen HUD shift applied
+    int name_right_limit = 0; // first occupied pixel to the right, or zero for the screen edge
+};
+
+using HudTeammateBars = std::array<HudTeammateBar, 4>;
+using HudTeammateNames = std::array<std::string, 4>;
 
 struct HudViewport {
     int x = 0, y = 0, width = 0, height = 0;

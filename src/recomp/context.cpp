@@ -186,6 +186,7 @@ void Context::state(m3::State& s) {
     }
     if (s.loading()) {
         teammate_name_tiles.fill(0);
+        teammate_bar_tiles.fill(0);
         mikhail_cursor = false;
         mikhail_fighters = 0;
         for (auto& m : mikhail_controls) {

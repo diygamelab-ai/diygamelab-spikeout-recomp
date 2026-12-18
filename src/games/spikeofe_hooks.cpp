@@ -1376,9 +1376,16 @@ void hook(recomp::Context& c, uint32_t pc) {
         }
         return;
     }
+    if (pc == kObserveTeammateBar) {
+        const uint32_t seat = c.cpu.gpr[4] & 0xFF;
+        if (seat < c.teammate_bar_tiles.size())
+            c.teammate_bar_tiles[seat] = static_cast<uint16_t>(c.cpu.gpr[11]);
+        return;
+    }
     // The arcade chooses each teammate's name position even when no custom
     // fighter is present. Keep that position available to every art provider.
     if (pc == 0x1A804) {
+        c.teammate_bar_tiles.fill(0);
         c.teammate_name_tiles.fill(0);
     } else if (pc == kDrawArcadePicture && c.cpu.lr == 0x1AC58) {
         const uint32_t seat = c.cpu.gpr[23];
