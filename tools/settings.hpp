@@ -143,6 +143,7 @@ struct Settings {
     std::array<int, 9> bot_buttons{};
     int voice_key = 0;
     int voice_button = 0;
+    int voice_pad_player = 0; // Owner of the existing single controller binding; old files belong to P1.
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
     std::string player_name;
     std::string player_display_name;
@@ -373,9 +374,10 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get("voice_volume", s.voice_volume, 0, 500);
     for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
         get(("bot_key_" + std::to_string(i)).c_str(), s.bot_keys[i], 0, SDL_SCANCODE_COUNT - 1);
-        get(("bot_button_" + std::to_string(i)).c_str(), s.bot_buttons[i], 0, SDL_GAMEPAD_BUTTON_COUNT);
+        get(("bot_button_" + std::to_string(i)).c_str(), s.bot_buttons[i], 0, kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2 - 1);
     }
     get("voice_key", s.voice_key, 0, SDL_SCANCODE_COUNT - 1);
+    get("voice_pad_player", s.voice_pad_player, 0, 1);
     if (auto it = v.find("voice_button"); it != v.end()) {
         const auto& text = it->second;
         int code = 0;
@@ -476,6 +478,7 @@ inline std::string settings_text(const Settings& s) {
     o << "voice_key_revision = 1\n";
     o << "pad_defaults_revision = 1\n";
     o << "voice_button = " << s.voice_button << "\n";
+    o << "voice_pad_player = " << s.voice_pad_player << "\n";
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a) o << "p" << p + 1 << "_" << kActionKeys[a] << " = " << s.keys[p][a] << "\n";
     for (std::size_t p = 0; p < 2; ++p) {

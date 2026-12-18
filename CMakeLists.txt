@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.122
+    VERSION 0.2.123
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -874,6 +874,21 @@ if(SPIKEOUT_BUILD_TESTS)
         target_include_directories(spikeout_controller_bindings_tests PRIVATE tools src)
         target_link_libraries(spikeout_controller_bindings_tests PRIVATE SDL3::SDL3 spikeout_warnings)
         add_test(NAME controller_bindings COMMAND spikeout_controller_bindings_tests)
+        if(TARGET m3ui)
+            add_executable(spikeout_diy_pad_tests tests/test_diy_pad_bindings.cpp)
+            target_include_directories(spikeout_diy_pad_tests PRIVATE tools src)
+            target_link_libraries(spikeout_diy_pad_tests PRIVATE m3ui spikeout_warnings)
+            add_test(NAME diy_pad_bindings COMMAND spikeout_diy_pad_tests)
+            if(TARGET spikeout-jit)
+                add_executable(spikeout_diy_pad_game_tests tests/test_diy_pad_game.cpp)
+                target_compile_definitions(spikeout_diy_pad_game_tests PRIVATE
+                    SPIKEOUT_JIT SPIKEOUT_GPU SPIKEOUT_TEAMMATES SPIKEOUT_DIY_GAME_SOURCE="${diy_window_source}")
+                get_target_property(diy_pad_game_libraries spikeout-jit LINK_LIBRARIES)
+                target_link_libraries(spikeout_diy_pad_game_tests PRIVATE ${diy_pad_game_libraries})
+                spikeout_window_app(spikeout_diy_pad_game_tests)
+                add_test(NAME diy_pad_game_input COMMAND spikeout_diy_pad_game_tests)
+            endif()
+        endif()
     endif()
     if(TARGET SDL3_image::SDL3_image-static)
         add_executable(spikeout_live_art_tests tests/test_live_art.cpp)
