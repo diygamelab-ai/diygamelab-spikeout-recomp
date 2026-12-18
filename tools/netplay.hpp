@@ -1124,6 +1124,19 @@ inline void lobby_pump(net::LobbyClient& lobby, net::Session& session) {
         if ((*m)["t"].as_string() == "joiner") session.expect(parse_addresses((*m)["candidates"]), (*m)["country"].as_string());
 }
 
+// A headless host's current roster after its listing was restored. This is
+// sampled only on restoration; it adds no polling to the gameplay threads.
+inline void lobby_refresh_counts(net::LobbyClient& lobby, const net::Session& session) {
+    int taken = 0;
+    for (const auto& player : session.players()) taken += !player.empty();
+    net::Json state = net::Json::object();
+    state.set("t", "update");
+    state.set("taken", taken);
+    state.set("started", session.running());
+    state.set("watchers", static_cast<int>(session.watching()));
+    lobby.send(state);
+}
+
 // Introductions exchange addresses only. A game join is a subsequent Session operation.
 inline void lobby_introduce(net::LobbyClient& lobby, const net::Session& session, const std::string& code, bool watch) {
     net::Json m = net::Json::object();

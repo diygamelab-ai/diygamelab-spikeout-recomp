@@ -10525,6 +10525,13 @@ int main(int argc, char** argv) {
         if (netgame) {
             if (netgame->host && netgame->internet && netgame->ready) { // (a game in progress too: players join it)
                 tools::lobby_pump(netgame->lobby, netgame->session());
+                if (const auto code = netgame->lobby.take_relisted_code()) {
+                    {
+                        std::lock_guard guard(netgame->lock);
+                        netgame->code = *code;
+                    }
+                    netgame->set_status("Lobby connection restored: room registered again");
+                }
                 std::size_t taken = 0;
                 for (const auto& seat : netgame->session().seats()) {
                     using State = net::Session::SeatView::State;

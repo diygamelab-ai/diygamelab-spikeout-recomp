@@ -5932,11 +5932,16 @@ int gamerun_main(int argc_given, char** argv_given) {
         relist = std::jthread([&lobby_client, &session = netplay->session()](std::stop_token stop) {
             while (!stop.stop_requested()) {
                 tools::lobby_pump(lobby_client, session);
+                if (const auto code = lobby_client.take_relisted_code()) {
+                    tools::lobby_refresh_counts(lobby_client, session);
+                    std::printf("net: on the lobby as %s (restored)\n", code->c_str());
+                    std::fflush(stdout);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         });
     if (netplay && on_lobby && !o.net_join.empty() && !o.net_spectate && !o.teammate_orders)
-        relist = std::jthread([&lobby_client, &session = netplay->session(), code = o.net_join](std::stop_token stop) {
+        relist = std::jthread([&lobby_client, &session = netplay->session(), code = o.net_join](std::stop_token stop) mutable {
             bool listed = false;
             while (!stop.stop_requested()) {
                 if (!listed && session.hosting()) {
@@ -5949,7 +5954,15 @@ int gamerun_main(int argc_given, char** argv_given) {
                     m.set("t", "update"), m.set("taken", 1), m.set("started", true);
                     lobby_client.send(m);
                 }
-                if (listed) tools::lobby_pump(lobby_client, session);
+                if (listed) {
+                    tools::lobby_pump(lobby_client, session);
+                    if (const auto again = lobby_client.take_relisted_code()) {
+                        tools::lobby_refresh_counts(lobby_client, session);
+                        code = *again;
+                        std::printf("net: on the lobby as %s (restored)\n", code.c_str());
+                        std::fflush(stdout);
+                    }
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         });
