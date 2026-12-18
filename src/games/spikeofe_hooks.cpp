@@ -38,6 +38,7 @@
 
 #include "games/mikhail_name_mask.hpp"
 #include "games/mikhail_arcade_name.hpp"
+#include "games/mikhail_selection_portrait.hpp"
 #include "games/games.hpp"
 #include "games/native_character_art.hpp"
 #include "recomp/context.hpp"
@@ -1719,6 +1720,11 @@ std::vector<TilegenRenderer::NativeArtPatch> native_mikhail_selection_art(recomp
     art.portrait = portrait;
     art.portrait_source_width = art.portrait_source_height = kPortraitSize;
     if (continuing) return native_mikhail_continue_page(art);
+    // Approved DIY head-and-collar card. Keep the existing seasonal portrait and Continue art.
+    if (!santa_hats) {
+        art.portrait = kMikhailSelectionPortrait;
+        art.portrait_source_width = art.portrait_source_height = kMikhailSelectionPortraitSize;
+    }
     return native_character_selection_page(art, fighter_confirmation(c).flash);
 }
 } // namespace
