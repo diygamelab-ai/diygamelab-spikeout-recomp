@@ -2,16 +2,20 @@
 
 ## In-game menu text and order
 
-Use English for in-game menu labels, descriptions and setting values. Keep
-**Open Bot** first in **Bot settings**. Place **Train Bots** immediately after
-**Select all my Bots**, before **Back**.
+English is the default. **Language / 語言** is the first row of the pause menu
+and switches between English and Traditional Chinese immediately. The choice is
+saved in `settings.ini` as `menu_language = en` or `zh-Hant`. If no translation
+is available for a label, the English text is shown.
+
+Keep **Open Bot** first in **Bot settings**. Place **Train Bots** immediately
+after **Select all my Bots**, before **Back**.
 
 ## Network Play release gate
 
 Every DIY candidate must use the network protocol of the currently
 published versions. Record the exact published DIY and upstream versions,
 their executable paths or release tags, and their protocol numbers for
-every candidate. The current baseline is DIY 0.2.52 and upstream 0.2.1,
+every candidate. The current baseline is DIY 0.2.95 and upstream 0.2.1,
 both protocol 16. Check the candidate and the published DIY executable with
 `--protocol-info`. When an upstream executable predates that option,
 use its `--version` and read `kProtocol` at the exact official release

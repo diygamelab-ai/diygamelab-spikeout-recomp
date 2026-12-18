@@ -1,11 +1,13 @@
 // What the problem reports keep: how many bundles a run (tools/problem_limits.hpp), and a network game's history
 // (tools/game_history.hpp).
 #include "test.hpp"
+#include "training_fixture.hpp"
 
 #include "../tools/game_history.hpp"
 #include "../tools/problem_limits.hpp"
 #define SPIKEOUT_NO_SDL
 #include "../tools/player_report.hpp"
+#include "../tools/support_report.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -15,6 +17,104 @@
 using namespace tools;
 using history::History;
 using history::Sample;
+
+TEST_CASE("DIY streaming encryption interoperates with original SPKLOCK1 including partial blocks") {
+    namespace fs=std::filesystem;const auto dir=fs::temp_directory_path()/support_report::new_id();fs::create_directories(dir);
+    const auto pair=lock::make_pair();CHECK(pair);if(!pair)return;
+    const auto secret=lock::key_from_hex(pair->first),owner=lock::key_from_hex(pair->second);CHECK(secret&&owner);if(!secret||!owner)return;
+    for(const size_t count:{size_t{0},size_t{1},size_t{63},size_t{64},size_t{65},size_t{65535},size_t{65536},size_t{65537},size_t{131109}}) {
+        std::string bytes(count,'x');for(size_t i=0;i<count;++i)bytes[i]=char(i*37);
+        CHECK(delivery::copy_write(dir/"plain",bytes));
+        diy_report_stream::crypt_file(dir/"plain",dir/"locked",*owner,count);
+        const auto encoded=delivery::read_all(dir/"locked");
+        const auto opened=lock::open(std::vector<uint8_t>(encoded.begin(),encoded.end()),*secret);
+        CHECK(opened&&std::string(opened->begin(),opened->end())==bytes);
+        const auto old=lock::seal(std::vector<uint8_t>(bytes.begin(),bytes.end()),*owner);
+        CHECK(delivery::copy_write(dir/"old",std::string(old.begin(),old.end())));
+        CHECK(diy_report_stream::unlock_file(dir/"old",dir/"opened",*secret));CHECK(delivery::read_all(dir/"opened")==bytes);
+        auto bad=encoded;bad[64]^=1;CHECK(delivery::copy_write(dir/"bad",bad));
+        CHECK(!diy_report_stream::unlock_file(dir/"bad",dir/"invalid",*secret));CHECK(!fs::exists(dir/"invalid"));
+        auto wrong=*secret;wrong[17]^=1;
+        CHECK(!diy_report_stream::unlock_file(dir/"locked",dir/"wrong-key",wrong));CHECK(!fs::exists(dir/"wrong-key"));
+        if(count){bad=encoded;bad[lock::kHead]^=1;CHECK(delivery::copy_write(dir/"bad-body",bad));
+            CHECK(!diy_report_stream::unlock_file(dir/"bad-body",dir/"invalid-body",*secret));CHECK(!fs::exists(dir/"invalid-body"));}
+    }
+    std::error_code error;fs::remove_all(dir,error);
+}
+
+TEST_CASE("DIY streaming input length agrees with original complete frame calculation") {
+    namespace fs=std::filesystem;const auto dir=fs::temp_directory_path()/support_report::new_id();fs::create_directories(dir);
+    for(uint64_t first:{0u,1u,3u,119u,120u,121u})for(size_t count:{1u,119u,120u,121u,240u}){
+        net_record::Writer writer;CHECK(writer.start((dir/"inputs").string(),4,first));
+        for(size_t i=0;i<count;++i)writer.frame(std::vector<net_record::Inputs>(4));writer.close();
+        auto data=delivery::read_all(dir/"inputs");
+        for(size_t cut=0;cut<48&&cut<data.size()-24;++cut){const auto size=data.size()-cut;CHECK(delivery::copy_write(dir/"cut",data.substr(0,size)));
+            uint64_t a=0,b=0;const auto original=net_record::complete_size(std::string_view(data).substr(0,size),&a,&b);
+            const auto stream=diy_report_stream::input_range(dir/"cut");CHECK_EQ(stream.bytes,original);if(original){CHECK_EQ(stream.first,a);CHECK_EQ(stream.last,b);}}
+    }
+    std::error_code error;fs::remove_all(dir,error);
+}
+
+TEST_CASE("automatic_report_without_replay_cannot_become_a_successful_logs_only_delivery") {
+    namespace fs=std::filesystem;
+    const auto folder=fs::temp_directory_path()/support_report::new_id();
+    fs::create_directories(folder);
+    const auto match=support_report::new_id();
+    support_report::Delivery candidate; candidate.automatic=candidate.final=true; candidate.recording="logs";
+    support_report::Sender sender;
+    sender.send(folder.string()+"/",match,std::nullopt,candidate,std::nullopt,"QA","no replay","0.2.105");
+    sender.wait_until_prepared();
+    for(int n=0;n<1000 && sender.status->busy;++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(!sender.status->busy);
+    CHECK(!fs::exists(support_report::case_path(folder.string()+"/",match)/"pending"));
+    CHECK(!fs::exists(support_report::case_path(folder.string()+"/",match)/"received"));
+    CHECK(!sender.take_automatic_confirmation());
+    std::error_code error;fs::remove_all(folder,error);
+}
+
+static void make_report_fixture(const char* output,const char* source,uint64_t event_bytes,uint64_t input_bytes) {
+    namespace fs=std::filesystem;
+    const fs::path root(output);
+    fs::create_directories(root);
+    const std::string name="net-game-20261217-235516-461-host";
+    for(const auto* extension:{".state",".inputs"})
+        fs::copy_file(fs::path(source)/(name+extension),root/(name+extension),fs::copy_options::overwrite_existing);
+    // Expand only this disposable timeline copy, never a player's/original writer's files.
+    const auto source_events=report::detail::read_all(fs::path(source)/(name+".events"));
+    std::ofstream events(root/(name+".events"),std::ios::binary|std::ios::trunc);events<<source_events;
+    uint64_t remaining=event_bytes;
+    std::array<char,64*1024> extra{};extra.fill('Q');
+    while(remaining){const auto n=std::min<uint64_t>(remaining,extra.size());events.write(extra.data(),static_cast<std::streamsize>(n));remaining-=n;}events.close();CHECK(bool(events));
+    if(input_bytes){
+        std::ofstream inputs(root/(name+".inputs"),std::ios::binary|std::ios::app);remaining=input_bytes;extra.fill(0);
+        while(remaining){const auto n=std::min<uint64_t>(remaining,extra.size());inputs.write(extra.data(),static_cast<std::streamsize>(n));remaining-=n;}inputs.close();CHECK(bool(inputs));
+        fs::resize_file(root/(name+".inputs"),diy_report_stream::input_range(root/(name+".inputs")).bytes);}
+    report::ReportReplay replay; replay.inputs=root/(name+".inputs");
+    const auto key=lock::key_from_hex("d9fd33824dd89b0af6c56e51ab51e0386a2a13414435cb183a231ad6faff384b");
+    const auto saved=report::make_stream_report(root.string()+"/","0.2.107 local QA",
+        "Communication error transport QA; expanded disposable timeline, not a natural failure",
+        &replay,key,{},root/"report.zip",true,true);
+    CHECK(saved.attached); CHECK(fs::file_size(saved.zip)>32u*1024*1024);
+    support_report::Delivery pending;
+    pending.request="10510510510510510510510510510510";
+    pending.recording=name; pending.first=saved.first; pending.last=saved.last;
+    pending.final=pending.automatic=true; pending.version="0.2.107"; pending.game="16b4b0fbbc19b5bd/1/1";
+    CHECK(support_report::write(root/"pending",pending.encode()));
+}
+TEST_CASE("report_large_encrypted_fixture_uses_existing_diy_key") {
+    const char* source=std::getenv("SUPPORT_TEST_REPORT_SOURCE");if(!source||test::failures())return;
+    if(const char* batch=std::getenv("SUPPORT_TEST_STREAM_BATCH")) {
+        const auto root=std::filesystem::path(batch);constexpr uint64_t gib=1024ull*1024*1024;
+        for(int i=0;i<3;++i){const auto path=root/(i==0?"over-1GiB":i==1?"over-4GiB":"multi-over-4GiB");
+            std::printf("Preparing full ZIP64 fixture %s\n",path.string().c_str());std::fflush(stdout);
+            make_report_fixture(path.string().c_str(),source,(i==0?gib:i==1?4*gib:2*gib)+65537,i==2?2*gib+65537:0);
+            std::printf("Prepared full ZIP64 fixture %s\n",path.string().c_str());std::fflush(stdout);}
+    } else if(const char* output=std::getenv("SUPPORT_TEST_REPORT_FIXTURE")) {
+        const char* size=std::getenv("SUPPORT_TEST_REPORT_BYTES");const char* inputs=std::getenv("SUPPORT_TEST_INPUT_BYTES");
+        make_report_fixture(output,source,size?std::strtoull(size,nullptr,10):40u*1024*1024,inputs?std::strtoull(inputs,nullptr,10):0);
+    }
+}
+
 using std::chrono::seconds;
 
 TEST_CASE("reports_places_kept_for_the_problems_that_say_most") {
@@ -153,7 +253,7 @@ TEST_CASE("manual_report_selects_and_encrypts_a_complete_replay") {
         writer.frame({{}, {}});
     }
     { std::ofstream out(inputs, std::ios::binary | std::ios::app); out << "xy"; }
-    { std::ofstream out(state, std::ios::binary); out << "state-secret"; }
+    { const auto packed=net::compress(training_fixture_linked(1,2)); std::ofstream out(state,std::ios::binary); out.write(reinterpret_cast<const char*>(packed.data()),packed.size()); }
     const auto replays = report::report_replays(folder.string() + "/");
     CHECK_EQ(replays.size(), std::size_t{1});
     CHECK(replays[0].christmas);
@@ -169,7 +269,8 @@ TEST_CASE("manual_report_selects_and_encrypts_a_complete_replay") {
     const auto saved = report::make_report(folder.string() + "/", "test system", "test note",
                                            &replays[0], public_key);
     CHECK(!saved.zip.empty());
-    CHECK_EQ(saved.replay_status, replays[0].label());
+    CHECK(saved.replay_status.find(replays[0].label())==0);
+    CHECK(saved.replay_status.find("Available replay frames 1-1")!=std::string::npos);
     const auto zip = report::detail::read_all(saved.zip);
     CHECK(zip.find(".inputs.locked") != std::string::npos);
     CHECK(zip.find(".state.locked") != std::string::npos);

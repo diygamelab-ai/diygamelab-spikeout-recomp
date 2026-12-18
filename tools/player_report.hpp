@@ -10,6 +10,8 @@
 // where the output went before: a console, a script's file), each line with the seconds since the start.
 #pragma once
 
+#include "delivery_files.hpp"
+#include "net/compress.hpp"
 #include "net/event_log.hpp" // (the network timeline in the zip)
 #include "net/report.hpp"
 #include "net_record.hpp"
@@ -787,16 +789,21 @@ struct ReportReplay {
     bool christmas = false;
 
     std::string label() const {
+        return label([](std::string_view text) { return std::string(text); });
+    }
+
+    template <typename Translate>
+    std::string label(Translate translate) const {
         const std::string name = inputs.stem().string();
         const std::string stamp = name.substr(9, 15);
         const std::string time = stamp.size() == 15
             ? stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2)
                 + " " + stamp.substr(9, 2) + ":" + stamp.substr(11, 2) + ":" + stamp.substr(13, 2)
             : name;
-        std::string description = time + (christmas ? "  Christmas Course" : "  Original");
-        if (name.ends_with("-host")) description += " / Hosted";
-        if (name.ends_with("-join")) description += " / Joined";
-        if (name.ends_with("-watch")) description += " / Watched";
+        std::string description = time + "  " + translate(christmas ? "Christmas Course" : "Original");
+        if (name.ends_with("-host")) description += " / " + translate("Hosted");
+        if (name.ends_with("-join")) description += " / " + translate("Joined");
+        if (name.ends_with("-watch")) description += " / " + translate("Watched");
         return description;
     }
 };
@@ -897,7 +904,9 @@ inline SavedReport make_report(const std::string& folder, const std::string& abo
             const auto lock_bytes = [&](const std::string& bytes) {
                 return lock::seal(std::vector<uint8_t>(bytes.begin(), bytes.end()), *owner);
             };
-            if (!inputs.empty() && !snapshot.empty()) {
+            const auto unpacked=net::decompress({reinterpret_cast<const uint8_t*>(snapshot.data()),snapshot.size()});
+            const bool paired=unpacked && delivery::network_frame(*unpacked,delivery::input_boards(inputs))==std::optional<uint64_t>(saved.first);
+            if (!inputs.empty() && !snapshot.empty() && paired) {
                 const auto locked_inputs = lock_bytes(inputs);
                 const auto locked_state = lock_bytes(snapshot);
                 if (!locked_inputs.empty() && !locked_state.empty()) {
@@ -913,7 +922,7 @@ inline SavedReport make_report(const std::string& folder, const std::string& abo
                             files.emplace_back(timeline.filename().string() + ".locked",
                                                std::string(locked_events.begin(), locked_events.end()));
                     }
-                    status = replay->label();
+                    status = replay->label() + "\nAvailable replay frames " + std::to_string(saved.first) + "-" + std::to_string(saved.last) + "; not a whole-game completeness confirmation";
                     saved.attached = true;
                 }
             } else {

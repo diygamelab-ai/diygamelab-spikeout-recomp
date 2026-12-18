@@ -82,10 +82,17 @@ public:
         }
     }
     std::string display() const {
+        return display([](std::string_view text) { return std::string(text); });
+    }
+    template <typename Translate>
+    std::string display(Translate translate) const {
         std::lock_guard guard(lock_);
-        if (busy) return signing_out ? "Signing out..." : "Signing in...";
-        if (!token_.empty()) return username_ + (status_.empty() ? " (voice)" : " (voice; " + status_ + ")");
-        return status_.empty() ? "Sign in for voice" : status_;
+        if (busy) return translate(signing_out ? "Signing out..." : "Signing in...");
+        if (!token_.empty()) {
+            if (status_.empty()) return username_ + translate(" (voice)");
+            return username_ + translate(" (voice; ") + translate(status_) + ")";
+        }
+        return translate(status_.empty() ? "Sign in for voice" : std::string_view(status_));
     }
     void set_room(const std::string& room, const std::string& grant = {}) {
         std::lock_guard guard(lock_);

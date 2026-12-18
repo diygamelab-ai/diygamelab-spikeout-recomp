@@ -1,10 +1,11 @@
 #pragma once
 
 #include "net/random_bytes.hpp"
-#include "player_report.hpp"
+#include "diy_support_report.hpp"
 
 #include <condition_variable>
 #include <sstream>
+#include <array>
 
 namespace tools::support_report {
 
@@ -27,20 +28,9 @@ inline bool valid_id(const std::string& id) {
 }
 
 inline bool write(const fs::path& path, const std::string& data) {
-    auto temp = path;
-    temp += ".tmp";
     std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    if (ec) return false;
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    out << data;
-    out.close();
-    if (out) {
-        fs::rename(temp, path, ec);
-        if (!ec) return true;
-    }
-    fs::remove(temp, ec);
-    return false;
+    fs::create_directories(path.parent_path(),ec);
+    return !ec && delivery::copy_write(path,data);
 }
 
 inline fs::path match_path(fs::path recording) {
@@ -70,12 +60,15 @@ struct Delivery {
     int number = 0;
     std::string confirmed_at, version, game;
     bool automatic = false;
+    std::string digest;
+    uint64_t size = 0;
 
     std::string encode() const {
         std::ostringstream out;
         out << request << ' ' << recording << ' ' << first << ' ' << last << ' ' << final
             << ' ' << number << ' ' << (confirmed_at.empty() ? "-" : confirmed_at) << ' ' << version;
-        if (automatic || !game.empty()) out << ' ' << automatic << ' ' << (game.empty() ? "-" : game);
+        if (automatic || !game.empty() || !digest.empty()) out << ' ' << automatic << ' ' << (game.empty() ? "-" : game);
+        if (!digest.empty()) out << ' ' << digest << ' ' << size;
         out << '\n';
         return out.str();
     }
@@ -88,6 +81,7 @@ inline Delivery read(const fs::path& path) {
         !valid_id(d.request)) return {};
     in >> d.automatic >> d.game; // optional for older pending reports
     if (d.game == "-") d.game.clear();
+    in >> d.digest >> d.size;
     return d;
 }
 
@@ -102,6 +96,48 @@ inline std::string range(const Delivery& d) {
 inline bool has_new_data(const Delivery& sent, const Delivery& current) {
     return !sent.final && (!sent.number || current.final || current.recording > sent.recording ||
                            (current.recording == sent.recording && current.last > sent.last));
+}
+
+// Always upload this immutable DIY package, never reopen the original recording on retry.
+inline std::optional<int> upload_package(const fs::path& zip, const std::string& match, Delivery& pending,
+                                        const std::function<void()>& verifying = {}) {
+    if(pending.automatic && pending.recording=="logs") return {};
+    std::ifstream file(zip, std::ios::binary);
+    if (!file) return {};
+    crypto_blake2b_ctx hash; crypto_blake2b_init(&hash,64);
+    std::array<char,64*1024> buffer;
+    uint64_t total=0;
+    while(file.read(buffer.data(),buffer.size()) || file.gcount()) {
+        crypto_blake2b_update(&hash,reinterpret_cast<const uint8_t*>(buffer.data()),file.gcount());
+        total+=static_cast<uint64_t>(file.gcount());
+    }
+    if(!file.eof() || !total) return {};
+    std::array<uint8_t,64> digest{}; crypto_blake2b_final(&hash,digest.data());
+    const auto checksum=lock::hex(digest.data(),digest.size());
+    if(!pending.digest.empty() && (pending.digest!=checksum || pending.size!=total)) return {};
+    pending.digest=checksum; pending.size=total;
+    if(!write(zip.parent_path()/"pending",pending.encode())) return {};
+    auto transfer=[&](uint64_t offset,const std::string* part=nullptr) {
+        return net::report::support_part(match,pending.request,pending.recording,range(pending),pending.final,
+            pending.version,pending.game,checksum,total,offset,part);
+    };
+    auto received=transfer(0);
+    if(!received) return {};
+    while(!received->complete && received->next<total) {
+        const uint64_t offset=received->next;
+        const auto count=std::min<uint64_t>(net::report::kReportPartLimit,total-offset);
+        std::string part(static_cast<size_t>(count),'\0');
+        file.clear(); file.seekg(static_cast<std::streamoff>(offset));
+        if(!file.read(part.data(),static_cast<std::streamsize>(count))) return {};
+        received=transfer(offset,&part);
+        if(!received || received->next!=offset+count) return {};
+    }
+    if(received && !received->complete && received->next==total && verifying)verifying();
+    while(received && !received->complete && received->next==total) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        received=transfer(total);
+    }
+    return received->complete && received->next==total ? std::optional<int>(received->number) : std::nullopt;
 }
 
 } // namespace tools::support_report
@@ -163,29 +199,32 @@ public:
                     pending.request = new_id();
                     pending.version = version;
                     fs::create_directories(dir);
-                    auto saved = report::make_report(folder, about, words, replay ? &*replay : nullptr, key, {}, zip, true, pending.automatic);
-                    std::error_code size_error;
-                    if (pending.automatic && replay &&
-                        (!saved.attached || fs::file_size(zip, size_error) > net::report::kSupportZipLimit)) {
-                        pending.recording = "logs";
-                        saved = report::make_report(folder, about, words, nullptr, key, "Replay unavailable for automatic delivery", zip, true, true);
-                    }
+                    auto preparing=dir/"report-preparing.zip";
+                    auto saved = report::make_stream_report(folder, about, words, replay ? &*replay : nullptr, key, {}, preparing, true, pending.automatic);
+                    if (!saved.attached) pending.recording="logs";
                     pending.first = saved.first;
                     pending.last = saved.last;
-                    if (pending.request.empty() || saved.zip.empty() || (replay && !saved.attached && !pending.automatic))
+                    if (pending.request.empty() || saved.zip.empty() || (pending.automatic && !replay) || (replay && !saved.attached))
                         text = "Could not prepare the report or its replay";
                     else if (saved.attached && !has_new_data(read(dir / "received"), pending))
                         text = "No new recording data to send";
-                    else if (!write(pending_path, pending.encode()))
+                    else if (!delivery::sync_file(preparing) || !write(pending_path, pending.encode()) ||
+                             !delivery::publish_file(preparing,zip))
                         text = "Could not save the report for retry";
                 }
                 prepared();
                 if (text.empty()) {
-                    const auto answer = net::report::send_support(report::detail::read_all(zip), match, pending.request,
-                        pending.recording, range(pending), pending.final, pending.version, pending.game);
-                    if (!answer.ok) text = "Report kept for retry. " + answer.error;
+                    // Recover shutdown after the durable pending record but before ZIP publication.
+                    if (!fs::exists(zip) && fs::exists(dir/"report-preparing.zip"))
+                        delivery::publish_file(dir/"report-preparing.zip",zip);
+                    const auto answer = upload_package(zip,match,pending,[&] {
+                        std::lock_guard guard(state->lock);
+                        state->text="Upload sent; waiting for complete server verification.";
+                        state->changed=true;
+                    });
+                    if (!answer) text = "Report kept locally for retry; complete delivery not confirmed.";
                     else {
-                        pending.number = answer.number;
+                        pending.number = *answer;
                         pending.confirmed_at = report::detail::stamp();
                         const auto received_path = dir / "received";
                         const bool already_confirmed = pending.automatic && read(received_path).request == pending.request;
@@ -194,7 +233,7 @@ public:
                             std::error_code ec;
                             fs::remove(pending_path, ec);
                             if (!ec) fs::remove(zip, ec);
-                            text = "Received: report #" + std::to_string(answer.number);
+                            text = "Received report #" + std::to_string(*answer) + (pending.recording=="logs" ? " (logs only; no replay)" : " (available replay frames " + range(pending) + "; not the whole game)");
                         } else {
                             text = "Received. Retry to recover the confirmation on this computer.";
                         }

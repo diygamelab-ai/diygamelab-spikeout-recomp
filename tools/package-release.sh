@@ -167,7 +167,7 @@ esac
         echo 'These services require registration and email verification. Ordinary compatible network play needs no service account.'
         echo 'Not operated by the original Spikeout Recomp project. Original game/client attribution and licenses are retained.'
         echo 'Service support: support@diygamelab.com'
-        echo 'Friendly Fire HUD shows received hits, HP and K.O. while signed in.'
+        echo 'Friendly Fire HUD shows hit and K.O. counts while signed in: your row totals what you dealt to teammates; each teammate row shows what they dealt to you.'
         echo 'App startup syncs pending account match totals; Retry or Skip for now if offline.'
         echo 'Player account > Friendly Fire History shows saved totals. This needs DIY VPS 0.4.8.'
         echo 'Local CSVs and sync journals are stored in the friendly-fire folder in your game data.'

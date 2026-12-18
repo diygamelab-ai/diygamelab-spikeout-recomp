@@ -68,18 +68,13 @@ private:
 // Written on one thread (the shown board's), frame after frame.
 class Writer {
 public:
-    bool start(const std::filesystem::path& path, std::size_t boards, uint64_t first) {
-        out_.open(path, std::ios::binary | std::ios::trunc);
+    bool start(const std::string& path, std::size_t boards, uint64_t first) {
+        out_.open(u8path(path), std::ios::binary | std::ios::trunc);
         if (!out_) return false;
-        const auto utf8 = path.u8string();
-        path_.assign(utf8.begin(), utf8.end());
-        boards_ = boards, next_ = first;
+        path_ = path, boards_ = boards, next_ = first;
         out_.write(kMagic, sizeof kMagic);
         put32(2), put32(static_cast<uint32_t>(boards)), put64(first);
         return static_cast<bool>(out_);
-    }
-    bool start(const std::string& path, std::size_t boards, uint64_t first) {
-        return start(u8path(path), boards, first);
     }
     bool open() const { return out_.is_open(); }
     uint64_t next() const { return next_; } // (the frame to write next)
@@ -97,12 +92,9 @@ public:
         ++next_;
         if (next_ % 60 == 0) out_.flush(); // (a crash loses a second at most)
     }
-    bool finish() {
-        if (!out_.is_open()) return false;
-        out_.close();
-        return static_cast<bool>(out_);
+    void close() {
+        if (out_.is_open()) out_.close();
     }
-    void close() { (void)finish(); }
     ~Writer() { close(); }
 
 private:
@@ -211,8 +203,6 @@ inline void prune(const std::string& folder, std::size_t keep = kKeep) {
         state.replace_extension(".state");
         fs::remove(state, ec);
         state.replace_extension(".events"); // (its network timeline: net/event_log.hpp's record_to)
-        fs::remove(state, ec);
-        state.replace_extension(".support-match");
         fs::remove(state, ec);
     }
 }

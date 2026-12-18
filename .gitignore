@@ -17,3 +17,16 @@ compile_commands.json
 *.bin
 z_*/
 z_*.md
+
+# Local instructions, credentials, captures and handoff archives
+AGENTS.md
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.inputs
+*.state
+*.events
+*.locked
+*.bundle

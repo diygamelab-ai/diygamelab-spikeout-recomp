@@ -46,7 +46,7 @@ inline constexpr std::size_t kHead = 8 + 32 + 24 + 16;
 
 // The project owner's public key (hex; made by gamerun --make-report-key, 2026-11-11). Empty: reports carry no
 // recording.
-inline constexpr const char* kOwnerKey = "";
+inline constexpr const char* kOwnerKey = "b92fd0103c717d7d8e602f6df40a57a88247fd73ede406a7aee1a3d8623f144d";
 
 // Bytes from the system's own secure source. False if it gave none.
 inline bool random_bytes(uint8_t* out, std::size_t n) {

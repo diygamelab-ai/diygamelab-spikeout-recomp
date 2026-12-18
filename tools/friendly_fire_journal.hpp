@@ -1,6 +1,7 @@
 #pragma once
 
 #include "friendly_fire.hpp"
+#include "delivery_files.hpp"
 #include "net/json.hpp"
 #include "net/random_bytes.hpp"
 #include "net/voice_service.hpp"
@@ -123,7 +124,8 @@ public:
         if (id.empty()) return;
         {
             std::lock_guard guard(lock_);
-            queue_.push_back({std::move(id), row.dump(), destination});
+            auto saved=row; saved.set("deliveryVersion",2);
+            queue_.push_back({std::move(id),saved.dump(),destination});
         }
         cv_.notify_one();
     }
@@ -132,6 +134,7 @@ public:
         std::filesystem::path path;
         net::Json body;
         std::unique_ptr<DamageFileLock> lock;
+        net::Json keys;
     };
 
     static std::vector<Pending> pending(const std::filesystem::path& folder, const std::string& account) {
@@ -150,10 +153,23 @@ public:
             const auto id = name.substr(0, 32);
             auto lock = std::make_unique<DamageFileLock>(folder / (id + ".lock"));
             if (!*lock) continue; // another window still owns or is syncing this journal
+            const auto batch_path=folder/(id+".batch.json"), ack_path=folder/(id+".acked.json");
+            auto ack=net::Json::parse(delivery::read_all(ack_path));
+            if (!ack) ack=net::Json::object();
+            const auto saved=net::Json::parse(delivery::read_all(batch_path));
+            if (saved) {
+                // A batch is immutable across retries, including a lost response after server commit.
+                const auto upload=(*saved)["body"]["uploadId"].as_string();
+                if ((*saved)["account"].as_string()!=account) continue;
+                if (!(*ack)["batch-"+upload].as_bool()) {
+                    result.push_back({file.path(),(*saved)["body"],std::move(lock),(*saved)["keys"]});
+                    continue;
+                }
+            } else if (std::filesystem::exists(batch_path)) continue; // corrupt work is retained for inspection
             std::ifstream in(file.path(), std::ios::binary);
             struct Event { int hp = 0; bool ko = false; std::string receipt; };
             std::map<std::pair<uint64_t, int>, Event> hits;
-            std::string room, line;
+            std::string room,line; bool legacy=false;
             while (std::getline(in, line)) {
                 const auto r = net::Json::parse(line);
                 if (!r || (*r)["account"].as_string() != account) continue;
@@ -167,14 +183,21 @@ public:
                 if ((*r)["type"].as_string() == "receipt") {
                     if (auto hit = hits.find(key); hit != hits.end()) hit->second.receipt = receipt;
                 } else if ((*r)["type"].as_string() == "hit") {
+                    legacy |= (*r)["deliveryVersion"].as_number()!=2;
                     const auto hp = (*r)["hp"].as_number();
                     if (hp > 0 && hp <= 65535)
                         hits.try_emplace(key, Event{static_cast<int>(hp), (*r)["ko"].as_bool(), receipt});
                 }
             }
+            // Old clients might already have sent an unknown subset under the journal ID.
+            // Without a verifiable batch receipt, preserve it rather than risk duplicate totals.
+            if (legacy) continue;
+            auto keys=net::Json::array();
             std::map<std::string, FriendlyFireTotals> sums;
             for (const auto& [key, hit] : hits) {
-                if (hit.receipt.empty()) continue;
+                const auto event_key=account+":"+std::to_string(key.first)+":"+std::to_string(key.second);
+                if (hit.receipt.empty() || (*ack)[event_key].as_bool()) continue;
+                keys.push(event_key);
                 auto& sum = sums[hit.receipt];
                 ++sum.hits; sum.hp += hit.hp; sum.ko += hit.ko;
             }
@@ -192,9 +215,12 @@ public:
             if (times.started) body.set("startedAt", static_cast<double>(times.started));
             if (times.ended) body.set("endedAt", static_cast<double>(times.ended));
             body.set("gameSession", room);
-            body.set("uploadId", name.substr(0, 32));
+            const auto batch_id=damage_upload_id(); if (batch_id.empty()) continue;
+            body.set("uploadId",batch_id);
             body.set("opponents", std::move(opponents));
-            result.push_back({file.path(), std::move(body), std::move(lock)});
+            auto batch=net::Json::object(); batch.set("account",account); batch.set("body",body); batch.set("keys",keys);
+            if (!delivery::copy_write(batch_path,batch.dump())) continue;
+            result.push_back({file.path(),std::move(body),std::move(lock),std::move(keys)});
         }
         std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
         return result;
@@ -209,10 +235,33 @@ public:
             return "The server did not acknowledge the saved match.";
         if ((entry.body["startedAt"].as_number() || entry.body["endedAt"].as_number()) && !(*reply)["timingSaved"].as_bool())
             return "The server needs an update before it can save match times. Your records are still on this device.";
-        auto saved = entry.path.parent_path() / (entry.body["uploadId"].as_string() + ".synced.jsonl");
-        std::error_code ec;
-        std::filesystem::rename(entry.path, saved, ec);
-        if (ec) return "The server received the match, but its local file could not be marked synced.";
+        const auto journal=entry.path.filename().string().substr(0,32);
+        const auto ack_path=entry.path.parent_path()/(journal+".acked.json");
+        auto ack=net::Json::parse(delivery::read_all(ack_path));
+        if (!ack) ack=net::Json::object();
+        for (const auto& key:entry.keys.items()) ack->set(key.as_string(),true);
+        ack->set("batch-"+entry.body["uploadId"].as_string(),true);
+        if (!delivery::copy_write(ack_path,ack->dump()))
+            return "The server received the batch, but its local confirmation could not be saved. Retry uses the same batch.";
+        // Preserve unresolved events. Restore the old synced filename only after EVERY hit is acknowledged.
+        std::ifstream journal_file(entry.path,std::ios::binary);
+        bool all_acked=bool(journal_file), saw_hit=false;
+        for (std::string line;std::getline(journal_file,line);) {
+            const auto row=net::Json::parse(line);
+            if (!row) { all_acked=false; continue; }
+            if ((*row)["type"].as_string()!="hit") continue;
+            saw_hit=true;
+            const auto frame=(*row)["frame"].as_number(-1),index=(*row)["index"].as_number(-1);
+            if (!(frame>=0 && frame<=4294967295.0 && index>=0 && index<=65535)) { all_acked=false; continue; }
+            const auto key=(*row)["account"].as_string()+":"+
+                std::to_string(static_cast<uint64_t>(frame))+":"+std::to_string(static_cast<int>(index));
+            all_acked &= (*ack)[key].as_bool();
+        }
+        all_acked &= !journal_file.bad(); journal_file.close();
+        if (all_acked && saw_hit) {
+            std::error_code error;
+            std::filesystem::rename(entry.path,entry.path.parent_path()/(journal+".synced.jsonl"),error);
+        }
         return {};
     }
 

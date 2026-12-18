@@ -18,17 +18,17 @@ inline ui::MenuPage confirm_live_stream(std::function<void()> start, std::functi
 
 
 inline ui::MenuPage live_art_settings_page(LiveArtOptions& options, std::function<void()> changed,
-                                          std::function<void()> rebuild) {
+                                          std::function<void()> rebuild, std::function<std::string(int)> seconds_label) {
     using Mode = LiveArtMode;
     ui::MenuPage page{"Live settings", "Artwork changes take effect on the current broadcast once loaded.", {}};
     page.items.push_back({"Side artwork", "Choose how the character pictures in live-art are shown.",
-        [&options] {
+        [&options]() -> ui::MenuText {
             switch (options.mode) {
-            case Mode::single: return std::string("Single image");
-            case Mode::slideshow: return std::string("Image slideshow");
-            case Mode::gif: return std::string("Looping GIF");
+            case Mode::single: return "Single image";
+            case Mode::slideshow: return "Image slideshow";
+            case Mode::gif: return "Looping GIF";
             }
-            return std::string{};
+            return {};
         },
         [&options, changed, rebuild](int step) {
             options.mode = static_cast<Mode>((static_cast<int>(options.mode) + (step < 0 ? 2 : 1)) % 3);
@@ -37,7 +37,7 @@ inline ui::MenuPage live_art_settings_page(LiveArtOptions& options, std::functio
         }});
     if (options.mode == Mode::slideshow)
         page.items.push_back({"Change image every", "Seconds between pictures in each character's folder.",
-            [&options] { return std::to_string(options.seconds) + " s"; },
+            [&options, seconds_label] { return seconds_label(options.seconds); },
             [&options, changed](int step) {
                 options.seconds = std::clamp(options.seconds + step, 1, 60);
                 changed();

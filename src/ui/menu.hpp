@@ -15,6 +15,9 @@
 #include <functional>
 #include <utility>
 #include <memory>
+#include "ui/menu_language.hpp"
+
+#include <format>
 #include <optional>
 #include <string>
 #include <span>
@@ -22,17 +25,29 @@
 
 namespace ui {
 
+// Literal labels are eligible for translation. Strings assembled at runtime
+// (including player names, room names and formatted labels) are shown as supplied.
+struct MenuText {
+    MenuText() = default;
+    MenuText(const char* text) : source(text), translatable(true) {}
+    MenuText(std::string text) : source(std::move(text)) {}
+
+    std::string source;
+    std::optional<std::string> localized;
+    bool translatable = false;
+};
+
 // One line of a page.
 struct MenuItem {
-    MenuItem(std::string label_, std::string help_ = {}, std::function<std::string()> value_ = {},
+    MenuItem(MenuText label_, MenuText help_ = {}, std::function<MenuText()> value_ = {},
              std::function<void(int)> change_ = {}, std::function<void()> activate_ = {}, bool info_ = false,
              std::function<void()> clear_ = {})
         : label(std::move(label_)), help(std::move(help_)), value(std::move(value_)), change(std::move(change_)),
           activate(std::move(activate_)), info(info_), clear(std::move(clear_)) {}
 
-    std::string label;
-    std::string help;                   // under the items while this one is selected
-    std::function<std::string()> value; // shown on the right (choices); none for buttons
+    MenuText label;
+    MenuText help;                   // under the items while this one is selected
+    std::function<MenuText()> value; // shown on the right (choices); none for buttons
     std::function<void(int)> change;    // Left / Right: -1 / +1 (choices)
     std::function<void()> activate;     // Enter / A / a click (buttons)
     bool info = false;                  // a line of text: not selectable
@@ -46,6 +61,8 @@ struct MenuItem {
     bool tall = false;
     std::string image;
     std::string detail; // optional second line under the label
+    std::string room_access_label; // same line as the room title
+    std::vector<std::string> room_players; // one line per listed seat in the selected row's help area
     bool dim = false;
     bool disabled = false;              // a greyed-out button with the usual row layout
     std::function<bool()> disabled_when;
@@ -89,7 +106,7 @@ struct NetRow {
     int rollbacks = -1;   // a pill after it: times gone back for its inputs lately, coloured by how many (-1: none)
     int progress = -1;    // a small bar after the status (a player joining: RECEIVING, CATCHING UP), 0-100 (-1: none)
     struct FriendlyFire { uint64_t hits, ko; };
-    std::optional<FriendlyFire> friendly_fire; // taken on our row, dealt to the player on other rows
+    std::optional<FriendlyFire> friendly_fire; // total dealt on our row, received from that player on other rows
 };
 
 // The pills above the seats: the input delay (frames; -1: not shown), chosen by Auto or set.
@@ -134,11 +151,11 @@ struct TextInput {
 };
 
 struct MenuPage {
-    MenuPage(std::string name_ = {}, std::string note_ = {}, std::vector<MenuItem> items_ = {})
+    MenuPage(MenuText name_ = {}, MenuText note_ = {}, std::vector<MenuItem> items_ = {})
         : name(std::move(name_)), note(std::move(note_)), items(std::move(items_)) {}
 
-    std::string name;
-    std::string note; // under the items when the selected one has no help
+    MenuText name;
+    MenuText note; // under the items when the selected one has no help
     std::vector<MenuItem> items;
     int initial_selection = -1; // May highlight an informational row without activating it.
     std::shared_ptr<CodeInput> code; // a code page instead of items
@@ -156,6 +173,20 @@ struct MenuPage {
 class Menu {
 public:
     Menu();
+    void set_language(MenuLanguage language);
+    MenuLanguage language() const { return language_; }
+    std::string translate(std::string_view text) const;
+    template <typename... Args>
+    std::string format(std::string_view text, const Args&... args) const {
+        return std::vformat(translate(text), std::make_format_args(args...));
+    }
+    template <typename... Args>
+    MenuText format_title(std::string_view text, const Args&... args) const {
+        MenuText title(std::vformat(text, std::make_format_args(args...)));
+        if (language_ != MenuLanguage::english) title.localized = format(text, args...);
+        return title;
+    }
+    std::string status_text(std::string_view text) const;
     ~Menu();
     // On the window's GPU device; false (error() says why) if RmlUi or the
     // fonts can't start.
@@ -163,7 +194,7 @@ public:
     // Lets go of RmlUi and what it holds on the device (before the device goes).
     void shutdown();
     const std::string& error() const { return error_; }
-    void set_footer(const std::string& text); // the small line at the bottom (version)
+    void set_footer_version(std::string version); // the small line at the bottom (version)
     // The frame rate in the top right corner, shown with the menu closed
     // too (empty: none).
     void set_fps(const std::string& text);
@@ -197,9 +228,9 @@ public:
     void push(MenuPage page); // a sub-page
     void pop();               // back a page; closes at the top
     void replace(MenuPage page); // the top page made again (its items changed), the same row selected where it can be
-    const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name; }
+    const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name.source; }
     bool has_page(std::string_view name) const {
-        for (const auto& page : stack_) if (page.name == name) return true;
+        for (const auto& page : stack_) if (page.name.source == name) return true;
         return false;
     }
     std::size_t depth() const { return stack_.size(); } // pages open (0: closed)
@@ -259,6 +290,9 @@ private:
     bool side_on_ = false;
     std::string side_fx_rml_;
     void show_corner();   // the corner page shown while either is
+    std::string display(const MenuText& text) const;
+    MenuLanguage language_ = MenuLanguage::english;
+    std::string footer_version_;
     std::vector<MenuPage> stack_;
     std::vector<int> selected_stack_;
     int selected_ = 0;

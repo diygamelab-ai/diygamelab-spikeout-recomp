@@ -5,6 +5,7 @@
 // ~/.local/share). Options on the command line win over them for that run.
 #pragma once
 
+#include "ui/menu_language.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -85,6 +86,7 @@ constexpr bool menu_navigation_button(SDL_GamepadButton button) {
 }
 
 struct Settings {
+    ui::MenuLanguage menu_language = ui::MenuLanguage::english;
     LiveArtProfiles live_art;
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
@@ -282,6 +284,8 @@ inline Settings load_settings(const std::filesystem::path& path) {
         get((prefix + "_seconds").c_str(), art.seconds, 1, 60);
         art.mode = static_cast<LiveArtMode>(mode);
     }
+    if (const auto it = v.find("menu_language"); it != v.end() && it->second == "zh-Hant")
+        s.menu_language = ui::MenuLanguage::traditional_chinese;
     get("render_scale", s.render_scale, 0, 6);
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
@@ -375,6 +379,7 @@ inline std::string settings_text(const Settings& s) {
     const auto defaults = Settings::defaults();
     std::ostringstream o;
     o << "# Spikeout recomp settings (the in-game menu writes this file)\n";
+    o << "menu_language = " << (s.menu_language == ui::MenuLanguage::traditional_chinese ? "zh-Hant" : "en") << "\n";
     o << "render_scale = " << s.render_scale << "\n";
     o << "picture_shape = " << s.picture_shape << "\n";
     o << "antialiasing = " << s.antialiasing << "\n";

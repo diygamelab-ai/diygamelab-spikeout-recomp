@@ -1,5 +1,7 @@
 #include "test.hpp"
 
+#include "runtime/state.hpp"
+
 #include "runtime/bus.hpp"
 #include "runtime/commboard.hpp"
 #include "runtime/dsb2.hpp"
@@ -1413,4 +1415,38 @@ TEST_CASE("arcade settings: the EEPROM checksum and both copies, as the game wri
     std::array<uint16_t, 64> blank;
     blank.fill(0xFFFF);
     CHECK(!tools::ArcadeSettings{blank}.valid());
+}
+
+
+TEST_CASE("Mikhail thank-you audio is seat-specific, stoppable, volume-controlled and saved") {
+    std::vector<uint8_t> program(0x80000, 0), samples(0x1000000, 0);
+    const uint8_t vectors[] = {0, 0, 0x20, 0, 0, 0x60, 1, 0};
+    std::copy(std::begin(vectors), std::end(vectors), program.begin());
+    program[0x100] = 0x60; program[0x101] = 0xFE; // silent 68000 loop
+    m3::SoundBoard board(program, samples);
+    auto command = [&](uint32_t value) {
+        for (int shift : {16, 8, 0}) board.midi_in(static_cast<uint8_t>(value >> shift));
+    };
+    std::vector<int16_t> audio(16000);
+    command(m3::mikhail_thank_you_command(1));
+    board.render(audio.data(), audio.size() / 2);
+    CHECK(std::any_of(audio.begin(), audio.end(), [](int16_t s) { return s != 0; }));
+    command(m3::mikhail_thank_you_command(0, true));
+    m3::State saved;
+    board.state(saved);
+    std::vector<int16_t> expected(2048), resumed(2048);
+    board.render(expected.data(), expected.size() / 2);
+    CHECK(std::any_of(expected.begin(), expected.end(), [](int16_t s) { return s != 0; }));
+    m3::State load(saved.data());
+    board.state(load);
+    CHECK(load.done());
+    board.render(resumed.data(), resumed.size() / 2);
+    CHECK(expected == resumed);
+    board.set_volumes(0, 0);
+    board.render(audio.data(), audio.size() / 2);
+    CHECK(std::all_of(audio.begin(), audio.end(), [](int16_t s) { return s == 0; }));
+    board.set_volumes(100, 100);
+    command(m3::mikhail_thank_you_command(1, true));
+    board.render(audio.data(), audio.size() / 2);
+    CHECK(std::all_of(audio.begin(), audio.end(), [](int16_t s) { return s == 0; }));
 }

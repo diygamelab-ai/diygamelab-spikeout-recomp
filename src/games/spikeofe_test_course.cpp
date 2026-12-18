@@ -261,7 +261,10 @@ void TestCourse::install(recomp::Context& context, bool report, bool linked) {
         }, this);
     }
     const auto allow_course_entry = [](recomp::Context& c, uint32_t pc, void* user) {
-        const auto& course = *static_cast<const TestCourse*>(user);
+        auto& course = *static_cast<TestCourse*>(user);
+        // A host-state load or rollback restores RAM before this object's
+        // next frame_end. Rebuild its cache before any admission decision.
+        course.read_progress(c.bus);
         if (!course.section_ || course.leaving_ ||
             c.bus.read8(kAreaId) != course.area_id(course.section_)) return;
 

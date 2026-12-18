@@ -4,6 +4,7 @@
 #include "net/json.hpp"
 
 #include <cstdlib>
+#include <charconv>
 #include <curl/curl.h>
 
 namespace net::report {
@@ -256,14 +257,44 @@ Sent send_support(const std::string& body, const std::string& match, const std::
     return {false, 0, {}, answer_error(answer, "DIY Game Lab support")};
 }
 
-static std::optional<ReplayReceipt> training_receipt(const Http& answer, const std::string& id, uint64_t total) {
+std::optional<SupportReceipt> support_part(const std::string& match, const std::string& id,
+    const std::string& recording, const std::string& range, bool final, const std::string& version,
+    const std::string& game, const std::string& digest, uint64_t total, uint64_t offset, const std::string* body) {
+    const auto origin = support_origin();
+    if (origin.empty() || !total || (body && (body->empty() || body->size() > kReportPartLimit))) return {};
+    std::vector<std::string> headers{
+        "X-Report-Case: " + match, "X-Report-Request: " + id, "X-Report-Recording: " + recording,
+        "X-Report-Range: " + range, std::string("X-Report-Final: ") + (final ? "1" : "0"),
+        "X-Report-Version: " + version, "X-Report-Hash: " + digest,
+        "X-Report-Size: " + std::to_string(total), "X-Report-Offset: " + std::to_string(offset)};
+    if (!game.empty()) headers.push_back("X-Report-Game: " + game);
+    const auto answer = request(body ? "POST" : "GET", origin + "/v3/reports/" + id,
+        body ? *body : std::string{}, body ? "application/octet-stream" : "", {}, headers);
+    const auto value = Json::parse(answer.text);
+    if (!answer.error.empty() || (answer.status != 200 && answer.status != 201 && answer.status != 202) || !value ||
+        (*value)["request"].as_string() != id || (*value)["digest"].as_string() != digest ||
+        (*value)["size"].as_string() != std::to_string(total) ||
+        (*value)["complete"].kind() != Json::Kind::Bool || (*value)["next"].kind() != Json::Kind::String) return {};
+    uint64_t next=0;const auto& field=(*value)["next"].as_string();
+    const auto parsed=std::from_chars(field.data(),field.data()+field.size(),next);
+    if(parsed.ec!=std::errc{} || parsed.ptr!=field.data()+field.size() || field!=std::to_string(next) || next>total)return {};
+    const double number=(*value)["number"].as_number(-1);
+    const bool complete = (*value)["complete"].as_bool();
+    if (complete && (next != total || number < 1 || number > 2147483647 || static_cast<int>(number) != number)) return {};
+    return SupportReceipt{next, complete, complete ? static_cast<int>(number) : 0};
+}
+
+static std::optional<ReplayReceipt> training_receipt(const Http& answer, const std::string& id, uint64_t total, const std::string& digest) {
     const auto result = Json::parse(answer.text);
     if (!answer.error.empty() || (answer.status != 200 && answer.status != 201) || !result ||
         (*result)["id"].as_string() != id || (*result)["next"].kind() != Json::Kind::Number ||
         (*result)["complete"].kind() != Json::Kind::Bool) return std::nullopt;
+    if ((*result)["digest"].as_string() != digest ||
+        (*result)["size"].as_number(-1) != static_cast<double>(total)) return std::nullopt;
     const auto next = (*result)["next"].as_number();
     if (!(next >= 0 && next <= static_cast<double>(total))) return std::nullopt;
     const auto offset = static_cast<uint64_t>(next);
+    if (static_cast<double>(offset) != next) return std::nullopt;
     const bool complete = offset == total;
     if ((*result)["complete"].as_bool() != complete) return std::nullopt;
     return ReplayReceipt{offset, complete, (*result)["identity"].as_bool()};
@@ -275,7 +306,7 @@ std::optional<ReplayReceipt> training_progress(const std::string& id, const std:
     if (origin.empty()) return std::nullopt;
     const Cancellation cancel{stop, enabled};
     return training_receipt(request("GET", origin + "/v1/training-replays/" + id, {}, {}, {}, {
-        "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total)}, &cancel), id, total);
+        "X-Replay-Hash: " + digest, "X-Replay-Size: " + std::to_string(total)}, &cancel), id, total, digest);
 }
 
 std::optional<ReplayReceipt> send_training_part(const std::string& id, const std::string& digest,
@@ -293,7 +324,7 @@ std::optional<ReplayReceipt> send_training_part(const std::string& id, const std
         headers.push_back("X-Replay-Network-Name: " + network_name);
     const auto bearer = origin.starts_with("https://") ? token : std::string{};
     return training_receipt(request("POST", origin + "/v1/training-replays/" + id,
-                                    body, "application/octet-stream", bearer, headers, &cancel), id, total);
+                                    body, "application/octet-stream", bearer, headers, &cancel), id, total, digest);
 }
 
 } // namespace net::report

@@ -38,8 +38,9 @@
 namespace tools {
 
 // Rooms with extra fighters must agree on their character rules before joining.
+// Rule 0E keeps Mikhail's personal sword on the mirrored gesture hand.
 inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
-    return normal_build ^ 0x4D696B6861696C0Bull;
+    return normal_build ^ 0x4D696B6861696C0Eull;
 }
 
 // What two machines must share to play together: the ROMs (sampled) and
@@ -1123,6 +1124,15 @@ inline void lobby_pump(net::LobbyClient& lobby, net::Session& session) {
         if ((*m)["t"].as_string() == "joiner") session.expect(parse_addresses((*m)["candidates"]), (*m)["country"].as_string());
 }
 
+// Introductions exchange addresses only. A game join is a subsequent Session operation.
+inline void lobby_introduce(net::LobbyClient& lobby, const net::Session& session, const std::string& code, bool watch) {
+    net::Json m = net::Json::object();
+    m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
+    if (watch) m.set("watch", true);
+    m.set("candidates", address_list(session.candidates()));
+    lobby.send(m);
+}
+
 // Joins the game with this code (the session listening, its addresses found).
 // (`watch`: as a spectator, Session::watch; the lobby lets one into a full game)
 inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t build, const std::string& code,
@@ -1130,11 +1140,7 @@ inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t 
                        uint64_t expected_session = 0, net::Session::JoinMode mode = net::Session::JoinMode::any,
                        const std::optional<net::Address>& local_host = {}, bool* other_build = nullptr) {
     if (other_build) *other_build = false;
-    net::Json m = net::Json::object();
-    m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
-    if (watch) m.set("watch", true);
-    m.set("candidates", address_list(session.candidates()));
-    lobby.send(m);
+    lobby_introduce(lobby, session, code, watch);
     const auto joining = lobby.wait_for("joining", 10000);
     if (!joining || (*joining)["t"].as_string() != "joining") {
         error = joining ? (*joining)["why"].as_string() : "the lobby didn't answer";

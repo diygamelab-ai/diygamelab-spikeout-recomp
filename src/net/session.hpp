@@ -101,6 +101,7 @@ struct GameInfo {
     std::string diy_version;
     bool voice_only = false;
     std::vector<RoomPlayer> roster;
+    uint8_t host_seat = 0; // sender seat from the LAN beacon header
 };
 
 // Listens for games on the networks this machine is on. A game is listed until its host says it has closed it (kClosed,
@@ -581,6 +582,11 @@ public:
     // And its country as the lobby has it (Cloudflare's; never what a game says of itself): the player's who
     // joins from one of those addresses, which the roster passes on to every machine.
     void expect(const std::vector<Address>& addresses, const std::string& country);
+    // The listed host may answer a version-only request from a lobby-introduced address.
+    void allow_host_version_preview(bool listed);
+    // A separate listening session can query one room without joining or watching it.
+    bool request_host_version(const GameInfo& room);
+    std::optional<std::string> poll_host_version();
     // Seats reached only through a relay (ours or theirs), for an overlay.
     std::array<bool, kMaxSeats> relayed() const;
 

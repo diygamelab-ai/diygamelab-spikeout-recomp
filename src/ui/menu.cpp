@@ -5,6 +5,7 @@
 #include "ui/menu.hpp"
 
 #include "ui/assets.hpp"
+#include "ui/menu_translations.hpp"
 
 #include "RmlUi_Renderer_SDL_GPU.h"
 #include "qrcodegen.hpp"
@@ -617,7 +618,7 @@ void Menu::set_loading(const std::string& title, int percent, const std::string&
     if (Rml::Element* e = impl_->fps->GetElementById("loading")) e->SetProperty("display", shown ? "block" : "none");
     if (shown) {
         const int p = std::clamp(percent, 0, 100);
-        if (Rml::Element* e = impl_->fps->GetElementById("ltitle")) e->SetInnerRML(escape(title));
+        if (Rml::Element* e = impl_->fps->GetElementById("ltitle")) e->SetInnerRML(escape(status_text(title)));
         if (Rml::Element* e = impl_->fps->GetElementById("lbar")) e->SetProperty("display", percent >= 0 ? "block" : "none");
         if (Rml::Element* e = impl_->fps->GetElementById("lfill")) {
             e->SetProperty("width", std::to_string(p) + "%");
@@ -625,15 +626,15 @@ void Menu::set_loading(const std::string& title, int percent, const std::string&
         }
         if (Rml::Element* e = impl_->fps->GetElementById("lpct"))
             e->SetInnerRML(percent >= 0 ? std::to_string(p) + "%" : std::string());
-        if (Rml::Element* e = impl_->fps->GetElementById("ldetail")) e->SetInnerRML(escape(detail));
-        if (Rml::Element* e = impl_->fps->GetElementById("lsub")) e->SetInnerRML(escape(sub));
+        if (Rml::Element* e = impl_->fps->GetElementById("ldetail")) e->SetInnerRML(escape(status_text(detail)));
+        if (Rml::Element* e = impl_->fps->GetElementById("lsub")) e->SetInnerRML(escape(status_text(sub)));
         if (Rml::Element* e = impl_->fps->GetElementById("lsteps")) {
             std::string rml;
             for (std::size_t i = 0; i < steps.size(); ++i) {
                 if (i) rml += "<span class=\"sep\">&gt;</span>";
                 const int n = static_cast<int>(i);
                 rml += std::string("<span class=\"") + (n < step ? "done" : n == step ? "now" : "next") + "\">" +
-                       escape(steps[i]) + "</span>";
+                       escape(translate(steps[i])) + "</span>";
             }
             e->SetInnerRML(rml);
         }
@@ -648,7 +649,7 @@ void Menu::set_loading_buttons(const std::vector<std::string>& buttons, int sele
     if (Rml::Element* e = impl_->fps->GetElementById("lbtns")) {
         std::string rml;
         for (std::size_t i = 0; i < buttons.size(); ++i)
-            rml += std::string("<div class=\"b") + (static_cast<int>(i) == selected ? " sel" : "") + "\">" + escape(buttons[i]) + "</div>";
+            rml += std::string("<div class=\"b") + (static_cast<int>(i) == selected ? " sel" : "") + "\">" + escape(translate(buttons[i])) + "</div>";
         e->SetInnerRML(rml);
     }
 }
@@ -668,7 +669,7 @@ int Menu::loading_button_at(float x, float y) const {
 
 void Menu::set_switch_cover(const std::string& text) {
     if (!impl_->fps) return;
-    if (Rml::Element* e = impl_->fps->GetElementById("swtext")) e->SetInnerRML(escape(text));
+    if (Rml::Element* e = impl_->fps->GetElementById("swtext")) e->SetInnerRML(escape(status_text(text)));
     if (Rml::Element* e = impl_->fps->GetElementById("swcover")) e->SetProperty("display", text.empty() ? "none" : "block");
     cover_shown_ = !text.empty();
     show_corner();
@@ -680,10 +681,11 @@ void Menu::set_watch_banner(const std::string& who, const std::string& note) {
     if (Rml::Element* e = impl_->fps->GetElementById("watchb")) {
         if (!note.empty())
             e->SetInnerRML(std::string("<span class='pill'>") +
-                           escape(note) + "</span>");
+                           escape(status_text(note)) + "</span>");
         else if (!who.empty())
-            e->SetInnerRML("<span class=\"pill\">WATCHING " + escape(who) + "&nbsp;&nbsp;<span class=\"key\">LEFT</span><span class=\"key\">RIGHT</span>"
-                           " / <span class=\"key\">LB</span><span class=\"key\">RB</span>&nbsp;another player</span>");
+            e->SetInnerRML("<span class=\"pill\">" + escape(format("WATCHING {}", who)) + "&nbsp;&nbsp;<span class=\"key\">" + translate("LEFT") +
+                           "</span><span class=\"key\">" + translate("RIGHT") +
+                           "</span> / <span class=\"key\">LB</span><span class=\"key\">RB</span>&nbsp;" + translate("another player") + "</span>");
         e->SetProperty("display", shown ? "block" : "none");
     }
     banner_shown_ = shown;
@@ -694,15 +696,16 @@ void Menu::set_report_sent(bool shown) {
     if (!impl_->fps || shown == report_sent_shown_) return;
     if (auto* element = impl_->fps->GetElementById("reportsent")) {
         element->SetProperty("display", shown ? "block" : "none");
+        if (shown) element->SetInnerRML(escape(translate("Problem report sent")));
         report_sent_shown_ = shown;
         std::printf("hud: Problem report sent (%s)\n", shown ? "shown" : "hidden");
         show_corner();
     }
 }
 
-void Menu::set_footer(const std::string& text) {
-    if (impl_->doc)
-        if (Rml::Element* e = impl_->doc->GetElementById("ver")) e->SetInnerRML(escape(text));
+void Menu::set_footer_version(std::string version) {
+    footer_version_ = std::move(version);
+    if (impl_->doc) set_language(language_);
 }
 
 void Menu::set_fps(const std::string& text) {
@@ -717,6 +720,7 @@ void Menu::set_fps(const std::string& text) {
 
 void Menu::open(MenuPage root) {
     if (!impl_->doc) return;
+    set_language(language_);
     stack_ = {std::move(root)};
     selected_stack_.clear();
     selected_ = initial_row(stack_.back());
@@ -759,7 +763,7 @@ void Menu::pop() {
 void Menu::replace(MenuPage page) {
     if (stack_.empty()) return;
     if (pressing()) { // (a row being pressed: put in place once it's let go, if its page is still the one shown)
-        held_page_ = std::move(page), held_depth_ = stack_.size(), held_name_ = stack_.back().name;
+        held_page_ = std::move(page), held_depth_ = stack_.size(), held_name_ = stack_.back().name.source;
         return;
     }
     held_page_.reset(); // (an older one still held: this is newer)
@@ -797,15 +801,170 @@ void Menu::released() {
     if (held_page_) {
         MenuPage page = std::move(*held_page_);
         held_page_.reset();
-        if (stack_.size() == held_depth_ && stack_.back().name == held_name_) replace(std::move(page)), refresh_due_ = false;
+        if (stack_.size() == held_depth_ && stack_.back().name.source == held_name_) replace(std::move(page)), refresh_due_ = false;
     }
     if (std::exchange(refresh_due_, false)) refresh();
 }
 
+std::string Menu::translate(std::string_view text) const {
+    if (language_ == MenuLanguage::traditional_chinese) {
+        const auto it = kTraditionalChinese.find(text);
+        if (it != kTraditionalChinese.end()) return std::string(it->second);
+    }
+    return std::string(text);
+}
+
+std::string Menu::status_text(std::string_view text) const {
+    if (language_ == MenuLanguage::english) return std::string(text);
+    if (const auto found = kTraditionalChinese.find(text); found != kTraditionalChinese.end())
+        return std::string(found->second);
+
+    // Only apply patterns to messages emitted by the game. The inserted name,
+    // address, path or service reply is kept verbatim.
+    struct Pattern {
+        std::string_view prefix;
+        std::string_view suffix;
+        std::string_view message;
+    };
+    static constexpr Pattern patterns[] = {
+        {"Can't offer a game: ", "", "Can't offer a game: {}"},
+        {"No lobby: ", "", "No lobby: {}"},
+        {"Joining ", "...", "Joining {}..."},
+        {"Watching ", "...", "Watching {}..."},
+        {"Can't join: ", "", "Can't join: {}"},
+        {"Can't watch: ", "", "Can't watch: {}"},
+        {"the host refused: ", "", "the host refused: {}"},
+        {"Report kept for retry. ", "", "Report kept for retry. {}"},
+        {"Received: report #", "", "Received: report #{}"},
+        {"Issue #", "", "Issue #{}"},
+        {"Finding the room: ", "", "Finding the room: {}"},
+        {"CAN'T LOAD: ", "", "CAN'T LOAD: {}"},
+        {"CAN'T HOST: ", "", "CAN'T HOST: {}"},
+        {"CAN'T JOIN: ", "", "CAN'T JOIN: {}"},
+        {"SWITCHING TO ", "...", "SWITCHING TO {}..."},
+        {"", " removed from the room", "{} removed from the room"},
+        {"Can't log in: ", "", "Can't log in: {}"},
+        {"its folder can't be written to (", ")", "its folder can't be written to ({})"},
+        {"", " left the game", "{} left the game"},
+        {"", "'s connection was lost", "{}'s connection was lost"},
+        {"", " isn't ready", "{} isn't ready"},
+        {"", " is watching (the game in progress)", "{} is watching (the game in progress)"},
+        {"", " is watching", "{} is watching"},
+        {"", " stopped watching (not answering)", "{} stopped watching (not answering)"},
+        {"", " stopped watching", "{} stopped watching"},
+        {"", " left", "{} left"},
+    };
+    for (const auto& pattern : patterns) {
+        const auto overhead = pattern.prefix.size() + pattern.suffix.size();
+        if (text.size() > overhead && text.starts_with(pattern.prefix) && text.ends_with(pattern.suffix))
+            return format(pattern.message, text.substr(pattern.prefix.size(), text.size() - overhead));
+    }
+    // Session messages have fixed delimiters around their variable data. Match
+    // the whole message so a player's name never goes through translation.
+    static constexpr std::string_view diagnostics[] = {
+        "our cabinet's frame not moved (the room too near it): ours from frame {}",
+        "{} watches on one board: the backups to it",
+        "{} watches on every board again",
+        "{} goes on watching, through this machine",
+        "{} said goodbye: its cabinet let go",
+        "{} is watching until their PC keeps up (the seat kept, the room plays on)",
+        "{} steps aside after frame {}: too slow for the room, watching until their PC keeps up (the seat kept, idle)",
+        "every board's state (frame {}, kept from {} ms ago) to {}, watching",
+        "the game reached {} (watching): {} KB in {} at {} KB/s",
+        "every board's state from the host: frame {}",
+        "put back in step with the host's boards at frame {}",
+        "every board's state at frame {}: {} chunks of it sent to the joiner, {} left to the host (ours differ)",
+        "every board's state: chunk {} not as planned: asked of the host",
+        "every board's state at frame {}: all {} chunks here ({})",
+        "every board's state: {} chunks not come (nothing for 15 s): asked of the host",
+        "every board's state: {} chunks not come from a quiet helper: asked of the host",
+        "the game coming from the host: {} KB",
+        "watching {} (the game in progress): the host let us in",
+        "watching {}",
+        "the host left: watching through {}",
+        "every board's state at frame {} coming in {} chunks ({} KB) from {} players",
+        "{} asks for every board's state",
+        "the room's timing plan {} from seat {}: {}",
+        "seat {} retired its fighter and is open",
+        "{} dropped: idle from frame {} ({} ms after it went quiet here)",
+        "{} dropped: idle from frame {}",
+        "the host left while we joined: asking {}, the room's host now, for every board's state",
+        "the host left: this machine hosts the room now (port {})",
+        "the host left: {} hosts the room now",
+        "seat {} taken from frame {}",
+        "seat {}'s cabinet not taken after all (frame {}): its player not gaining on the room, watching until their PC keeps up (the seat kept)",
+        "out of step with {}: asking for its boards",
+        "the host isn't answering: the room is closed (seat {}, quiet {} ms)",
+        "every board's state (frame {}, {} KB) to {}",
+        "every board's state (frame {}, {} KB) to {}, watching",
+        "every board's state for a joiner at frame {}: {} other player(s) asked to send parts of it",
+        "every board's state (frame {}, {} KB, {} KB packed in {} chunks) to {} joiner(s): {} chunks from here, the rest from {} other player(s)",
+        "the room's timing plan {} (ours, the authority's): {}",
+    };
+    for (std::string_view pattern : diagnostics) {
+        std::vector<std::string_view> fields;
+        auto rest = text;
+        auto key = pattern;
+        const auto first = key.find("{}");
+        const auto head = key.substr(0, first);
+        if (!rest.starts_with(head)) continue;
+        rest.remove_prefix(head.size());
+        key.remove_prefix(head.size());
+        while (key.starts_with("{}")) {
+            key.remove_prefix(2);
+            const auto next = key.find("{}");
+            const auto delimiter = key.substr(0, next);
+            const auto at = next == std::string_view::npos
+                ? (rest.ends_with(delimiter) ? rest.size() - delimiter.size() : std::string_view::npos)
+                : rest.find(delimiter);
+            if (at == std::string_view::npos) break;
+            fields.push_back(rest.substr(0, at));
+            rest.remove_prefix(at + delimiter.size());
+            key.remove_prefix(delimiter.size());
+        }
+        if (!key.empty() || !rest.empty()) continue;
+
+        const auto translated = translate(pattern);
+        std::string_view output = translated;
+        std::string result;
+        for (const auto field : fields) {
+            const auto at = output.find("{}");
+            if (at == std::string_view::npos) return std::string(text);
+            result.append(output.substr(0, at));
+            result.append(field);
+            output.remove_prefix(at + 2);
+        }
+        result.append(output);
+        return result;
+    }
+    return std::string(text);
+}
+
+std::string Menu::display(const MenuText& text) const {
+    if (text.localized) return *text.localized;
+    return text.translatable ? translate(text.source) : text.source;
+}
+
+void Menu::set_language(MenuLanguage language) {
+    language_ = language;
+    if (!impl_->doc) return;
+    const bool chinese = language_ == MenuLanguage::traditional_chinese;
+    impl_->doc->GetElementById("title")->SetInnerRML(translate("PAUSED"));
+    if (!footer_version_.empty())
+        impl_->doc->GetElementById("ver")->SetInnerRML(escape(format("DIY Game Lab Edition · {}", footer_version_)));
+    impl_->doc->GetElementById("hint-en")->SetProperty("display", chinese ? "none" : "inline");
+    impl_->doc->GetElementById("hint-zh")->SetProperty("display", chinese ? "inline" : "none");
+}
+
 void Menu::build() {
     const MenuPage& p = stack_.back();
+    const bool has_room_roster = std::any_of(p.items.begin(), p.items.end(), [](const MenuItem& item) {
+        return !item.room_players.empty();
+    });
+    impl_->doc->GetElementById("rows")->SetClass("room-roster", has_room_roster);
+    impl_->doc->GetElementById("note")->SetClass("room-roster", has_room_roster);
     std::string crumb;
-    for (size_t i = 1; i < stack_.size(); i++) crumb += (i > 1 ? "  /  " : "") + stack_[i].name;
+    for (size_t i = 1; i < stack_.size(); i++) crumb += (i > 1 ? "  /  " : "") + display(stack_[i].name);
     impl_->doc->GetElementById("crumb")->SetInnerRML(escape(crumb));
     if (!p.side || p.text || p.code) { // (a page with a QR code fills it below; one with a side picture keeps its box)
         impl_->doc->GetElementById("qrbox")->SetInnerRML("");
@@ -842,9 +1001,9 @@ void Menu::build() {
             // (a long label, "WAITING FOR <a 12-letter name> TO BE READY", in a smaller font: the pill's width holds ~34
             // capitals at its own size)
             rml += "<div class=\"row btn" + std::string(it.button_on ? " on" : "") + (it.dim ? " dim" : "") + (it.info ? " info" : "") +
-                   (it.label.size() > 28 ? " long" : "") +
+                   (it.label.source.size() > 28 ? " long" : "") +
                    (static_cast<int>(i) == selected_ ? " selected" : "") + "\" id=\"r" + std::to_string(i) + "\"><span class=\"label\">" +
-                   escape(it.label) + "</span></div>";
+                   escape(display(it.label)) + "</span></div>";
             continue;
         }
         const bool two_lines = it.tall || !it.detail.empty();
@@ -854,7 +1013,9 @@ void Menu::build() {
                "\" id=\"r" + std::to_string(i) + "\">" + picture + "<span class=\"label\">";
         if (two_lines) rml += "<span class=\"line\">";
         if (impl_->flags.count(it.country)) rml += "<img class=\"flag\" sprite=\"flag-" + it.country + "\"/>";
-        rml += escape(it.label);
+        rml += escape(display(it.label));
+        if (!it.room_access_label.empty())
+            rml += "<span class=\"room-access\"> · " + escape(it.room_access_label) + "</span>";
         if (it.watchers > 0) rml += "<img class=\"eye\" sprite=\"eye\"/>" + std::to_string(it.watchers);
         if (two_lines) rml += "</span><span class=\"detail\">" + escape(it.detail) + "</span>";
         rml += "</span>";
@@ -888,13 +1049,13 @@ void Menu::build() {
         if (it.value) {
             rml += slider ? "<span class=\"value svalue\">" : it.progress >= 0 ? "<span class=\"value pvalue" + shorter + "\">" : "<span class=\"value\">"; // (beside a bar: a fixed width)
             if (it.change) rml += "<span class=\"arrow back\">&lt;&nbsp;&nbsp;</span>";
-            rml += escape(it.value());
+            rml += escape(display(it.value()));
             if (it.change) rml += "<span class=\"arrow\">&nbsp;&nbsp;&gt;</span>";
             rml += "</span>";
         }
         if (!it.badge.empty()) // (a pill at the end: READY, WAITING)
             rml += "<span class=\"rbadge" + std::string(it.badge_look ? std::string(" ") + it.badge_look : std::string()) + "\">" +
-                   escape(it.badge) + "</span>";
+                   escape(translate(it.badge)) + "</span>";
         rml += "</div>";
     }
     // (a QR code beside the rows, never under them (a short window would cut it): its modules as squares, a light
@@ -937,15 +1098,15 @@ void Menu::build_code() {
     for (int k = 0; k < letters; ++k) {
         if (k % kCodeColumns == 0) rml += "<div class=\"krow\">";
         const char letter = c.alphabet[static_cast<std::size_t>(k)];
-        key(k, letter == ' ' ? std::string("SPACE") : std::string(1, letter), letter == ' ' ? " space" : "");
+        key(k, letter == ' ' ? translate("SPACE") : std::string(1, letter), letter == ' ' ? " space" : "");
         if (k % kCodeColumns == kCodeColumns - 1 || k == letters - 1) rml += "</div>";
     }
     rml += "<div class=\"krow\">";
-    key(letters, "DELETE", " wide");
-    key(letters + 1, c.done_label, c.text.size() >= c.min_length ? " wide ready" : " wide");
+    key(letters, translate("DELETE"), " wide");
+    key(letters + 1, translate(c.done_label), c.text.size() >= c.min_length ? " wide ready" : " wide");
     rml += "</div>";
     impl_->doc->GetElementById("rows")->SetInnerRML(rml);
-    impl_->doc->GetElementById("note")->SetInnerRML(escape(stack_.back().note));
+    impl_->doc->GetElementById("note")->SetInnerRML(escape(display(stack_.back().note)));
 }
 
 // Another on-screen key selected, the keys left as they are: made again (build_code) as a finger went down on one, the
@@ -1008,7 +1169,7 @@ void Menu::build_text() {
         for (std::size_t at; (at = shown.find('\n')) != std::string::npos;) shown.replace(at, 1, "<br/>");
     impl_->doc->GetElementById("rows")->SetInnerRML(std::string("<div id=\"textbox\"") + (t.multiline ? " class=\"multi\"" : "") +
                                                     ">" + shown + "<span class=\"tcursor\">|</span></div>");
-    impl_->doc->GetElementById("note")->SetInnerRML(escape(stack_.back().note));
+    impl_->doc->GetElementById("note")->SetInnerRML(escape(display(stack_.back().note)));
 }
 
 void Menu::text_type(const std::string& typed) {
@@ -1034,7 +1195,7 @@ bool Menu::text_event(const SDL_Event& e) {
     auto submit = [&] {
         if (!t.composition.empty() || !t.done) return;
         if (t.validate && !t.validate(t.text)) {
-            impl_->doc->GetElementById("note")->SetInnerRML(escape(t.invalid_note));
+            impl_->doc->GetElementById("note")->SetInnerRML(escape(translate(t.invalid_note)));
             return;
         }
         auto done = t.done;
@@ -1182,14 +1343,26 @@ void Menu::set_capture_prompt(std::string prompt) {
 }
 
 void Menu::show_help() {
+    auto* note = impl_->doc->GetElementById("note");
     if (capture_) {
-        impl_->doc->GetElementById("note")->SetInnerRML("<span class=\"key\">" + escape(capture_prompt_) + "</span>");
+        note->SetInnerRML("<span class=\"key\">" + escape(translate(capture_prompt_)) + "</span>");
         return;
     }
     const MenuPage& p = stack_.back();
     const auto sel = static_cast<size_t>(selected_);
-    const std::string& h = sel < p.items.size() && !p.items[sel].help.empty() ? p.items[sel].help : p.note;
-    impl_->doc->GetElementById("note")->SetInnerRML(escape(h));
+    const MenuItem* item = sel < p.items.size() ? &p.items[sel] : nullptr;
+    const MenuText& help_text = item && !item->help.source.empty() ? item->help : p.note;
+    const std::string help = display(help_text);
+    if (!item || item->room_players.empty()) {
+        note->SetInnerRML(escape(help));
+        return;
+    }
+
+    std::string rml;
+    for (const auto& player : item->room_players)
+        rml += "<span class=\"room-player\">" + escape(player) + "</span>";
+    if (!help.empty()) rml += "<span class=\"room-status\">" + escape(help) + "</span>";
+    note->SetInnerRML(rml);
 }
 
 void Menu::show_side() {
@@ -1246,7 +1419,7 @@ void Menu::click_change(int d) {
     auto value = [&] {
         if (stack_.empty() || static_cast<size_t>(selected_) >= stack_.back().items.size()) return std::string("\x01gone");
         const MenuItem& it = stack_.back().items[static_cast<size_t>(selected_)];
-        return it.value ? it.value() : std::string();
+        return it.value ? it.value().source : std::string();
     };
     const std::string was = value();
     change(d);
@@ -1325,8 +1498,8 @@ bool Menu::handle_event(const SDL_Event& e) {
         case SDL_SCANCODE_SPACE:
             if (static const bool tell = std::getenv("SPIKEOUT_MENU_KEYS") != nullptr; tell && !stack_.empty()) { // (tests driving it)
                 std::printf("spikeout: menu: Enter on \"%s\" (item %d of %zu on \"%s\")%s\n",
-                            static_cast<size_t>(selected_) < stack_.back().items.size() ? stack_.back().items[static_cast<size_t>(selected_)].label.c_str() : "?",
-                            selected_, stack_.back().items.size(), stack_.back().name.c_str(), e.key.repeat ? " (a repeat)" : "");
+                            static_cast<size_t>(selected_) < stack_.back().items.size() ? stack_.back().items[static_cast<size_t>(selected_)].label.source.c_str() : "?",
+                            selected_, stack_.back().items.size(), stack_.back().name.source.c_str(), e.key.repeat ? " (a repeat)" : "");
                 std::fflush(stdout);
             }
             if (!e.key.repeat) activate();

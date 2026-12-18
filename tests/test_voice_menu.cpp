@@ -35,6 +35,12 @@ int main() {
     CHECK_EQ(tools::load_settings(settings_file).voice_volume,250); // actual value survives a save/reload
     { std::ofstream file(settings_file);file<<"voice_volume = 1000\n"; }
     CHECK_EQ(tools::load_settings(settings_file).voice_volume,500); // new requested ceiling
+    CHECK(tools::load_settings(settings_file).menu_language == ui::MenuLanguage::english);
+    saved.menu_language = ui::MenuLanguage::traditional_chinese;
+    CHECK(tools::save_settings(settings_file, saved));
+    CHECK(tools::load_settings(settings_file).menu_language == ui::MenuLanguage::traditional_chinese);
+    { std::ofstream file(settings_file); file << "menu_language = unknown\n"; }
+    CHECK(tools::load_settings(settings_file).menu_language == ui::MenuLanguage::english);
     std::filesystem::remove(settings_file);
     auto* window=SDL_CreateWindow("Voice menu verification",920,720,SDL_WINDOW_HIDDEN);
     auto* device=SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL|SDL_GPU_SHADERFORMAT_SPIRV,false,nullptr);
@@ -124,7 +130,7 @@ int main() {
 
         tools::LiveArtOptions artwork;
         std::function<ui::MenuPage()> art_page;
-        art_page = [&] { return tools::live_art_settings_page(artwork, [] {}, [&] { menu.replace(art_page()); }); };
+        art_page = [&] { return tools::live_art_settings_page(artwork, [] {}, [&] { menu.replace(art_page()); }, [](int seconds) { return std::to_string(seconds) + " s"; }); };
         menu.open(art_page());
         CHECK_EQ(art_page().items.size(), std::size_t(1));
         key(SDL_SCANCODE_RIGHT);
@@ -328,6 +334,67 @@ int main() {
         CHECK(code->text.empty());
         key(SDL_SCANCODE_ESCAPE);
         CHECK(!SDL_TextInputActive(window));
+        auto language = ui::MenuLanguage::english;
+        menu.open({"Display", {}, {
+            {"Language / 語言", "Choose the menu language.",
+                [&] { return language == ui::MenuLanguage::english ? "English" : "繁體中文"; },
+                [&](int) {
+                    language = language == ui::MenuLanguage::english ? ui::MenuLanguage::traditional_chinese
+                                                                     : ui::MenuLanguage::english;
+                    menu.set_language(language);
+                }},
+            {"Back", {}, [] { return "Off"; }},
+            {std::string("Back"), {}, [] { return std::string("Off"); }}, // A room or player name can be the same as a built-in label.
+        }});
+        const auto contains = [&](const char* id, const char* text) {
+            return doc->GetElementById(id)->GetInnerRML().find(text) != std::string::npos;
+        };
+        CHECK(contains("title", "PAUSED"));
+        CHECK(contains("r0", "English"));
+        key(SDL_SCANCODE_RIGHT);
+        CHECK(contains("title", "暫停"));
+        CHECK(contains("r0", "繁體中文"));
+        CHECK(contains("r1", "返回"));
+        CHECK(contains("r2", "Back"));
+        CHECK(contains("r1", "關閉"));
+        CHECK(contains("r2", "Off"));
+        CHECK(contains("r0", "語言"));
+        CHECK(!contains("r0", "Language"));
+        CHECK_EQ(menu.format("Unblock {}", "Off"), std::string("解除封鎖 Off"));
+        CHECK_EQ(menu.status_text("Can't join: Device disconnected"), std::string("未能加入：Device disconnected"));
+        menu.push({menu.format_title("Report #{}", 12)});
+        CHECK_EQ(menu.top_name(), std::string("Report #12"));
+        CHECK(contains("crumb", "報告 #12"));
+        menu.pop();
+        CHECK(contains("note", "選擇選單語言"));
+        CHECK(doc->GetElementById("r0")->IsClassSet("selected"));
+        CHECK_EQ(menu.top_name(), std::string("Display"));
+        SDL_Event language_pad{};
+        language_pad.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        language_pad.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+        CHECK(menu.handle_event(language_pad));
+        CHECK(contains("title", "PAUSED"));
+        CHECK(contains("r1", "Back"));
+        CHECK(doc->GetElementById("r0")->IsClassSet("selected"));
+
+        // The integrated room roster keeps names literal and localizes its UI/help.
+        menu.set_language(ui::MenuLanguage::traditional_chinese);
+        ui::MenuItem room{std::string("Back"), "Full: watch it."};
+        room.room_access_label = menu.translate("All compatible versions");
+        room.room_players = {menu.translate("Host") + " · Off [DIY Game Lab 0.2.99]",
+                             "2P · Back [DIY Game Lab 0.2.95]"};
+        menu.open({"Join a game", {}, {std::move(room)}});
+        CHECK(contains("r0", "Back"));
+        CHECK(contains("r0", "所有相容版本"));
+        CHECK(contains("note", "房主"));
+        CHECK(contains("note", "Off"));
+        CHECK(contains("note", "2P · Back"));
+        CHECK(contains("note", menu.translate("Full: watch it.").c_str()));
+        CHECK(doc->GetElementById("rows")->IsClassSet("room-roster"));
+        CHECK(doc->GetElementById("note")->IsClassSet("room-roster"));
+        menu.open({"Display", {}, {{"Back"}}});
+        CHECK(!doc->GetElementById("rows")->IsClassSet("room-roster"));
+        CHECK(!doc->GetElementById("note")->IsClassSet("room-roster"));
         menu.shutdown();
     }
     SDL_DestroyGPUDevice(device);SDL_DestroyWindow(window);SDL_Quit();

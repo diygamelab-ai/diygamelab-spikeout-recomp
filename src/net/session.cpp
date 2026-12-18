@@ -43,7 +43,7 @@ using Clock = std::chrono::steady_clock;
 // (kUrgent: a drop's messages (kSuspect, kHave, kIdle) as datagrams too, beside the reliable ones: in internet tests a
 // player's goodbye held the others 2-5 s, those waiting behind one-board backups' pieces in the reliable channel,
 // 2026-11-07; each harmless twice)
-enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243, kRemoved = 244, kClosed = 245 };
+enum Type : uint8_t { kBeacon = 1, kJoin = 2, kReliable = 3, kInput = 4, kRefuse = 5, kPunch = 6, kGoodbye = 7, kNodeData = 8, kUrgent = 9, kVoice = 10, kPlayerTicket = 241, kDiyInfo = 242, kDisplayName = 243, kRemoved = 244, kClosed = 245, kHostVersionRequest = 246, kHostVersionReply = 247 };
 constexpr uint8_t kNoSeat = 0xFF;
 
 // Control messages, on the reliable channel.
@@ -185,6 +185,8 @@ private:
 
 // Optional DIY metadata; ordinary protocol-15 peers ignore the extra datagram type.
 // These are client declarations, not proof of an account or voice authorization.
+// Pad requests so the reply never exceeds the request, even at the longest valid version.
+constexpr std::size_t kHostVersionRequestSize = 48;
 constexpr uint32_t kDiyTag = 0x32564944; // DIV2: version plus compatible voice-service capability
 bool valid_diy_version(std::string_view v) {
     return !v.empty() && v.size() <= 32 && std::all_of(v.begin(),v.end(),[](unsigned char c) {
@@ -439,6 +441,16 @@ struct Session::Impl {
     };
     std::vector<CountrySaid> countries_said;
     Clock::time_point last_punch{};
+    bool host_version_preview = false;
+    Clock::time_point host_version_replied{};
+    struct HostVersionRequest {
+        uint64_t session, build, nonce;
+        std::vector<Address> addresses;
+        Clock::time_point next_send{};
+        std::optional<std::string> version;
+    };
+    std::optional<HostVersionRequest> host_version_request;
+
     Clock::time_point last_join{}, last_beacon{};
     std::vector<Address> beacon_targets; // (the host: every network's broadcast address)
     Announcing announcing;
@@ -1827,6 +1839,36 @@ struct Session::Impl {
         }}
     }
 
+    void reply_host_version(uint64_t requested_session, uint8_t from, const Address& address, Reader& r) {
+        if (!is_host || !host_version_preview || leaving || requested_session != session || from != kNoSeat ||
+            my_diy_version.empty() || r.left() != kHostVersionRequestSize) return;
+        const uint64_t nonce = r.u64();
+        if (r.u64() != build) return;
+        const auto now = Clock::now();
+        const bool introduced = std::any_of(punches.begin(), punches.end(), [&](const Punch& punch) {
+            return now < punch.until && std::any_of(punch.to.begin(), punch.to.end(), [&](const Address& candidate) {
+                return address.same_place(candidate);
+            });
+        });
+        if (!introduced || now - host_version_replied < std::chrono::milliseconds(80)) return;
+        host_version_replied = now;
+        Writer reply = header(kHostVersionReply, session, my_seat);
+        reply.u64(nonce);
+        reply.str(my_diy_version);
+        send(address, reply);
+    }
+
+    void receive_host_version(uint64_t remote_session, const Address& address, Reader& r) {
+        if (!host_version_request || host_version_request->version || host_version_request->session != remote_session ||
+            r.u64() != host_version_request->nonce) return;
+        const auto version = r.str();
+        if (r.ok() && r.left() == 0 && valid_diy_version(version)) {
+            host_version_request->version = version;
+            if (std::getenv("SPIKEOUT_NET_DEBUG"))
+                std::fprintf(stderr, "net: host version preview received %s\n", address.relayed ? "through TURN" : "directly");
+        }
+    }
+
     void pump_voice(Clock::time_point now, const Session::VoiceControlSend& external_send = {}) {
         if (my_seat == kNoSeat || leaving) return;
         const auto send_control = [&](uint8_t seat, const Writer& w) {
@@ -1928,6 +1970,14 @@ struct Session::Impl {
         const uint64_t sess = r.u64();
         const uint8_t from = r.u8();
         if (!r.ok() || type == kBeacon || type == kPunch) return;
+        if (type == kHostVersionRequest) {
+            reply_host_version(sess, from, d.from, r);
+            return;
+        }
+        if (type == kHostVersionReply) {
+            receive_host_version(sess, d.from, r);
+            return;
+        }
         if (type == kJoin) {
             if (is_host && sess == session) on_join(d.from, r);
             return;
@@ -3515,7 +3565,7 @@ std::vector<GameInfo> Discovery::poll() {
         if (type != kBeacon && type != kClosed) continue;
         GameInfo g;
         g.session = r.u64();
-        r.u8(); // (seat)
+        g.host_seat = r.u8();
         if (type == kClosed) {
             const uint16_t port = r.u16();
             if (r.ok()) closed(g.session, port);
@@ -4608,6 +4658,45 @@ void Session::expect(const std::vector<Address>& addresses, const std::string& c
     std::lock_guard guard(m.lock);
     std::erase_if(m.countries_said, [](const Impl::CountrySaid& c) { return c.until < Clock::now(); });
     m.countries_said.push_back({addresses, two_letters(country), Clock::now() + std::chrono::seconds(60)});
+}
+
+void Session::allow_host_version_preview(bool listed) {
+    std::lock_guard guard(impl_->lock);
+    impl_->host_version_preview = listed;
+}
+
+bool Session::request_host_version(const GameInfo& room) {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (m.is_host || m.joining || m.leaving || m.my_seat != kNoSeat ||
+        !m.socket.is_open() || room.session == 0 || room.candidates.empty()) return false;
+    const uint64_t nonce = (uint64_t{std::random_device{}()} << 32) | std::random_device{}();
+    m.host_version_request = Impl::HostVersionRequest{room.session, room.build, nonce, room.candidates, {}, {}};
+    for (const Address& address : room.candidates) m.permit(address);
+    return true;
+}
+
+std::optional<std::string> Session::poll_host_version() {
+    Impl& m = *impl_;
+    std::lock_guard guard(m.lock);
+    if (!m.host_version_request) return std::nullopt;
+    auto& request = *m.host_version_request;
+    if (request.version) return request.version;
+    const auto now = Clock::now();
+    if (now < request.next_send) return std::nullopt;
+    const bool retry = request.next_send != Clock::time_point{};
+    request.next_send = now + std::chrono::milliseconds(350);
+    Writer message = header(kHostVersionRequest, request.session, kNoSeat);
+    const auto size = message.out.size();
+    message.u64(request.nonce);
+    message.u64(request.build);
+    message.out.resize(size + kHostVersionRequestSize);
+    for (const Address& address : request.addresses) {
+        m.send(address, message);
+        if (retry && !address.relayed && m.turn && m.turn->relayed())
+            m.send(Address{address.ip, address.port, true}, message);
+    }
+    return std::nullopt;
 }
 
 std::array<bool, kMaxSeats> Session::relayed() const {

@@ -43,6 +43,31 @@ std::span<const int16_t> mikhail_voice() {
     return pcm;
 }
 
+std::span<const int16_t> mikhail_thank_you_voice() {
+    static const auto pcm = [] {
+        constexpr uint8_t mp3[] = {
+#include "mikhail_thank_you.inc"
+        };
+        mp3dec_t decoder{};
+        mp3dec_init(&decoder);
+        std::vector<int16_t> samples;
+        std::array<mp3d_sample_t, MINIMP3_MAX_SAMPLES_PER_FRAME> frame{};
+        size_t pos = 0;
+        while (pos < sizeof mp3) {
+            mp3dec_frame_info_t info{};
+            const int count = mp3dec_decode_frame(&decoder, mp3 + pos, static_cast<int>(sizeof mp3 - pos),
+                                                  frame.data(), &info);
+            if (info.frame_bytes <= 0) break;
+            pos += static_cast<size_t>(info.frame_bytes);
+            if (count == 0) continue;
+            if (info.channels != 1 || info.hz != Scsp::kSampleRate) return std::vector<int16_t>{};
+            samples.insert(samples.end(), frame.begin(), frame.begin() + count);
+        }
+        return samples;
+    }();
+    return pcm;
+}
+
 } // namespace
 
 class SoundBoard::Cpu : public SavedMoira {
@@ -70,6 +95,8 @@ void SoundBoard::reset() {
     std::copy_n(program_.begin(), std::min<std::size_t>(16, program_.size()), ram1_.begin()); // the vectors
     ctrl_ = 0;
     announcer_ = {};
+    thank_you_positions_.fill(UINT32_MAX);
+    host_prefix_ = 0;
     cpu_->reset(); // fetches SSP and PC from address 0
     cpu_->setClock(static_cast<moira::i64>(samples_ * kCyclesPerSample));
 }
@@ -89,7 +116,20 @@ std::string SoundBoard::describe() const {
 
 void SoundBoard::midi_in(uint8_t byte) {
     ++midi_bytes;
-    if (byte == kAnnouncerPadding) return;
+    if (byte == kAnnouncerPadding) {
+        host_prefix_ = static_cast<uint8_t>(std::min(2, int(host_prefix_) + 1));
+        return;
+    }
+    const bool host_command = host_prefix_ == 2;
+    host_prefix_ = 0;
+    if (host_command && byte >= 0x80 && byte <= 0x87) {
+        thank_you_positions_[byte & 3] = byte < 0x84 ? 0 : UINT32_MAX;
+        if (std::getenv("SPIKEOUT_TRACE_MIKHAIL_THANK_YOU"))
+            std::fprintf(stderr, "Mikhail Thank You audio: seat %u %s at sample %llu\n",
+                         static_cast<unsigned>(byte & 3), byte < 0x84 ? "play" : "stop",
+                         static_cast<unsigned long long>(samples_));
+        return;
+    }
     if (byte == kMikhailAnnouncer) {
         announcer_ = mikhail_voice();
         return;
@@ -108,6 +148,9 @@ void SoundBoard::render(int16_t* out, std::size_t frames, int channels,
     auto clamp16 = [](int32_t v) { return static_cast<int16_t>(std::clamp(v, -32768, 32767)); };
     music_.assign(2 * frames, 0);
     if (dsb_) dsb_->render(music_.data(), frames);
+    const auto thank_you = std::any_of(thank_you_positions_.begin(), thank_you_positions_.end(),
+                                      [](uint32_t position) { return position != UINT32_MAX; })
+        ? mikhail_thank_you_voice() : std::span<const int16_t>{};
     for (std::size_t i = 0; i < frames; ++i) {
         int32_t fl, fr, rl, rr;
         scsp1_.sample(fl, fr);
@@ -119,6 +162,12 @@ void SoundBoard::render(int16_t* out, std::size_t frames, int channels,
             fr += voice;
             rl += voice;
             rr += voice;
+        }
+        for (auto& position : thank_you_positions_) {
+            if (position >= thank_you.size()) continue;
+            const int voice = thank_you[position++];
+            fl += voice, fr += voice, rl += voice, rr += voice;
+            if (position == thank_you.size()) position = UINT32_MAX;
         }
         if (stream_effects) {
             stream_effects[2 * i] = (fl + rl) / 2;
@@ -254,6 +303,21 @@ void SoundBoard::state(State& s) {
     s.io(music);
     if (music != (dsb_ != nullptr)) throw std::runtime_error("save state: saved with the music board, or without it");
     if (dsb_) dsb_->state(s);
+    const bool thank_you_active = host_prefix_ ||
+        std::any_of(thank_you_positions_.begin(), thank_you_positions_.end(),
+                    [](uint32_t position) { return position != UINT32_MAX; });
+    if ((!s.loading() && thank_you_active) || s.tagged("Mikhail thank-you sound")) {
+        if (!s.loading()) s.tag("Mikhail thank-you sound");
+        s.io(thank_you_positions_), s.io(host_prefix_);
+        if (s.loading()) {
+            for (auto& position : thank_you_positions_)
+                if (position >= mikhail_thank_you_voice().size()) position = UINT32_MAX;
+            if (host_prefix_ > 2) host_prefix_ = 0;
+        }
+    } else {
+        thank_you_positions_.fill(UINT32_MAX);
+        host_prefix_ = 0;
+    }
 }
 
 } // namespace m3

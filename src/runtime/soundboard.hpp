@@ -39,6 +39,11 @@ inline constexpr uint8_t kMikhailAnnouncer = 0xF9;
 inline constexpr uint32_t kMikhailAnnouncerCommand =
     (uint32_t{kAnnouncerPadding} << 16) | (uint32_t{kAnnouncerPadding} << 8) | kMikhailAnnouncer;
 
+// Escaped host commands: native MIDI note-off bytes remain untouched.
+inline constexpr uint32_t mikhail_thank_you_command(unsigned seat, bool stop = false) {
+    return 0xFDFD80u | ((stop ? 4u : 0u) + (seat & 3u));
+}
+
 class SoundBoard {
 public:
     static constexpr uint32_t kCpuHz = 11'289'600;
@@ -101,6 +106,8 @@ private:
     std::unique_ptr<Dsb2> dsb_;
     std::vector<int16_t> music_;
     std::span<const int16_t> announcer_;
+    std::array<uint32_t, 4> thank_you_positions_{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    uint8_t host_prefix_ = 0;
     uint8_t ctrl_ = 0;
     uint64_t samples_ = 0;
     int sound_volume_ = 100, music_volume_ = 100;

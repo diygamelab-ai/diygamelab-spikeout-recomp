@@ -540,16 +540,145 @@ uint32_t sword_object(recomp::Context& c, uint16_t id) {
     return c.read32(object + 4) == kBossSwordDescriptor ? object : 0;
 }
 
+uint16_t item_count(recomp::Context& c) {
+    const uint32_t manager = c.read32(0x10411C);
+    return manager >= 0x110000 && manager < 0x120000 ? c.read16(manager + 0x10) : 0;
+}
+
+uint32_t personal_sword(recomp::Context& c, unsigned seat) {
+    auto& m = c.mikhail_controls[seat];
+    const uint32_t object = m.personal_sword <= item_count(c) ? sword_object(c, m.personal_sword) : 0;
+    // The cached allocation belongs to this seat until actor/pool reset.
+    // Native release paths may be in the middle of changing its owner byte.
+    if (!object || c.read16(object + 0x54) != m.personal_sword) return 0;
+    return object;
+}
+
+void adopt_personal_sword(recomp::Context& c, uint32_t player, unsigned seat) {
+    auto& m = c.mikhail_controls[seat];
+    if (m.personal_sword || m.sword_sheathed) return;
+    // Old DIY states predate the identity field. Only adopt an already-held,
+    // owned sword, never an unowned ground prop with the same descriptor.
+    for (uint32_t hand = 0; hand < 4; hand += 2) {
+        const uint16_t id = c.read16(player + kHeldItems + hand);
+        const uint32_t object = id <= item_count(c) ? sword_object(c, id) : 0;
+        if (object && (c.read32(object) & 0x20000) && c.read8(object + 0x57) == seat) {
+            m.personal_sword = id;
+            return;
+        }
+    }
+}
+
+void remove_sword_reference(recomp::Context& c, uint32_t player, uint16_t id) {
+    for (uint32_t hand = 0; hand < 4; hand += 2) {
+        if (c.read16(player + kHeldItems + hand) != id) continue;
+        c.write16(player + kHeldItems + hand, 0);
+        const uint8_t flag = hand ? 1 : 2;
+        c.write8(player + kHeldHandFlags, static_cast<uint8_t>(c.read8(player + kHeldHandFlags) & ~flag));
+    }
+    if (!c.read32(player + kHeldItems)) c.write32(player + kHeldAttackData, 0);
+}
+
+void retire_personal_sword(recomp::Context& c, unsigned seat) {
+    auto& m = c.mikhail_controls[seat];
+    const uint32_t object = personal_sword(c, seat);
+    if (object) {
+        c.write32(object, 0);
+        c.write8(object + 0x57, 0xFF);
+        remove_sword_reference(c, kPlayerBase + seat * kPlayerStride, m.personal_sword);
+    }
+    m.personal_sword = m.parked_sword = m.sword_companion = 0;
+    m.parked_sword_flags = 0;
+}
+
+bool sword_owner_present(recomp::Context& c, unsigned seat) {
+    const uint32_t player = kPlayerBase + seat * kPlayerStride;
+    // Continue/entry actors exist before their gameplay-active bit is set.
+    return mikhail_seat(c, seat) && c.read32(player) != 0 &&
+           c.read32(player + kActorProfile) == kMikhailProfile;
+}
+
+bool has_pickup(recomp::Context& c, uint32_t player);
+
+uint32_t held_pickup(recomp::Context& c, uint32_t player, unsigned seat) {
+    for (uint32_t hand = 0; hand < 4; hand += 2) {
+        const uint16_t id = c.read16(player + kHeldItems + hand);
+        if (!id || id == c.mikhail_controls[seat].personal_sword || id > item_count(c)) continue;
+        const uint32_t object = kItemObjects + id * kItemObjectSize;
+        if ((c.read32(object) & 0x20000) && c.read8(object + 0x57) == seat) return object;
+    }
+    return 0;
+}
+
+bool native_other_hand_item(recomp::Context& c, uint32_t object) {
+    const uint32_t descriptor = c.read32(object + 4);
+    if (descriptor < 0xFF800000) return false;
+    const uint32_t kind = c.read32(descriptor + 0x3C);
+    // Knife and pipe have native right/left attack and throw branches.
+    // A one-hand pickup alone does not qualify a two-hand/fixed-hand attack.
+    return kind == 4 || kind == 8;
+}
+
+void sword_attack_class(recomp::Context& c, uint32_t player, unsigned seat, uint16_t action) {
+    const uint32_t pickup = held_pickup(c, player, seat);
+    if (action == kMikhailThankYou && c.mikhail_controls[seat].appeal.pending)
+        c.write32(player + kHeldAttackData, 4);
+    else if (pickup)
+        c.write32(player + kHeldAttackData, c.read32(c.read32(pickup + 4) + 0x3C));
+    else if (c.read32(player + kHeldItems))
+        c.write32(player + kHeldAttackData, 4);
+}
+
+bool sync_personal_sword(recomp::Context& c, uint32_t player, unsigned seat, uint16_t next_action = 0) {
+    adopt_personal_sword(c, player, seat);
+    auto& m = c.mikhail_controls[seat];
+    const uint32_t object = personal_sword(c, seat);
+    if (!object || !c.read32(object)) return true; // sheathed, retired, or not allocated yet
+    const bool second = (c.read32(player) & 0x02000000u) != 0;
+    const uint32_t slot = player + kHeldItems + (second ? 2 : 0);
+    const uint16_t occupying = c.read16(slot);
+    const uint8_t flag = second ? 1 : 2;
+    const uint8_t other_flag = second ? 2 : 1;
+    const uint32_t other_slot = player + kHeldItems + (second ? 0 : 2);
+    const uint32_t pickup = held_pickup(c, player, seat);
+    if (pickup && native_other_hand_item(c, pickup) && c.read8(pickup + 0x58) != c.read8(object + 0x58))
+        m.sword_companion = c.read16(pickup + 0x54);
+    if (occupying && occupying != m.personal_sword) {
+        if (!pickup || occupying != m.sword_companion || !native_other_hand_item(c, pickup) ||
+            c.read8(object + 0x58) == flag) return false;
+        // Preserve each native action's logical hand through a whole-model
+        // mirror. Never turn a fixed-hand weapon into an invented other-hand move.
+        remove_sword_reference(c, player, m.personal_sword);
+        c.write16(other_slot, occupying);
+        c.write8(pickup + 0x58, other_flag);
+    } else {
+        remove_sword_reference(c, player, m.personal_sword);
+    }
+    c.write16(slot, m.personal_sword);
+    c.write8(player + kHeldHandFlags, static_cast<uint8_t>(flag | (c.read16(other_slot) ? other_flag : 0)));
+    c.write8(object + 0x58, flag);
+    c.write32(object, c.read32(object) | 0x20000u);
+    sword_attack_class(c, player, seat, next_action ? next_action : c.read16(player + kAction));
+    return true;
+}
+
 bool has_pickup(recomp::Context& c, uint32_t player) {
+    const unsigned seat = (player - kPlayerBase) / kPlayerStride;
     for (uint32_t hand = 0; hand < 4; hand += 2) {
         const auto id = c.read16(player + kHeldItems + hand);
-        if (id && !sword_object(c, id)) return true;
+        if (id && id != c.mikhail_controls[seat].personal_sword) return true;
     }
     return false;
 }
 
 void restore_sword(recomp::Context& c, uint32_t player, recomp::Context::MikhailControls& controls) {
-    if (c.read32(player + kHeldItems) || !c.read16(player + 0x3F02) || c.read8(0x10400A) != 7) return;
+    if (!c.read16(player + 0x3F02) || c.read8(0x10400A) != 7) return;
+    const unsigned seat = (player - kPlayerBase) / kPlayerStride;
+    const bool second = (c.read32(player) & 0x02000000u) != 0;
+    const uint16_t occupying = c.read16(player + kHeldItems + (second ? 2 : 0));
+    if (occupying) return;
+    const uint32_t pickup = held_pickup(c, player, seat);
+    if (pickup && (!native_other_hand_item(c, pickup) || c.read8(pickup + 0x58) != (second ? 2 : 1))) return;
     const uint8_t tick = static_cast<uint8_t>(c.read32(0x1000A8));
     if (static_cast<uint8_t>(tick - controls.sword_retry) < 32) return;
     controls.sword_retry = tick;
@@ -558,10 +687,11 @@ void restore_sword(recomp::Context& c, uint32_t player, recomp::Context::Mikhail
     // Recreate the sword through the same native allocator and hand attachment.
     const auto saved = c.set_aside();
     const auto* entry = c.entered;
-    uint32_t sword = controls.parked_sword;
-    const uint32_t parked = sword_object(c, controls.parked_sword);
-    if (parked && c.read32(parked) == 0 && c.read8(parked + 0x57) == c.read8(player + 0x72)) {
-        c.write32(parked, controls.parked_sword_flags);
+    uint32_t sword = controls.personal_sword;
+    const uint32_t parked = personal_sword(c, seat);
+    if (parked) {
+        c.write32(parked, controls.parked_sword_flags ? controls.parked_sword_flags : 0x42028400u);
+        c.write8(parked + 0x57, static_cast<uint8_t>(seat));
     } else {
         c.cpu.gpr[3] = kBossSwordType;
         c.call(kAllocateWeapon);
@@ -569,9 +699,10 @@ void restore_sword(recomp::Context& c, uint32_t player, recomp::Context::Mikhail
     }
     controls.parked_sword = 0;
     if (sword && sword <= kMaxItemObject) {
+        controls.personal_sword = static_cast<uint16_t>(sword);
         c.cpu.gpr[3] = player + 0x0C; // the attachment takes a record with position at +4
-        c.cpu.gpr[4] = sword;
-        c.cpu.gpr[5] = 0;
+        c.cpu.gpr[4] = second ? 0 : sword;
+        c.cpu.gpr[5] = second ? sword : 0;
         c.call(kEquipWeapons);
     }
     // Keep the live game clock and scheduler; only the interrupted guest
@@ -580,9 +711,11 @@ void restore_sword(recomp::Context& c, uint32_t player, recomp::Context::Mikhail
     c.returned_to = saved.returned_to;
     c.resume_at = saved.resume_at;
     c.entered = entry;
+    sync_personal_sword(c, player, static_cast<unsigned>((player - kPlayerBase) / kPlayerStride));
 }
 
 void update_sword(recomp::Context& c, uint32_t player, unsigned seat) {
+    adopt_personal_sword(c, player, seat);
     auto& controls = c.mikhail_controls[seat];
     bool held = !(c.bus.inputs.controls2 & kSwordControl);
     if (c.mikhail_linked) {
@@ -599,7 +732,8 @@ void update_sword(recomp::Context& c, uint32_t player, unsigned seat) {
         controls.sword_retry = static_cast<uint8_t>(tick - 32);
     }
     // Finish the active attack with its current weapon before changing hands.
-    if (c.read16(player + kAction) != kIdle && !(c.read32(player + kActionFlags) & kWalkFlag)) return;
+    if (c.read16(player + kAction) != kIdle &&
+        !(c.read32(player + kActionFlags) & (kIdleFlag | kWalkFlag))) return;
     if (!controls.sword_sheathed) {
         restore_sword(c, player, controls);
         return;
@@ -607,7 +741,7 @@ void update_sword(recomp::Context& c, uint32_t player, unsigned seat) {
     bool removed = false;
     for (uint32_t hand = 0; hand < 4; hand += 2) {
         const auto id = c.read16(player + kHeldItems + hand);
-        const uint32_t object = sword_object(c, id);
+        const uint32_t object = id == controls.personal_sword ? personal_sword(c, seat) : 0;
         if (!object) continue;
         removed = true;
         controls.parked_sword = id;
@@ -618,6 +752,53 @@ void update_sword(recomp::Context& c, uint32_t player, unsigned seat) {
         c.write8(player + kHeldHandFlags, static_cast<uint8_t>(c.read8(player + kHeldHandFlags) & ~flag));
     }
     if (removed && !c.read32(player + kHeldItems)) c.write32(player + kHeldAttackData, 0);
+}
+
+void mikhail_appeal_sound(recomp::Context& c, unsigned seat, bool stop) {
+    const uint32_t command = mikhail_thank_you_command(seat, stop);
+    for (int shift : {16, 8, 0})
+        c.bus.midi_out().push_back({static_cast<uint8_t>(command >> shift), c.cycles()});
+}
+
+// Only the DIY social motion uses this configuration. The ROM and shared
+// animation, collision and damage routines remain unchanged.
+void update_mikhail_thank_you(recomp::Context& c, uint32_t player, uint8_t controls, uint8_t elapsed,
+                             bool first, MikhailAppeal& appeal) {
+    if (elapsed && (controls & kDirections)) {
+        // Same camera-relative eight-way direction table as the native input script.
+        const uint16_t offset = c.read16(0x8FFE0 + ((controls >> 4) * 2));
+        if (offset != 0x7FFF) {
+            const uint16_t target = offset + c.read16(player + 0x3334);
+            const uint16_t facing = c.read16(player + 0x2A);
+            const int delta = static_cast<int16_t>(target - facing);
+            const int step = 0x600 * elapsed; // native lever rotation step (0x248BC)
+            c.write16(player + 0x2A, facing + std::clamp(delta, -step, step));
+        }
+    }
+    const unsigned seat = (player - kPlayerBase) / kPlayerStride;
+    const uint32_t sword = personal_sword(c, seat);
+    if (!sword || !c.read32(sword)) return;
+    if (first) {
+        // Read the actual ordinary sword opener (096D), including its damage,
+        // from this ROM, rather than inventing a second set of combat values.
+        const uint32_t descriptor = c.read32(0xFFAD0000 + 0x096D * 4);
+        const uint32_t attack = descriptor + 20; // native descriptor's opcode 04
+        if (c.read8(attack) != 4) return;
+        for (unsigned i = 0; i < 4; ++i) c.write8(player + 0x1E20 + i, c.read8(attack + 1 + i));
+        c.write8(player + 0x1E23, c.read8(attack + 11));
+        c.write32(player + 0x1E24, c.read32(attack + 4));
+        c.write16(player + 0x1E28, c.read16(attack + 8));
+        c.write8(player + 0x1E4F, c.read8(attack + 10));
+        // Match the hit limbs to the same mirror chosen for the sword hand.
+        if (c.read32(player) & 0x02000000u) c.write8(player + 0x1E20, 6);
+        // Initialize the native attack sequence once. Its target cooldowns must
+        // not be reset each frame, or a single gesture could hit repeatedly.
+        c.write16(player + 0x32DC, c.read16(player + 0x32DC) + 1);
+        for (unsigned i = 0; i < 20; ++i) c.write8(player + 0x1BEC + i, 0);
+    }
+    c.write32(player + kActionFlags, c.read32(player + kActionFlags) | 0x00800000u);
+    for (unsigned i = 0; i < 20; ++i)
+        if (appeal.hit_targets & (1u << i)) c.write8(player + 0x1BEC + i, 0xFF);
 }
 
 void queue_mikhail_attack(recomp::Context& c, uint32_t player) {
@@ -652,11 +833,55 @@ void queue_mikhail_attack(recomp::Context& c, uint32_t player) {
     // This is before the guest consumes its queued action for the frame.
     // The guest also queues attacks on its own, so clear its entry when we
     // own the input, and reset its progress byte when replacing an action.
-    const auto queue = [&](uint16_t move) {
+    const auto queue = [&](uint32_t move) {
         c.write32(player + kQueuedAction, move);
         c.write8(player + 0x6C, 0);
     };
     const uint16_t animation_frame = c.read16(player + kAction + 2);
+    auto& appeal = m.appeal;
+    const bool thank_you = appeal.sample(controls, elapsed, pressed == kBeatButton);
+    if (appeal.pending) {
+        if (action == kMikhailThankYou) {
+            update_mikhail_thank_you(c, player, controls, elapsed, !appeal.entered, appeal);
+            appeal.entered = true;
+            if (!appeal.spoken && animation_frame >= kMikhailThankYouVoiceFrame) {
+                mikhail_appeal_sound(c, seat, false);
+                appeal.spoken = true;
+            }
+            if (animation_frame > kMikhailThankYouEnd) {
+                queue(kIdle);
+            } else if ((c.read32(player + kQueuedAction) >> 24) == 1) {
+                // The ordinary idle fallback must not replace this long social motion.
+                c.write32(player + kQueuedAction, 0);
+            }
+            return;
+        }
+        appeal.pending_age = static_cast<uint8_t>(std::min(255, int(appeal.pending_age) + elapsed));
+        if (appeal.entered || appeal.pending_age > 3) {
+            if (appeal.spoken) mikhail_appeal_sound(c, seat, true);
+            appeal.pending = appeal.entered = appeal.spoken = false;
+            appeal.pending_age = 0;
+        } else return;
+    }
+    const uint32_t appeal_flags = c.read32(player + kActionFlags);
+    if (thank_you && (action == kIdle || (appeal_flags & (kIdleFlag | kWalkFlag))) &&
+        !(appeal_flags & kRunFlag)) {
+        // Keep native mirroring; the personal weapon follows the final pose hand.
+        queue(kMikhailThankYou);
+        appeal.hit_targets = 0;
+        appeal.pending = true;
+        appeal.entered = appeal.spoken = false;
+        appeal.pending_age = 0;
+        m.charge = m.charge_move = m.beat_buffer = m.combo = m.combo_age = 0;
+        return;
+    }
+
+    if (armed) {
+        // The ordinary item's existing native input script owns its attacks.
+        m.charge = m.charge_move = m.beat_buffer = m.combo = m.combo_age = 0;
+        return;
+    }
+
     if (m.charge_move) {
         if (m.charge_move == 1 && action == kWindup) {
             if (animation_frame >= 8) {
@@ -758,6 +983,67 @@ void play_selection_cursor_sound(recomp::Context& c) {
 }
 
 void mikhail_hook(recomp::Context& c, uint32_t pc) {
+    if (pc == 0x3A98C) {
+        const uint32_t player = c.cpu.gpr[14];
+        if (!is_player(player)) return;
+        const unsigned seat = (player - kPlayerBase) / kPlayerStride;
+        const uint32_t sword = personal_sword(c, seat);
+        if (!sword_owner_present(c, seat) || !sword || !c.read32(sword)) return;
+        const uint16_t target = c.read16(player + 0x349E);
+        if (!target || target > item_count(c)) return;
+        const uint32_t object = kItemObjects + target * kItemObjectSize;
+        const uint32_t descriptor = c.read32(object + 4);
+        const uint32_t kind = c.read32(descriptor + 0x3C);
+        if (kind == 0x800) return; // native consumables do not reserve a hand
+        const uint8_t requested = c.read8(player + 0x1E6B);
+        if (!native_other_hand_item(c, object) || (requested & c.read8(sword + 0x58)))
+            c.cpu.gpr[4] &= ~1u; // native pickup precondition fails; nothing is dropped
+        return;
+    }
+    if (pc == 0x39BDC) { // before native item-pool reuse
+        for (unsigned seat = 0; seat < 4; ++seat) retire_personal_sword(c, seat);
+        return;
+    }
+    if (pc == 0x1E3D8 && is_player(c.cpu.gpr[14])) {
+        retire_personal_sword(c, (c.cpu.gpr[14] - kPlayerBase) / kPlayerStride);
+        return;
+    }
+    if (pc == 0x3A2C0 || pc == 0x3A5AC || pc == 0x3AF24 || pc == 0x3B0B0) {
+        const uint32_t object = c.cpu.gpr[31];
+        for (unsigned seat = 0; seat < 4; ++seat) {
+            if (!object || object != personal_sword(c, seat)) continue;
+            if (!sword_owner_present(c, seat)) {
+                retire_personal_sword(c, seat);
+                if (pc == 0x3A5AC) c.cpu.gpr[28] = 0;
+            } else if (pc == 0x3A2C0) {
+                // Only this personal prop ignores the holder's release request.
+                // The actor's actual reaction/death flags stay unchanged.
+                c.cpu.gpr[3] &= ~0x04000000u;
+            } else if (pc == 0x3AF24 || pc == 0x3B0B0) {
+                // Do not select this sword for a throw or collision release.
+                c.cpu.gpr[3] &= ~0x400u;
+            } else if (c.read32(object)) {
+                // Keep a native lifetime pass from exposing a ground sword.
+                c.cpu.gpr[28] |= 0x42028400u; // native sword descriptor + held state
+                c.write8(object + 0x57, static_cast<uint8_t>(seat));
+                c.write16(object + 0x52, 0xFFFF);
+            }
+            return;
+        }
+        return;
+    }
+    if (pc == 0x3D9A4 || pc == 0x3DA40) {
+        const uint32_t player = c.cpu.gpr[14];
+        if (is_player(player)) {
+            const unsigned seat = (player - kPlayerBase) / kPlayerStride;
+            if (personal_sword(c, seat) && c.cpu.gpr[3] == c.mikhail_controls[seat].personal_sword) {
+                if (!sword_owner_present(c, seat)) retire_personal_sword(c, seat);
+                // The native zero-ID early return leaves every held field intact.
+                c.cpu.gpr[3] = 0;
+            }
+        }
+        return;
+    }
     if (pc == 0x1A804) {
         return;
     }
@@ -789,6 +1075,24 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         return;
     }
     if (pc == kLoopTop) {
+        // A fatal hit can remove an actor before its action hook runs again.
+        // Stop that seat's voice from the main loop as well as the action hook.
+        for (unsigned seat = 0; seat < c.mikhail_controls.size(); ++seat) {
+            const uint32_t player = kPlayerBase + seat * kPlayerStride;
+            if (sword_owner_present(c, seat)) adopt_personal_sword(c, player, seat);
+            else if (c.mikhail_controls[seat].personal_sword) retire_personal_sword(c, seat);
+            auto& appeal = c.mikhail_controls[seat].appeal;
+            const uint32_t actor = kPlayerBase + seat * kPlayerStride;
+            if (appeal.entered && appeal.spoken &&
+                (!c.read32(actor) || c.read16(actor + kAction) != kMikhailThankYou)) {
+                mikhail_appeal_sound(c, seat, true);
+                appeal.spoken = false;
+                if (!c.read32(actor)) {
+                    appeal.pending = appeal.entered = false;
+                    appeal.pending_age = 0;
+                }
+            }
+        }
         if (!can_select_mikhail(c)) c.mikhail_cursor = false;
         // Keep the fifth ID in circulation while a choice is being applied.
         // Once in play, the native late-join handshake needs a roster ID it
@@ -853,6 +1157,7 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         const auto mask = static_cast<uint8_t>(1u << seat);
         const bool was_mikhail = (c.mikhail_fighters & mask) != 0;
         const bool now_mikhail = choice == kMikhailChoice;
+        retire_personal_sword(c, seat);
         if (now_mikhail) {
             c.mikhail_fighters |= mask;
             c.write8(record + 0x25, kWhite);
@@ -982,6 +1287,13 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
         // Direct attack damage carries the attacker's hit data (+0x1A18)
         // in r9. Confirm this phase only when that hit actually removed HP.
         const uint32_t attacker = c.cpu.gpr[9] - 0x1A18;
+        if (is_player(attacker) && c.read16(attacker + kAction) == kMikhailThankYou &&
+            c.read32(attacker + kActorProfile) == kMikhailProfile &&
+            static_cast<uint16_t>(c.cpu.gpr[17]) < c.read16(player + 0x3F02)) {
+            auto& appeal = c.mikhail_controls[(attacker - kPlayerBase) / kPlayerStride].appeal;
+            const unsigned target = c.read8(player + 0x72);
+            if (appeal.entered && target < 20) appeal.hit_targets |= 1u << target;
+        }
         if (is_player(attacker) && c.read16(attacker + kAction) == kSword &&
             static_cast<uint16_t>(c.cpu.gpr[17]) < c.read16(player + 0x3F02))
             c.mikhail_controls[(attacker - kPlayerBase) / kPlayerStride].hit = true;
@@ -990,7 +1302,15 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
     if (!is_player(player)) return;
     const auto seat = (player - kPlayerBase) / kPlayerStride;
     const bool selected = (c.mikhail_fighters & (1u << seat)) != 0;
-    if (pc == kAllocateWeapon && c.cpu.lr == kAllocatePrimaryReturn && c.cpu.gpr[3] == 0 &&
+    if (pc == kAllocatePrimaryReturn && selected && sword_object(c, static_cast<uint16_t>(c.cpu.gpr[3]))) {
+        c.mikhail_controls[seat].personal_sword = static_cast<uint16_t>(c.cpu.gpr[3]);
+    } else if ((pc == 0x20B90 || pc == 0x62AF4 || pc == 0x3AE60 || pc == kRunAction) && selected &&
+               c.read32(player + kActorProfile) == kMikhailProfile) {
+        sync_personal_sword(c, player, seat,
+            pc == 0x20B90 ? static_cast<uint16_t>(c.cpu.gpr[29] & 0x1FFFu) : 0);
+        if (pc == kRunAction && (c.mikhail_linked || c.read32(kLocalPlayer) == player))
+            queue_mikhail_attack(c, player);
+    } else if (pc == kAllocateWeapon && c.cpu.lr == kAllocatePrimaryReturn && c.cpu.gpr[3] == 0 &&
         selected && !c.mikhail_controls[seat].sword_sheathed) {
         c.cpu.gpr[3] = kBossSwordType;
     } else if (pc == kLoadProfile && selected && c.read8(player + kActorId) == kWhite) {
@@ -1013,6 +1333,14 @@ void mikhail_hook(recomp::Context& c, uint32_t pc) {
             if (has_pickup(c, player) && c.cpu.gpr[25] == kMikhailInputScript) {
                 // White's script still provides native pickup-weapon strikes and throws.
                 c.cpu.gpr[25] = kWhiteInputScript;
+                const uint32_t pickup = held_pickup(c, player, seat);
+                if (pickup) {
+                    c.write32(player + kHeldAttackData, c.read32(c.read32(pickup + 4) + 0x3C));
+                    // Hide only the added private weapon from the ordinary
+                    // item's native hand selector. Restore from actual held IDs
+                    // before the action dispatcher, including save/resume paths.
+                    c.write8(player + kHeldHandFlags, c.read8(pickup + 0x58));
+                }
             }
         }
     }

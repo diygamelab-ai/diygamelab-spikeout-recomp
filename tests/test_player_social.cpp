@@ -125,9 +125,30 @@ int main(int argc, char **argv) {
     CHECK(pending.size() == 1);
     if (pending.size() != 1) return 2;
     CHECK(tools::DamageJournal::sync(pending[0], account.access_token()).empty());
-    CHECK(std::filesystem::exists(folder / (id + ".synced.jsonl")));
+    CHECK(std::filesystem::exists(folder / (id + ".acked.json")));
+    CHECK(std::filesystem::exists(folder / (id + ".pending.jsonl")));
   }
-  CHECK(tools::DamageJournal::pending(folder, "CasePlayer").empty());
+  CHECK(tools::DamageJournal::pending(folder,"CasePlayer").empty());
+  { // A later proof sends ONLY the previously unresolved hit, under a new immutable batch ID.
+    tools::DamageJournal journal(folder);
+    auto delayed=row("receipt",104,0,false); delayed.set("receipt",proof()); journal.append(id,delayed);
+  }
+  {
+    auto pending=tools::DamageJournal::pending(folder,"CasePlayer"); CHECK(pending.size()==1);
+    if(pending.size()!=1) return 2;
+    CHECK(pending[0].body["opponents"].items()[0]["hp"].as_number()==99);
+    CHECK(tools::DamageJournal::sync(pending[0],account.access_token()).empty());
+  }
+  CHECK(tools::DamageJournal::pending(folder,"CasePlayer").empty());
+  CHECK(std::filesystem::exists(folder/(id+".synced.jsonl")));
+  CHECK(!tools::DamageJournal::has_records(folder));
+  {
+    auto legacy=row("hit",999,30,false); legacy.set("receipt",proof());
+    const auto legacy_path=folder/(std::string(32,'e')+".pending.jsonl");
+    { std::ofstream out(legacy_path); out<<legacy.dump()<<'\n'; }
+    CHECK(tools::DamageJournal::pending(folder,"CasePlayer").empty());
+    CHECK(std::filesystem::exists(legacy_path)); // never assign an ambiguous old upload a fresh ID
+  }
 
   social.context(0x1111111111111111, 0, {});
   CHECK(social.name(1).empty());

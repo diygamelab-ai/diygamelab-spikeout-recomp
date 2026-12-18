@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.95
+    VERSION 0.2.108
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -92,6 +92,11 @@ file(READ "${mikhail_voice}" voice_hex HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," voice_bytes "${voice_hex}")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/mikhail_announcer.inc" "${voice_bytes}")
+set(mikhail_thank_you_voice "${CMAKE_CURRENT_SOURCE_DIR}/assets/announcer/mikhail-thank-you.mp3")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mikhail_thank_you_voice}")
+file(READ "${mikhail_thank_you_voice}" thank_you_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," thank_you_bytes "${thank_you_hex}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/mikhail_thank_you.inc" "${thank_you_bytes}")
 target_include_directories(m3runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(m3runtime PUBLIC src)
 target_link_libraries(m3runtime PUBLIC ppc PRIVATE moira minimp3 spikeout_warnings)
@@ -814,6 +819,12 @@ endif()
 
 if(SPIKEOUT_BUILD_TESTS)
     enable_testing()
+    if(SPIKEOUT_TEST_COURSE)
+        add_executable(spikeout_christmas_entry_tests tests/test_main.cpp tests/test_christmas_entry_restore.cpp)
+        target_include_directories(spikeout_christmas_entry_tests PRIVATE tools)
+        target_link_libraries(spikeout_christmas_entry_tests PRIVATE recomp_runtime m3net spikeout_warnings)
+        add_test(NAME christmas_entry_restore COMMAND spikeout_christmas_entry_tests)
+    endif()
     add_executable(spikeout_diy_room_tests tests/test_diy_room.cpp)
     target_link_libraries(spikeout_diy_room_tests PRIVATE m3net spikeout_warnings)
     add_test(NAME diy_room COMMAND spikeout_diy_room_tests)
@@ -845,13 +856,25 @@ if(SPIKEOUT_BUILD_TESTS)
         tests/test_delay.cpp
         tests/test_rollback_end.cpp
         tests/test_install.cpp
-        tests/test_reports.cpp)
+        tests/test_reports.cpp
+        tests/test_network_training.cpp)
     target_link_libraries(spikeout_tests PRIVATE analysis m3runtime m3net m3install spikeout_warnings)
     if(SPIKEOUT_GPU)
         target_sources(spikeout_tests PRIVATE tests/test_gpu.cpp)
         target_link_libraries(spikeout_tests PRIVATE m3gpu)
     endif()
     add_test(NAME spikeout_tests COMMAND spikeout_tests)
+    add_executable(spikeout_mikhail_sword_tests tests/test_main.cpp tests/test_mikhail_sword.cpp)
+    target_link_libraries(spikeout_mikhail_sword_tests PRIVATE recomp_runtime spikeout_warnings)
+    add_test(NAME mikhail_sword COMMAND spikeout_mikhail_sword_tests)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME original_recording_boundary COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify-original-recording.py")
+        add_executable(spikeout_training_delivery_tests tests/test_training_delivery.cpp)
+        target_link_libraries(spikeout_training_delivery_tests PRIVATE m3runtime m3net spikeout_warnings)
+        add_test(NAME training_restart_delivery COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/training_delivery_fixture.py" $<TARGET_FILE:spikeout_training_delivery_tests>)
+    endif()
+
     if(TARGET m3ui)
         add_executable(spikeout_voice_menu_tests tests/test_voice_menu.cpp)
         target_include_directories(spikeout_voice_menu_tests PRIVATE tools)

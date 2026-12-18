@@ -115,6 +115,7 @@ div { display: block; }
 .row .thumb { flex: 0 0 auto; width: 72dp; height: 54dp; margin-right: 14dp; border: 1dp #000000; }
 .row .thumb.none { background-color: #1a1c22; }
 .row.tall .label { display: block; }
+.row .room-access { font-size: 17dp; }
 .row .line { display: block; }
 .row .detail { display: block; font-size: 17dp; line-height: 22dp; color: #b8a8a2; }
 .row.selected .detail { color: #3a1a10; }
@@ -222,6 +223,12 @@ div { display: block; }
 	font-weight: 500;
 	color: #c99a8a;
 }
+
+/* Keep four player lines and the selected room's help below the scrollable list. */
+#rows.room-roster { max-height: 416dp; }
+#note.room-roster { height: 112dp; }
+#note .room-player { display: block; white-space: nowrap; }
+#note .room-status { display: block; margin-top: 4dp; }
 
 #hint {
 	margin-top: 8dp;

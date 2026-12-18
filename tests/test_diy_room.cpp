@@ -9,6 +9,40 @@ using namespace std::chrono_literals;
 template<class F> bool until(F f) {const auto end=std::chrono::steady_clock::now()+5s;do{if(f())return true;std::this_thread::sleep_for(10ms);}while(std::chrono::steady_clock::now()<end);return false;}
 GameInfo info(Session& host){GameInfo g;g.session=host.session_id();g.build=42;g.name="host";g.seats=3;g.taken=1;g.host={0x7f000001u,host.port()};return g;}
 int main(){
+ {
+  Session host({}, 42), browser({}, 42), player({}, 42);
+  host.set_diy_version("0.2.96");
+  CHECK(host.host("host", 3));
+  CHECK(browser.listen());
+  auto room = info(host);
+  room.candidates = {room.host};
+  const Address browser_address{0x7f000001u, browser.port()};
+  const auto no_reply = [&] {
+   const auto end = std::chrono::steady_clock::now() + 250ms;
+   do {
+    if (browser.poll_host_version()) return false;
+    std::this_thread::sleep_for(10ms);
+   } while (std::chrono::steady_clock::now() < end);
+   return true;
+  };
+
+  host.allow_host_version_preview(true);
+  CHECK(browser.request_host_version(room));
+  CHECK(no_reply()); // A room code or session ID alone cannot elicit a reply.
+  host.expect({browser_address});
+  host.allow_host_version_preview(false);
+  CHECK(browser.request_host_version(room));
+  CHECK(no_reply()); // A room that is not listed cannot disclose its version.
+  host.allow_host_version_preview(true);
+  CHECK(browser.request_host_version(room));
+  CHECK(until([&] { return browser.poll_host_version() == std::optional<std::string>("0.2.96"); }));
+  CHECK_EQ(host.room_players().size(), std::size_t(1));
+  CHECK_EQ(host.watching(), std::size_t(0));
+  CHECK(!browser.greeted());
+  CHECK(player.join(room, "ordinary"));
+  CHECK(until([&] { return player.greeted() && host.room_players().size() == 2; }));
+ }
+
  {Session host({},42),guest({},42),legacy({},42);host.set_diy_version("0.2.5");guest.set_diy_version("0.2.6");CHECK(host.host("host",3));
   CHECK(guest.join(info(host),"guest"));CHECK(until([&]{return guest.greeted();}));
   CHECK(legacy.join(info(host),"ordinary"));CHECK(until([&]{return legacy.greeted();}));

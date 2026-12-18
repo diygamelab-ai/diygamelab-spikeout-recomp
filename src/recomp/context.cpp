@@ -193,6 +193,8 @@ void Context::state(m3::State& s) {
             m.sword_button = m.sword_sheathed = false;
             m.parked_sword = 0;
             m.parked_sword_flags = 0;
+            m.personal_sword = 0;
+            m.sword_companion = 0;
         }
     }
     if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail roster and sword")) {
@@ -205,6 +207,26 @@ void Context::state(m3::State& s) {
         for (auto& m : mikhail_controls) {
             s.io(m.sword_button), s.io(m.sword_sheathed), s.io(m.parked_sword), s.io(m.parked_sword_flags);
         }
+    }
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail thank you")) {
+        if (!s.loading()) s.tag("Mikhail thank you");
+        for (auto& m : mikhail_controls) {
+            auto& a = m.appeal;
+            s.io(a.direction), s.io(a.clockwise), s.io(a.age);
+            s.io(a.pending), s.io(a.entered), s.io(a.spoken), s.io(a.pending_age);
+        }
+    } else if (s.loading()) {
+        for (auto& m : mikhail_controls) m.appeal = {};
+    }
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail thank you hit targets")) {
+        if (!s.loading()) s.tag("Mikhail thank you hit targets");
+        for (auto& m : mikhail_controls) s.io(m.appeal.hit_targets);
+    } else if (s.loading()) {
+        for (auto& m : mikhail_controls) m.appeal.hit_targets = 0;
+    }
+    if ((!s.loading() && mikhail_enabled) || s.tagged("Mikhail personal sword")) {
+        if (!s.loading()) s.tag("Mikhail personal sword");
+        for (auto& m : mikhail_controls) s.io(m.personal_sword), s.io(m.sword_companion);
     }
     if (s.loading()) {
         blocks = before;

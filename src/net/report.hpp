@@ -67,6 +67,16 @@ Sent upload(const std::string& what, const std::string& body, const std::string&
 void cancel_uploads();
 
 inline constexpr std::size_t kSupportZipLimit = 32u * 1024 * 1024;
+inline constexpr std::size_t kReportPartLimit = 8u * 1024 * 1024;
+struct SupportReceipt {
+    uint64_t next = 0;
+    bool complete = false;
+    int number = 0;
+};
+std::optional<SupportReceipt> support_part(const std::string& match, const std::string& request,
+    const std::string& recording, const std::string& range, bool final, const std::string& version,
+    const std::string& game, const std::string& digest, uint64_t total, uint64_t offset,
+    const std::string* body = nullptr);
 bool support_available();
 struct ReplayReceipt {
     uint64_t next = 0;

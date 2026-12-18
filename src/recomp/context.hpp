@@ -9,6 +9,7 @@
 // stops at the first thing the recompiler got wrong instead of drifting.
 #pragma once
 
+#include "games/mikhail_appeal.hpp"
 #include "ppc/cpu_state.hpp"
 #include "runtime/bus.hpp"
 
@@ -220,10 +221,14 @@ public:
     struct MikhailControls {
         uint8_t tick = 0, held = 0, charge = 0, beat_buffer = 0, combo = 0, combo_age = 0;
         uint8_t charge_move = 0, sword_retry = 0;
+        m3::games::MikhailAppeal appeal;
         bool hit = false;
         bool sword_button = false, sword_sheathed = false;
         uint16_t parked_sword = 0;
         uint32_t parked_sword_flags = 0;
+        // DIY personal weapon identity; reset before actor/item-pool reuse.
+        uint16_t personal_sword = 0;
+        uint16_t sword_companion = 0; // ordinary item using an existing native other-hand branch
     };
     std::array<MikhailControls, 4> mikhail_controls{};
     bool mikhail_enabled = false, mikhail_linked = false;

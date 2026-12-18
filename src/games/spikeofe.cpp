@@ -169,6 +169,11 @@ constexpr std::array kHooks = {0x00009628u, 0x00007E34u, 0x00008230u, 0x0000795C
                                0x0004ABF8u, 0x00014E90u, 0x00015394u, // opening selection timer and native time display
                                0x00073360u, 0x0005A2E4u, 0x00072CCCu, 0x0007352Cu, 0x000735C4u, 0x000588A8u,
                                0x0004B7CCu, 0x0004B89Cu, 0x0004B8E8u, 0x0004B904u, 0x0005B374u,
+                               // DIY Mikhail personal-sword observers. Guest instructions stay unchanged.
+                               0x00020B90u, 0x0001E3D8u, 0x0001E550u, 0x00039BDCu,
+                               0x0003D9A4u, 0x0003DA40u, 0x0003A2C0u, 0x0003A5ACu,
+                               0x0003AF24u, 0x0003B0B0u,
+                               0x0003A98Cu, 0x0003AE60u,
                                kLinkGroupCopyChoice, kLoadArcadePicture, kDrawArcadePicture, kDrawArcadePictureAt
 #ifdef SPIKEOUT_TEST_COURSE
                                , 0x00059C7Cu // the native Area entry, before it consumes r3

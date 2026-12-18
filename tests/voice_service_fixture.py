@@ -36,7 +36,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path=='/v1/social/friendly-fire-sync':
             assert self.headers.get('Authorization')=='Bearer g_test'
             assert body['gameSession']=='1234567890abcdef'
-            assert body['opponents']==[{'receipt':'sealed-room-identity','hits':2,'hp':75,'ko':1}]
+            tries=sum(path==self.path for path,_,_ in self.requests)
+            assert body['opponents']==[{'receipt':'sealed-room-identity','hits':2 if tries<=4 else 1,'hp':75 if tries<=4 else 99,'ko':1 if tries<=4 else 0}]
             tries=sum(path==self.path for path,_,_ in self.requests)
             if tries==1:status,response=503,{'error':'Simulated unavailable server'}
             elif tries==2:response={'ok':True,'uploadId':'wrong'}
@@ -95,7 +96,7 @@ with http.server.HTTPServer(('127.0.0.1',0),Handler) as server,http.server.HTTPS
             assert any(path=='/v1/social/ticket' for path,_,_ in requests)
             assert any(path=='/v1/social/resolve' for path,_,_ in requests)
             syncs=[body for path,body,_ in requests if path=='/v1/social/friendly-fire-sync']
-            assert len(syncs)==4 and all(s==syncs[0] for s in syncs), 'All attempts must retry the same durable summary'
+            assert len(syncs)==5 and all(s==syncs[0] for s in syncs[:4]) and syncs[4]['uploadId']!=syncs[0]['uploadId'], 'All attempts must retry the same durable summary'
             print('PASS: room identity, local persistence, retries and acknowledged startup sync')
         else:
             assert len(requests)==9,'Expected five legacy logins, two game logins and two room requests'
