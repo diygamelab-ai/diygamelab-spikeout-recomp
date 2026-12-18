@@ -22,7 +22,6 @@ int main() {
     auto settings = load_settings(file);
     const auto keyboard = settings.keys;
     const auto keyboard_hotkeys = settings.hotkey_keys;
-    const auto voice_key = settings.voice_key;
     constexpr std::array<SDL_GamepadButton, 10> core{
         SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
         SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_WEST,
@@ -31,27 +30,50 @@ int main() {
         for (std::size_t a = 0; a < kActions; ++a)
             CHECK_EQ(pad[a], a < core.size() ? pad_button(core[a]) : 0);
     }
+    constexpr std::array<std::array<int, 10>, 2> original_keys{{
+        {SDL_SCANCODE_5, SDL_SCANCODE_1, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+         SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_V},
+        {SDL_SCANCODE_6, SDL_SCANCODE_2, SDL_SCANCODE_I, SDL_SCANCODE_K, SDL_SCANCODE_J, SDL_SCANCODE_L,
+         SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D, SDL_SCANCODE_F}}};
+    for (std::size_t player = 0; player < settings.keys.size(); ++player)
+        for (std::size_t a = 0; a < kActions; ++a)
+            CHECK_EQ(settings.keys[player][a], a < core.size() ? original_keys[player][a] : 0);
     CHECK_EQ(settings.pad_menu_button, 0);
     CHECK_EQ(settings.voice_button, 0);
+    CHECK_EQ(settings.voice_key, 0);
+    CHECK(std::all_of(settings.bot_keys.begin(), settings.bot_keys.end(), [](int code) { return code == 0; }));
     CHECK(std::all_of(settings.hotkey_pads.begin(), settings.hotkey_pads.end(), [](int code) { return code == 0; }));
     CHECK(std::all_of(settings.bot_buttons.begin(), settings.bot_buttons.end(), [](int code) { return code == 0; }));
 
-    // 0.2.114 wrote RB and R3 even if the player left them at defaults.
+    // Preserve saved bindings even without the former migration revision markers.
     {
         std::ofstream old(file);
         old << "p1_pad_lightning = " << rb << '\n'
             << "p2_pad_lightning = " << lb << '\n'
             << "voice_button = " << stick_press << '\n'
+            << "voice_key = " << SDL_SCANCODE_F4 << '\n'
+            << "bot_key_0 = " << SDL_SCANCODE_7 << '\n'
+            << "bot_key_4 = " << SDL_SCANCODE_5 << '\n'
             << "hotkey_pad_screenshot = " << lb << '\n';
     }
     settings = load_settings(file);
-    CHECK_EQ(settings.pad_buttons[0][lightning], 0);
+    CHECK_EQ(settings.pad_buttons[0][lightning], rb);
     CHECK_EQ(settings.pad_buttons[1][lightning], lb);
-    CHECK_EQ(settings.voice_button, 0);
+    CHECK_EQ(settings.voice_button, stick_press);
     CHECK_EQ(settings.hotkey_pads[screenshot], lb);
     CHECK(settings.keys == keyboard);
     CHECK(settings.hotkey_keys == keyboard_hotkeys);
-    CHECK_EQ(settings.voice_key, voice_key);
+    CHECK_EQ(settings.voice_key, SDL_SCANCODE_F4);
+    CHECK_EQ(settings.bot_keys[0], SDL_SCANCODE_7);
+    CHECK_EQ(settings.bot_keys[4], SDL_SCANCODE_5);
+    CHECK(save_settings(file, settings));
+    settings = load_settings(file);
+    CHECK_EQ(settings.voice_key, SDL_SCANCODE_F4);
+    CHECK_EQ(settings.voice_button, stick_press);
+    CHECK_EQ(settings.pad_buttons[0][lightning], rb);
+    CHECK_EQ(settings.bot_keys[0], SDL_SCANCODE_7);
+    CHECK_EQ(settings.bot_keys[4], SDL_SCANCODE_5);
+    settings.pad_buttons[0][lightning] = 0;
     CHECK(menu_button_allowed(settings, rb));
 
     CHECK(SDL_Init(SDL_INIT_GAMEPAD));

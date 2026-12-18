@@ -139,9 +139,9 @@ struct Settings {
     bool voice_chat = false;
     int voice_volume = 250; // actual gain 0-500%; displayed 0-200% (100% = 2.5x)
     bool voice_toggle = false; // mode only; the active microphone state is never saved
-    std::array<int, 9> bot_keys{SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0, SDL_SCANCODE_5};
+    std::array<int, 9> bot_keys{};
     std::array<int, 9> bot_buttons{};
-    int voice_key = SDL_SCANCODE_B;
+    int voice_key = 0;
     int voice_button = 0;
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
     std::string player_name;
@@ -160,7 +160,7 @@ struct Settings {
     }};
     // Their pads' buttons (pad_input codes, 0: none; the left stick also moves unless an action has one of its axes)
     std::array<std::array<int, kActions>, 2> pad_buttons{{kDefaultPad, kDefaultPad}};
-    // Optional button that opens and closes the menu on a player's pad (0: only Esc).
+    // Optional menu button, in addition to the original Esc, Guide, touchpad and Back + Start shortcuts.
     int pad_menu_button = 0;
     // The hotkeys (Hotkey): their keys (SDL scancodes) and pad buttons (pad_button codes, any player's pad); 0: none
     std::array<int, kHotkeys> hotkey_keys = kDefaultHotkeys;
@@ -376,8 +376,6 @@ inline Settings load_settings(const std::filesystem::path& path) {
         get(("bot_button_" + std::to_string(i)).c_str(), s.bot_buttons[i], 0, SDL_GAMEPAD_BUTTON_COUNT);
     }
     get("voice_key", s.voice_key, 0, SDL_SCANCODE_COUNT - 1);
-    // Apply the existing keyboard-only migration.
-    if (!v.count("voice_key_revision") && s.voice_key == SDL_SCANCODE_F4) s.voice_key = SDL_SCANCODE_B;
     if (auto it = v.find("voice_button"); it != v.end()) {
         const auto& text = it->second;
         int code = 0;
@@ -409,13 +407,6 @@ inline Settings load_settings(const std::filesystem::path& path) {
     for (std::size_t h = 0; h < kHotkeys; ++h) {
         get(("hotkey_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_keys[h], 0, SDL_SCANCODE_COUNT - 1);
         get(("hotkey_pad_" + std::string(kHotkeyKeys[h])).c_str(), s.hotkey_pads[h], 0, SDL_GAMEPAD_BUTTON_COUNT);
-    }
-    if (!v.count("pad_defaults_revision")) {
-        if (s.voice_button == pad_button(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) s.voice_button = 0;
-        for (std::size_t p = 0; p < s.pad_buttons.size(); ++p) {
-            auto& lightning = s.pad_buttons[p][static_cast<std::size_t>(Action::Lightning)];
-            if (lightning == pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) lightning = 0;
-        }
     }
     for (std::size_t h = 0; h < kHotkeys; ++h) {
         const int key = std::exchange(s.hotkey_keys[h], 0), pad = std::exchange(s.hotkey_pads[h], 0);

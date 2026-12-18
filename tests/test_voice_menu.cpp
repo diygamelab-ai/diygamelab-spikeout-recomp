@@ -12,14 +12,14 @@ int main() {
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr,"%s\n",SDL_GetError()); SDL_Quit(); return 77; }
     const auto settings_file=std::filesystem::temp_directory_path()/
         ("voice-volume-"+std::to_string(SDL_GetPerformanceCounter())+".ini");
-    CHECK_EQ(tools::Settings::defaults().voice_key, SDL_SCANCODE_B);
-    CHECK_EQ(tools::load_settings(settings_file).voice_key, SDL_SCANCODE_B);
+    CHECK_EQ(tools::Settings::defaults().voice_key, 0);
+    CHECK_EQ(tools::load_settings(settings_file).voice_key, 0);
     { std::ofstream file(settings_file);file<<"voice_key = "<<int(SDL_SCANCODE_F4)<<"\n"; }
     auto migrated=tools::load_settings(settings_file);
-    CHECK_EQ(migrated.voice_key, SDL_SCANCODE_B);
+    CHECK_EQ(migrated.voice_key, SDL_SCANCODE_F4);
     CHECK(tools::save_settings(settings_file,migrated));
-    CHECK_EQ(tools::load_settings(settings_file).voice_key, SDL_SCANCODE_B);
-    migrated.voice_key=SDL_SCANCODE_F4; // explicitly chosen after upgrading
+    CHECK_EQ(tools::load_settings(settings_file).voice_key, SDL_SCANCODE_F4);
+    migrated.voice_key=SDL_SCANCODE_F4; // explicitly chosen binding remains unchanged
     CHECK(tools::save_settings(settings_file,migrated));
     CHECK_EQ(tools::load_settings(settings_file).voice_key, SDL_SCANCODE_F4);
     { std::ofstream file(settings_file);file<<"voice_key = "<<int(SDL_SCANCODE_T)<<"\n"; }

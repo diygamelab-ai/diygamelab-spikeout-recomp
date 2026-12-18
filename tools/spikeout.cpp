@@ -12,7 +12,7 @@
 // sound and music boards play through the default audio device (--mute: not
 // at all).
 //
-// Esc (or a controller shortcut assigned in Controls) opens the menu, which
+// Esc (or a pad's Guide, its touchpad, or Back + Start) opens the menu, which
 // pauses the game: Display (render scale, antialiasing, quads, the 3D
 // renderer, fullscreen), Sound (the effects' and the music's volumes),
 // Controls (player 1's keys or pad buttons), Game (reset, the arcade's test
@@ -9436,6 +9436,13 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
+                const bool both = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
+                                  SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
+                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD || both)
+                    open_menu();
+            }
 #endif
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
 #ifdef SPIKEOUT_GPU
@@ -9537,7 +9544,7 @@ int main(int argc, char** argv) {
                 const auto board = static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_F5);
                 if (board < boards) focus = board;
             }
-            // A spectator: the cabinet watched, the next or the one before (Left / Right; 1-4 for
+            // A spectator: the cabinet watched, the next or the one before (Left / Right, a pad's shoulders; 1-4 for
             // that seat), each board taking it at its next frame.
             if (shared.spectating && boards > 1) {
                 int step = 0;
@@ -9548,6 +9555,9 @@ int main(int argc, char** argv) {
                     if (e.key.scancode >= SDL_SCANCODE_1 && e.key.scancode <= SDL_SCANCODE_4 &&
                         static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_1) < boards)
                         to = static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_1);
+                } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) step = -1;
+                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) step = 1;
                 }
                 if (step > 0) to = (shared.local + 1) % boards;
                 if (step < 0) to = (shared.local + boards - 1) % boards;
