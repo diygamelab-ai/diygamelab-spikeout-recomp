@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.114
+    VERSION 0.2.115
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -865,6 +865,12 @@ if(SPIKEOUT_BUILD_TESTS)
     target_include_directories(spikeout_live_settings_tests PRIVATE tools)
     target_link_libraries(spikeout_live_settings_tests PRIVATE spikeout_warnings)
     add_test(NAME live_settings COMMAND spikeout_live_settings_tests)
+    if(TARGET SDL3::SDL3)
+        add_executable(spikeout_controller_bindings_tests tests/test_controller_bindings.cpp)
+        target_include_directories(spikeout_controller_bindings_tests PRIVATE tools src)
+        target_link_libraries(spikeout_controller_bindings_tests PRIVATE SDL3::SDL3 spikeout_warnings)
+        add_test(NAME controller_bindings COMMAND spikeout_controller_bindings_tests)
+    endif()
     if(TARGET SDL3_image::SDL3_image-static)
         add_executable(spikeout_live_art_tests tests/test_live_art.cpp)
         target_include_directories(spikeout_live_art_tests PRIVATE tools)

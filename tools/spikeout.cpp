@@ -12,7 +12,7 @@
 // sound and music boards play through the default audio device (--mute: not
 // at all).
 //
-// Esc (or a pad's Guide, its touchpad, or Back + Start) opens the menu, which
+// Esc (or a controller shortcut assigned in Controls) opens the menu, which
 // pauses the game: Display (render scale, antialiasing, quads, the 3D
 // renderer, fullscreen), Sound (the effects' and the music's volumes),
 // Controls (player 1's keys or pad buttons), Game (reset, the arcade's test
@@ -680,8 +680,7 @@ bool voice_pad_conflicts(const tools::Settings& settings, int code) {
         if (tools::menu_navigation_button(button) || button == SDL_GAMEPAD_BUTTON_GUIDE || button == SDL_GAMEPAD_BUTTON_TOUCHPAD)
             return true;
     }
-    const auto& buttons = settings.pad_buttons[0];
-    return std::find(buttons.begin(), buttons.end(), code) != buttons.end();
+    return tools::pad_game_input_used(settings, 0, code);
 }
 
 // A player's pad: which of the actions it holds, by their buttons (tools::Settings::pad_buttons).
@@ -4597,32 +4596,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) add_pad(ids[i]);
         SDL_free(ids);
     }
-    auto pad_guid = [](SDL_Gamepad* pad) {
-        char text[64] = {};
-        SDL_GUIDToString(SDL_GetJoystickGUID(SDL_GetGamepadJoystick(pad)), text, sizeof text);
-        return std::string(text);
-    };
-    auto player_pads = [&] {
-        std::array<SDL_Gamepad*, 2> p{};
-        if (instance_id) {
-            p[0] = pairing.active();
-            return p;
-        }
-        std::vector<bool> taken(gamepads.size());
-        for (std::size_t i = 0; i < 2; ++i)
-            for (std::size_t g = 0; g < gamepads.size() && !settings.pads[i].empty(); ++g)
-                if (!taken[g] && pad_guid(gamepads[g]) == settings.pads[i]) {
-                    p[i] = gamepads[g];
-                    taken[g] = true;
-                    break;
-                }
-        for (std::size_t i = 0; i < 2; ++i)
-            for (std::size_t g = 0; g < gamepads.size() && !p[i]; ++g)
-                if (!taken[g]) {
-                    p[i] = gamepads[g];
-                    taken[g] = true;
-                }
-        return p;
+    std::array<SDL_JoystickID, 2> selected_pad_ids{};
+    const auto player_pads = [&] {
+        if (instance_id) return std::array<SDL_Gamepad*, 2>{pairing.active(), nullptr};
+        return tools::assign_player_pads(gamepads, settings.pads, selected_pad_ids);
     };
     auto gameplay_pads = [&] {
         const auto pads = player_pads();
@@ -4635,6 +4612,9 @@ int main(int argc, char** argv) {
         }
         return pads;
     };
+    const auto pad_shortcut_available = [&](SDL_JoystickID id, int code) {
+        return tools::pad_shortcut_available(settings, player_pads(), id, code);
+    };
     // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
     // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
     auto hotkey = [&](const SDL_Event& e, tools::Hotkey h) {
@@ -4644,9 +4624,7 @@ int main(int argc, char** argv) {
         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || settings.hotkey_pads[i] <= 0 ||
             tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) != settings.hotkey_pads[i])
             return false;
-        for (SDL_Gamepad* pad : player_pads())
-            if (pad && SDL_GetGamepadID(pad) == e.gbutton.which) return true;
-        return false;
+        return pad_shortcut_available(e.gbutton.which, settings.hotkey_pads[i]);
     };
     auto hotkey_name = [&](tools::Hotkey h) {
         const auto i = static_cast<std::size_t>(h);
@@ -6304,9 +6282,7 @@ int main(int argc, char** argv) {
         return code == settings.voice_button || tools::pad_hotkey_used(settings, code) ||
                settings.pad_menu_button == code || tools::menu_navigation_button(button) ||
                button == SDL_GAMEPAD_BUTTON_BACK || button == SDL_GAMEPAD_BUTTON_START ||
-               std::any_of(settings.pad_buttons.begin(), settings.pad_buttons.end(), [code](const auto& buttons) {
-                   return std::find(buttons.begin(), buttons.end(), code) != buttons.end();
-               });
+               tools::pad_game_input_used(settings, 0, code);
     };
 #endif
     tools::VoiceMicrophone voice_test_mic;
@@ -6333,12 +6309,23 @@ int main(int argc, char** argv) {
         p.items.push_back(back_item());
         return p;
     };
+    const auto pad_action_conflict = [&](std::size_t player, int code) {
+        const auto action = tools::pad_game_action(settings, player, code);
+        if (action == tools::kActions) return false;
+        menu.set_capture_prompt(menu.translate("That control is already used by") + " " +
+                                menu.translate(tools::kActionNames[action]) + ".");
+        return true;
+    };
+    const auto primary_pad_shortcut = [&](std::size_t player, int code) {
+        return player == 0 && (code == settings.voice_button ||
+            std::find(settings.bot_buttons.begin(), settings.bot_buttons.end(), code) != settings.bot_buttons.end());
+    };
     auto controls_page = [&](std::size_t player) {
         ui::MenuPage p{"Controls", "Enter: change. Delete: none.", {}};
         p.items.push_back(
             {"Device",
              "The keyboard or a pad: whose buttons to set below. Both play; the pad chosen here is this player's. A pad's "
-             "left stick moves too, and Guide (or Back + Start) opens the menu.",
+             "left stick moves too. Esc opens the menu.",
              [&] {
                  SDL_Gamepad* pad = device_pad();
                  if (pad) {
@@ -6363,7 +6350,8 @@ int main(int argc, char** argv) {
                  at = (at + d + n) % n;
                  controls_device = at == 0 ? 0 : SDL_GetGamepadID(gamepads[static_cast<std::size_t>(at - 1)]);
                  if (at > 0) {
-                     settings.pads[player] = pad_guid(gamepads[static_cast<std::size_t>(at - 1)]);
+                     settings.pads[player] = tools::pad_guid(gamepads[static_cast<std::size_t>(at - 1)]);
+                     selected_pad_ids[player] = controls_device;
                      changed();
                  }
                  menu.refresh();
@@ -6445,15 +6433,10 @@ int main(int argc, char** argv) {
                                           shared.say("BUTTON USED BY A HOTKEY");
                                           return false;
                                       }
-                                      const auto& buttons = settings.pad_buttons[player];
-                                      if (code == buttons[a]) return true;
-                                      const auto first = appeal ? buttons.begin() : buttons.begin() + tools::kFirstAppeal;
-                                      if (std::find(first, buttons.end(), code) != buttons.end() ||
-                                          (appeal && (code == settings.voice_button || voice_pad_conflicts(settings, code)
-#ifdef SPIKEOUT_TEAMMATES
-                                           || std::find(settings.bot_buttons.begin(), settings.bot_buttons.end(), code) != settings.bot_buttons.end()
-#endif
-                                           ))) {
+                                      if (code == settings.pad_buttons[player][a]) return true;
+                                      if (pad_action_conflict(player, code)) return false;
+                                      if (primary_pad_shortcut(player, code) ||
+                                          (appeal && voice_pad_conflicts(settings, code))) {
                                           menu.set_capture_prompt("That control is already used by the game or a shortcut.");
                                           return false;
                                       }
@@ -6501,7 +6484,9 @@ int main(int argc, char** argv) {
                                        code = tools::pad_axis(static_cast<SDL_GamepadAxis>(e.gaxis.axis), e.gaxis.value > 0);
                                    }
                                    if (!code) return false;
-                                   if (voice_pad_conflicts(settings, code)) {
+                                   if (pad_action_conflict(0, code)) return false;
+                                   if (voice_pad_conflicts(settings, code) ||
+                                       std::find(settings.bot_buttons.begin(), settings.bot_buttons.end(), code) != settings.bot_buttons.end()) {
                                        menu.set_capture_prompt("That control is used by the game or menu. Try another button (Esc: cancel).");
                                        return false;
                                    }
@@ -6517,30 +6502,28 @@ int main(int argc, char** argv) {
         p.items.push_back({"Microphone test", "Check that your shortcut works and the microphone picks up your voice.",
                            {}, {}, [&] { menu.push(voice_test_page()); }});
         // The window's hotkeys, the same for every player (issue 44): the keyboard's keys, or with a pad chosen, the
-        // buttons that do the same on any player's pad. The menu's key is always Esc (it can't be lost); a pad's menu
-        // button (PR 48's) opens and closes it too, as Guide (or Back + Start) does.
+        // buttons usable on a player's pad when free. Esc is always available.
         p.items.push_back(
                 {"Menu",
-                 "Opens and closes the menu. The keyboard's is always Esc. A pad: Guide, or Back + Start, always do; "
-                 "set one more button here (any player's pad; not one that moves in the menu, nor an action's or a "
-                 "hotkey's). Delete (pad: Y): none.",
+                 "Opens and closes the menu. Esc always works. On a controller choose an unused button. Delete (pad: Y): none.",
                  [&] {
                      if (!device_pad()) return std::string("Esc");
                      return settings.pad_menu_button ? menu_pad_input_name(settings.pad_menu_button, device_pad()) : menu.translate("None");
                  },
                  {},
-                 [&] {
+                 [&, player] {
                      if (!device_pad()) {
                          shared.say("ESC ALWAYS OPENS THE MENU");
                          return;
                      }
                      const SDL_JoystickID id = controls_device;
-                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id](const SDL_Event& e) {
+                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id, player](const SDL_Event& e) {
                          if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
                          const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
                          if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
                          const int code = tools::pad_button(button);
-                         if (!tools::menu_button_allowed(settings, code)) { // (any player's action, a hotkey's too)
+                         if (pad_action_conflict(player, code)) return false;
+                         if (!tools::menu_button_allowed(settings, code) || primary_pad_shortcut(player, code)) {
                              shared.say("BUTTON ALREADY USED");
                              return false;
                          }
@@ -6574,7 +6557,7 @@ int main(int argc, char** argv) {
                      return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : menu.translate("None");
                  },
                  {},
-                 [&, h, name] {
+                 [&, h, name, player] {
                      if (!device_pad()) {
                          menu.capture(menu.translate("Press a key for ") + menu.translate(name) + menu.translate(" (Esc: cancel)"), [&, h](const SDL_Event& e) {
                              if (e.type != SDL_EVENT_KEY_DOWN) return false;
@@ -6589,11 +6572,12 @@ int main(int argc, char** argv) {
                          return;
                      }
                      const SDL_JoystickID id = controls_device;
-                     menu.capture(menu.translate("Press a button for ") + menu.translate(name) + menu.translate(" (Guide or Esc: cancel)"), [&, h, id](const SDL_Event& e) {
+                     menu.capture(menu.translate("Press a button for ") + menu.translate(name) + menu.translate(" (Guide or Esc: cancel)"), [&, h, id, player](const SDL_Event& e) {
                          if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
                          if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
                          const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
-                         if (!tools::hotkey_pad_allowed(settings, h, code)) {
+                         if (pad_action_conflict(player, code)) return false;
+                         if (!tools::hotkey_pad_allowed(settings, h, code) || primary_pad_shortcut(player, code)) {
                              shared.say("BUTTON ALREADY USED");
                              return false;
                          }
@@ -7610,7 +7594,7 @@ int main(int argc, char** argv) {
                            {}, {}, true});
         if (netgame && netgame->spectator) { // (watching: who plays, whose screen this is, and stopping)
             for (std::size_t s = 0; s < net::kMaxSeats; ++s)
-                p.items.push_back({menu.format("Seat {}", s + 1), "Left / Right (a pad's shoulders) change whose screen you watch.",
+                p.items.push_back({menu.format("Seat {}", s + 1), "Left / Right change whose screen you watch.",
                                    [&, s] {
                                        if (!netgame) return std::string();
                                        const auto seats = netgame->session().seats();
@@ -8555,6 +8539,7 @@ int main(int argc, char** argv) {
                             SDL_Gamepad* pad = player_pads()[0];
                             if (!pad || SDL_GetGamepadID(pad) != event.gbutton.which) return false;
                             const int code = tools::pad_button(static_cast<SDL_GamepadButton>(event.gbutton.button));
+                            if (pad_action_conflict(0, code)) return false;
                             return assign(settings.bot_buttons, code, bot_button_conflicts(code));
                         }
                         return false;
@@ -9407,11 +9392,7 @@ int main(int argc, char** argv) {
                     menu_button_held_by = 0;
                     continue;
                 }
-                // (any player's pad; a pad no player has is left to the menu's usual handling)
-                bool players = false;
-                for (SDL_Gamepad* pad : player_pads())
-                    if (pad && SDL_GetGamepadID(pad) == id) players = true;
-                if (players) {
+                if (pad_shortcut_available(id, settings.pad_menu_button)) {
                     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || menu_button_held_by == id) continue;
                     if (!menu.capturing()) {
                         menu_button_held_by = id;
@@ -9439,13 +9420,6 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-                SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
-                const bool both = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
-                                  SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD || both)
-                    open_menu();
-            }
 #endif
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
 #ifdef SPIKEOUT_GPU
@@ -9547,7 +9521,7 @@ int main(int argc, char** argv) {
                 const auto board = static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_F5);
                 if (board < boards) focus = board;
             }
-            // A spectator: the cabinet watched, the next or the one before (Left / Right, a pad's shoulders; 1-4 for
+            // A spectator: the cabinet watched, the next or the one before (Left / Right; 1-4 for
             // that seat), each board taking it at its next frame.
             if (shared.spectating && boards > 1) {
                 int step = 0;
@@ -9558,9 +9532,6 @@ int main(int argc, char** argv) {
                     if (e.key.scancode >= SDL_SCANCODE_1 && e.key.scancode <= SDL_SCANCODE_4 &&
                         static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_1) < boards)
                         to = static_cast<std::size_t>(e.key.scancode - SDL_SCANCODE_1);
-                } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) step = -1;
-                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) step = 1;
                 }
                 if (step > 0) to = (shared.local + 1) % boards;
                 if (step < 0) to = (shared.local + boards - 1) % boards;
