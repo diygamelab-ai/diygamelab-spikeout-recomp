@@ -8,7 +8,7 @@
 
 DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.com/tastyrepublic/spikeout-recomp) 的社區分支。本頁操作與新截圖對應 **0.2.122**；下載請以[發行頁面已公開的版本](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases)為準。本分支以[原作者 v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1) 為基礎。線上房間沿用原作者的遊戲大廳。玩家帳戶、好友和隊伍語音由 DIY Game Lab 提供。以下保留英文選單名稱，方便在遊戲中查找。按 **Esc** 開啟暫停選單。用方向鍵或控制器方向鍵移動，按 **Enter** 或 **A** 選擇，按 **Esc** 或 **B** 返回。
 
-<img src="docs/images/diy-menu-0.2.122/pause-menu-zh.png" alt="0.2.122 繁體中文暫停選單與語言切換" width="440">
+<img src="docs/images/diy-menu-0.2.122/pause-menu-zh.jpg" alt="0.2.122 繁體中文暫停選單與語言切換" width="440">
 
 **選單語言：**最上方的 **Language / 語言** 可即時切換英文及繁體中文，選擇會保存；全新設定預設為英文。下文保留英文選單名稱，方便對照。
 
@@ -29,7 +29,7 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 2. 依次點擊各自的視窗，按一下該玩家控制器上的按鈕，再鬆開。每個視窗使用自己的控制器、設定、存檔和編譯快取。需要更換控制器時，在對應視窗開啟 **Controls → Re-pair controller** 並重新配對。
 3. 一個視窗開啟 **Network play → Host a game**，將 **Where** 設為 **This network** 後選擇 **Start hosting**。其他視窗透過 **Network play → Join a game** 加入附近的房間。
 
-<img src="docs/images/diy-menu-0.2.122/controls.png" alt="Controls 選單顯示 Device 和鍵盤按鍵設定" width="440">
+<img src="docs/images/diy-menu-0.2.122/controls.jpg" alt="Controls 選單顯示 Device 和鍵盤按鍵設定" width="440">
 
 #### 一鍵操作
 
@@ -47,7 +47,7 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 | **Sorry** | 一鍵做出道歉動作。 |
 | **SP taunt** | 一鍵做出街機版挑釁動作，消耗一件 **Special Item**。 |
 
-<img src="docs/images/diy-menu-0.2.122/controls-shortcuts.png" alt="0.2.122 Controls 的新增一鍵動作全部預設未綁定" width="640">
+<img src="docs/images/diy-menu-0.2.122/controls-shortcuts.jpg" alt="0.2.122 Controls 的新增一鍵動作全部預設未綁定" width="640">
 
 ### 3. Network Play、Arcade Link 與房間設定
 
@@ -69,7 +69,7 @@ DIY Game Lab 版是 [tastyrepublic / donfy 的 Spikeout Recomp](https://github.c
 
 選中房間後，**Back** 下方會在資料可取得時顯示房主／玩家名稱及 DIY 遊戲版本。房間列的 **DIY v… only** 是角色規則相容限制，不等於房主的遊戲版本。房主與大廳失去連線後會嘗試自動重新登記房間；如獲派新房碼，畫面會更新。
 
-<img src="docs/images/diy-menu-0.2.122/room-list.png" alt="0.2.122 本機測試房間列表，Back 下方顯示房主遊戲版本" width="640">
+<img src="docs/images/diy-menu-0.2.122/room-list.jpg" alt="0.2.122 本機測試房間列表，Back 下方顯示房主遊戲版本" width="640">
 
 | 設定 | 用途 |
 | --- | --- |
@@ -92,7 +92,7 @@ Network Play 房主首次打開房間頁即會看到 **Remove player**。登入 
 
 進入有空位的房間，開啟 **Bot settings → Open Bot**，選擇格鬥角色，等待 **Bot 1–3** 顯示入座後再開局。**Arcade Link** 必須在開局前加入 Bot。**Network Play** 開局後仍可讓 Bot 加入從未使用過的機位。一名真人最多可帶三名 Bot，房間總人數最多四名。
 
-<img src="docs/images/diy-menu-0.2.122/bot-settings.png" alt="0.2.122 Bot settings，所有指令快捷鍵預設未綁定" width="440">
+<img src="docs/images/diy-menu-0.2.122/bot-settings.jpg" alt="0.2.122 Bot settings，所有指令快捷鍵預設未綁定" width="440">
 
 在 **Bot settings** 選擇一項指令或選取 Bot 的快捷鍵，再按鍵盤按鍵或已配對控制器的按鈕進行綁定。按 **Delete** 或控制器 **Y** 清除該項快捷鍵。在遊戲中關閉選單後使用快捷鍵。
 
@@ -110,7 +110,7 @@ Network Play 房主首次打開房間頁即會看到 **Remove player**。登入 
 
 Network Play 繼續使用原作者原有錄製；DIY 訓練開關控制訓練資料發送，不控制原有錄製器。符合條件的訓練資料會以加密形式傳送給 DIY Game Lab。整理及加密延後至完局／閒置後處理，新收集的 Network Play 訓練資料於下次啟動後排程上傳。
 
-<img src="docs/images/diy-menu-0.2.122/train-bots.png" alt="0.2.122 Network Play 訓練開啟、單機訓練關閉" width="640">
+<img src="docs/images/diy-menu-0.2.122/train-bots.jpg" alt="0.2.122 Network Play 訓練開啟、單機訓練關閉" width="640">
 
 ### 5. Network Play 與 Arcade Link 隊伍語音
 
@@ -118,7 +118,7 @@ Network Play 繼續使用原作者原有錄製；DIY 訓練開關控制訓練資
 2. 加入支援語音的 **Network Play** 或 **Arcade Link** 房間。在 **Sound** 中將 **Voice chat** 設為 **On**，再選擇 **Voice mode**。離開選單後，使用語音快捷鍵通話。
 3. **Push-to-talk 的鍵盤及控制器預設均為未綁定（None）**。先到 **Controls → Push-to-talk** 設定快捷鍵。遊戲內的麥克風圖示顯示語音活動。遇到問題可以先檢查作業系統的麥克風使用權限，再用 **Microphone test** 檢查輸入。
 
-<img src="docs/images/diy-menu-0.2.122/push-to-talk.png" alt="0.2.122 Push-to-talk 預設 None，需自行設定" width="640">
+<img src="docs/images/diy-menu-0.2.122/push-to-talk.jpg" alt="0.2.122 Push-to-talk 預設 None，需自行設定" width="640">
 
 <img src="docs/images/diy-menu-0.2.95/voice-settings.jpg" alt="Sound 選單中 Voice chat 已開啟，Voice mode 為 Hold" width="440">
 
@@ -169,7 +169,7 @@ Network Play 繼續使用原作者原有錄製；DIY 訓練開關控制訓練資
 
 Network Play 的血量條旁會顯示玩家網絡名稱，方便辨認自己及隊友；網絡名稱不等於已驗證的 Player Account 帳戶名稱。
 
-<img src="docs/images/diy-menu-0.2.122/network-hud.png" alt="0.2.122 Network Play 實戰 HUD 顯示測試玩家名稱" width="640">
+<img src="docs/images/diy-menu-0.2.122/network-hud.jpg" alt="0.2.122 Network Play 實戰 HUD 顯示測試玩家名稱" width="640">
 
 ### 8. 友軍傷害紀錄與直播
 
@@ -233,7 +233,7 @@ Network Play 的血量條旁會顯示玩家網絡名稱，方便辨認自己及�
 
 DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / donfy](https://github.com/tastyrepublic/spikeout-recomp). The instructions and new screenshots on this page cover **0.2.122**. Download only versions published on the [Releases page](https://github.com/diygamelab-ai/diygamelab-spikeout-recomp/releases). This fork is based on [upstream v0.2.1](https://github.com/tastyrepublic/spikeout-recomp/releases/tag/v0.2.1). Online rooms use the original project's game lobby. DIY Game Lab provides player accounts, friends and team voice. Menu names below match the game. Press **Esc** to open the pause menu. Use the arrow keys or D-pad to move, **Enter** or **A** to select, and **Esc** or **B** to go back.
 
-<img src="docs/images/diy-menu-0.2.122/pause-menu-en.png" alt="0.2.122 pause menu with Language selection" width="440">
+<img src="docs/images/diy-menu-0.2.122/pause-menu-en.jpg" alt="0.2.122 pause menu with Language selection" width="440">
 
 **Menu language:** The first row, **Language / 語言**, switches immediately between English and Traditional Chinese and saves your choice. New settings default to English. Menu names below remain in English for reference.
 
@@ -254,7 +254,7 @@ DIY Game Lab Edition is a community fork of [Spikeout Recomp by tastyrepublic / 
 2. Focus each player's window in turn, then press and release a button on that player's controller. Each window has its own controller, settings, saves and translation cache. To change a controller, open **Controls → Re-pair controller** in that window and pair again.
 3. In one window, open **Network play → Host a game**, set **Where** to **This network**, and select **Start hosting**. Join the nearby room from the other windows via **Network play → Join a game**.
 
-<img src="docs/images/diy-menu-0.2.122/controls.png" alt="Controls menu showing Device and keyboard bindings" width="440">
+<img src="docs/images/diy-menu-0.2.122/controls.jpg" alt="Controls menu showing Device and keyboard bindings" width="440">
 
 #### One-button controls
 
@@ -272,7 +272,7 @@ Upgrading to 0.2.122 preserves custom bindings saved in the settings file. F4 is
 | **Sorry** | Perform the apology gesture with one press. |
 | **SP taunt** | Perform the arcade taunt with one press. It uses one **Special Item**. |
 
-<img src="docs/images/diy-menu-0.2.122/controls-shortcuts.png" alt="0.2.122 Controls with all DIY one-button actions unbound" width="640">
+<img src="docs/images/diy-menu-0.2.122/controls-shortcuts.jpg" alt="0.2.122 Controls with all DIY one-button actions unbound" width="640">
 
 ### 3. Network Play, Arcade Link and room settings
 
@@ -294,7 +294,7 @@ Default **Original** rooms use protocol 16 and remain compatible with upstream v
 
 When available, the selected room’s host/player names and DIY game versions appear below **Back**. A **DIY v… only** room label identifies the fighter-rules compatibility requirement, not the host’s game version. A host disconnected from the lobby attempts to register its room again automatically; the display updates if a replacement room code is issued.
 
-<img src="docs/images/diy-menu-0.2.122/room-list.png" alt="0.2.122 local test room list with the host game version below Back" width="640">
+<img src="docs/images/diy-menu-0.2.122/room-list.jpg" alt="0.2.122 local test room list with the host game version below Back" width="640">
 
 | Setting | Purpose |
 | --- | --- |
@@ -317,7 +317,7 @@ A Network Play host sees **Remove player** when first opening the waiting room. 
 
 Enter a room with a free seat, open **Bot settings → Open Bot**, select a fighter, and wait for **Bot 1–3** to show that a seat has been taken before starting. Add **Arcade Link** Bots before the game starts. **Network Play** can also fill a never-used cabinet after the start. One human player can bring up to three Bots, with four seats in total.
 
-<img src="docs/images/diy-menu-0.2.122/bot-settings.png" alt="0.2.122 Bot settings with all command shortcuts unbound" width="440">
+<img src="docs/images/diy-menu-0.2.122/bot-settings.jpg" alt="0.2.122 Bot settings with all command shortcuts unbound" width="440">
 
 In **Bot settings**, select a command or selection shortcut, then press a keyboard key or a button on the paired controller to bind it. Press **Delete** or controller **Y** to clear that binding. Use the shortcuts during play with the menu closed.
 
@@ -335,7 +335,7 @@ In **Bot settings**, select a command or selection shortcut, then press a keyboa
 
 Network Play retains the original author’s recorder. The DIY training switches control training delivery, not that recorder. Eligible training data is sent to DIY Game Lab in encrypted form. Preparation and encryption are deferred until after play or idle time; newly collected Network Play training data is scheduled for upload on a later launch.
 
-<img src="docs/images/diy-menu-0.2.122/train-bots.png" alt="0.2.122 Network Play training on and single-player training off" width="640">
+<img src="docs/images/diy-menu-0.2.122/train-bots.jpg" alt="0.2.122 Network Play training on and single-player training off" width="640">
 
 ### 5. Team voice in Network Play and Arcade Link
 
@@ -343,7 +343,7 @@ Network Play retains the original author’s recorder. The DIY training switches
 2. Join a voice-capable **Network Play** or **Arcade Link** room. In **Sound**, set **Voice chat** to **On**, then choose a **Voice mode**. Close the menu and use the voice shortcut to talk.
 3. **Push-to-talk defaults to unbound (None) on both keyboard and controller.** Assign a shortcut under **Controls → Push-to-talk** first. The in-game microphone icon shows voice activity. If you have trouble, check your operating system’s microphone permission and use **Microphone test** to check input.
 
-<img src="docs/images/diy-menu-0.2.122/push-to-talk.png" alt="0.2.122 Push-to-talk defaults to None and needs a binding" width="640">
+<img src="docs/images/diy-menu-0.2.122/push-to-talk.jpg" alt="0.2.122 Push-to-talk defaults to None and needs a binding" width="640">
 
 <img src="docs/images/diy-menu-0.2.95/voice-settings.jpg" alt="Sound menu with Voice chat on and Voice mode set to Hold" width="440">
 
@@ -394,7 +394,7 @@ Network Play retains the original author’s recorder. The DIY training switches
 
 Network Play shows network player names beside the health bars to identify you and your teammates. A network name is not a verified Player Account username.
 
-<img src="docs/images/diy-menu-0.2.122/network-hud.png" alt="0.2.122 Network Play combat HUD showing test player names" width="640">
+<img src="docs/images/diy-menu-0.2.122/network-hud.jpg" alt="0.2.122 Network Play combat HUD showing test player names" width="640">
 
 ### 8. Friendly-fire history and streaming
 
