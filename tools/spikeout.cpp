@@ -6284,14 +6284,18 @@ int main(int argc, char** argv) {
         if (problem.empty()) return name;
         return name + " (" + menu.translate(problem == "conflicting binding" ? "conflicting binding" : "unavailable") + ")";
     };
+    const auto commit_binding_edit = [&](tools::Settings next) {
+        if (!test_run && !tools::save_binding_edit(settings_path, next)) return false;
+        settings = std::move(next);
+        return true;
+    };
     const auto apply_diy_update = [&](bool pad, std::size_t player, bool reset, SDL_JoystickID id, auto make_candidate) {
         auto candidate = make_candidate(settings);
         const auto displaced = tools::displaced_diy_bindings(settings, candidate, pad, player, reset);
         const auto apply = [&, reset, pad](tools::Settings next, const std::vector<tools::Binding>& removed) {
             for (const auto slot : removed) tools::write_binding(next, slot, 0);
-            settings = std::move(next);
+            if (!commit_binding_edit(std::move(next))) return;
             if (reset && pad) menu_button_held_by = 0;
-            changed();
             menu.refresh();
         };
         if (displaced.empty()) {
@@ -6339,16 +6343,13 @@ int main(int argc, char** argv) {
         const auto displaced = tools::displaced_diy_bindings(settings, *candidate, target.controller, target.player, false);
         const auto apply = [&, target, code, id, displaced](tools::Settings next) {
             for (const auto slot : displaced) tools::write_binding(next, slot, 0);
-            settings = std::move(next);
+            if (!commit_binding_edit(std::move(next))) return false;
             if (target.kind == tools::BindingKind::menu)
                 menu_button_held_by = id && pad_input_held(SDL_GetGamepadFromID(id), code) ? id : 0;
             else if (!settings.pad_menu_button) menu_button_held_by = 0;
-            changed();
-        };
-        if (owners.empty() && displaced.empty()) {
-            apply(std::move(*candidate));
             return true;
-        }
+        };
+        if (owners.empty() && displaced.empty()) return apply(std::move(*candidate));
         const auto old_code = tools::binding_value(settings, target);
         const auto reviewed = tools::binding_codes(settings, displaced);
         const tools::ControllerBindingReview controller(id ? SDL_GetGamepadFromID(id) : nullptr,
@@ -6481,11 +6482,12 @@ int main(int argc, char** argv) {
                                capture_binding({tools::BindingKind::voice, controller, controller ? player : 0},
                                    controller ? controls_device : 0);
                            }, false, [&, player] {
+                               auto next = settings;
                                if (device_pad()) {
-                                   if (settings.voice_pad_player == static_cast<int>(player)) settings.voice_button = 0;
-                               }
-                               else settings.voice_key = 0;
-                               changed();
+                                   if (settings.voice_pad_player != static_cast<int>(player)) return;
+                                   next.voice_button = 0;
+                               } else next.voice_key = 0;
+                               commit_binding_edit(std::move(next));
                            }});
         p.items.push_back({"Microphone test", "Check whether the microphone picks up your voice.",
                            {}, {}, [&] { menu.push(voice_test_page()); }});
@@ -8515,8 +8517,9 @@ int main(int argc, char** argv) {
                 }, {}, [&, i] {
                     capture_binding({tools::BindingKind::bot, false, 0, i}, 0, true);
                 }, false, [&, i] {
-                    tools::write_binding(settings, {tools::BindingKind::bot, diy_clear_controller, 0, i}, 0);
-                    changed();
+                    auto next = settings;
+                    tools::write_binding(next, {tools::BindingKind::bot, diy_clear_controller, 0, i}, 0);
+                    commit_binding_edit(std::move(next));
                 }});
         }
         p.items.push_back({"train Bots", "Uses completed Network Play recordings to train bots.",

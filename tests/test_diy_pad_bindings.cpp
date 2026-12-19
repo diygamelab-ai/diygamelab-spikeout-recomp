@@ -267,6 +267,26 @@ int main() {
     const auto file = folder / "settings.ini";
     CHECK(save_settings(file, s));
     CHECK_EQ(settings_text(load_settings(file)), settings_text(s));
+    auto immediate = s;
+    const Binding p1_jump{BindingKind::action, true, 0, static_cast<std::size_t>(Action::Jump)};
+    const Binding p1_shift{BindingKind::action, true, 0, static_cast<std::size_t>(Action::Shift)};
+    const int circle = pad_button(SDL_GAMEPAD_BUTTON_EAST);
+    write_binding(immediate, p1_jump, 0);
+    write_binding(immediate, p1_shift, circle);
+    CHECK(save_binding_edit(file, immediate));
+    auto reopened = load_settings(file);
+    CHECK_EQ(binding_value(reopened, p1_jump), 0);
+    CHECK_EQ(binding_value(reopened, p1_shift), circle);
+
+    const auto blocked = folder / "blocked.ini";
+    std::filesystem::create_directory(blocked);
+    const auto marker = blocked / "preserve";
+    { std::ofstream os(marker); os << "original"; }
+    CHECK(!save_binding_edit(blocked, immediate));
+    CHECK(std::filesystem::exists(marker));
+    CHECK_EQ(settings_text(load_settings(file)), settings_text(immediate));
+    for (const auto& entry : std::filesystem::directory_iterator(folder))
+        CHECK(entry.path() == file || entry.path() == blocked);
     std::filesystem::remove_all(folder);
 
     menu.shutdown();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settings.hpp"
+#include <chrono>
 #include <limits>
 #include <map>
 #include <optional>
@@ -260,6 +261,33 @@ inline std::optional<Settings> binding_change(Settings& s, Binding target, int c
     if (!allowed_binding(candidate, target, code)) return std::nullopt;
     write_binding(candidate, target, code);
     return candidate;
+}
+
+// Commit a complete binding edit without truncating the previous settings.
+inline bool save_binding_edit(const std::filesystem::path& path, const Settings& next) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto destination = fs::weakly_canonical(path, error);
+    if (error) return false;
+    auto temporary = destination;
+    temporary += ".bindings-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    if (!fs::create_directory(temporary, error)) return false;
+    const auto staged = temporary / "settings.ini";
+    bool complete = save_settings(staged, next);
+    if (complete) {
+        std::ifstream in(staged);
+        const std::string written{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        complete = in.is_open() && !in.bad() && written == settings_text(next);
+    }
+    if (complete && fs::exists(destination, error)) {
+        const auto permissions = fs::status(destination, error).permissions();
+        if (!error) fs::permissions(staged, permissions, error);
+    }
+    if (complete && !error) fs::rename(staged, destination, error);
+    const bool committed = complete && !error;
+    fs::remove(staged, error);
+    fs::remove(temporary, error);
+    return committed;
 }
 
 inline std::string binding_labels(ui::Menu& menu, const std::vector<Binding>& slots) {
