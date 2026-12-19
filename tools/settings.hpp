@@ -398,6 +398,22 @@ inline Settings load_settings(const std::filesystem::path& path) {
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a)
             get(("p" + std::to_string(p + 1) + "_" + kActionKeys[a]).c_str(), s.keys[p][a], 0, SDL_SCANCODE_COUNT - 1);
+    // DIY-only preprocessing: keep the original shared parser below unchanged.
+    // Invalid DIY pad text must not reach atoi, including overflowing integers.
+    for (std::size_t p = 0; p < 2; ++p)
+        for (std::size_t a = static_cast<std::size_t>(Action::Sword); a < kActions; ++a) {
+            const std::string name = "p" + std::to_string(p + 1) + "_pad_" + kActionKeys[a];
+            if (auto it = v.find(name); it != v.end()) {
+                const auto& text = it->second;
+                int code = 0;
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
+                if (error != std::errc{} || end != text.data() + text.size() || !valid_pad_input(code)) {
+                    it->second = "0";
+                    std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
+                }
+            }
+        }
+    // End DIY-only preprocessing.
     for (std::size_t p = 0; p < 2; ++p) {
         const std::string pre = "p" + std::to_string(p + 1) + "_pad";
         if (auto it = v.find(pre); it != v.end()) s.pads[p] = it->second;

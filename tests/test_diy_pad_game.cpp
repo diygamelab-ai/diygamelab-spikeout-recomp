@@ -115,6 +115,29 @@ int main() {
         s.pad_buttons[player][up]=ly; release(); read_inputs(shared,0,s,pads,false,false);
         push(player,lx); read_inputs(shared,0,s,pads,false,false); CHECK_EQ(shared.screens[player].input().appeals,1);
     }
+    // Load actual file text through the production loader before driving actual cabinet inputs.
+    const auto load_folder=std::filesystem::temp_directory_path() /
+        ("diy126-game-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(load_folder); const auto load_file=load_folder/"settings.ini";
+    const int rb=tools::pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    for(std::size_t player=0;player<2;++player)
+        for(std::size_t action=static_cast<std::size_t>(tools::Action::Sword);action<tools::kActions;++action)
+            for(const bool valid:{false,true}) {
+                auto fixture=tools::Settings{};
+                for(auto& keys:fixture.keys) keys.fill(0);
+                for(auto& bindings:fixture.pad_buttons) bindings.fill(0);
+                CHECK(tools::save_settings(load_file,fixture));
+                {std::ofstream out(load_file,std::ios::app); out<<"p"<<player+1<<"_pad_"<<tools::kActionKeys[action]<<"="<<(valid?std::to_string(rb):"2junk")<<"\n";}
+                s=tools::load_settings(load_file); CHECK_EQ(s.pad_buttons[player][action],valid?rb:0);
+                CHECK(tools::save_settings(load_file,s)); s=tools::load_settings(load_file);
+                release(); push(player,valid?rb:2); read_inputs(shared,0,s,pads,false,false);
+                const auto input=shared.screens[player].input();
+                if(action==static_cast<std::size_t>(tools::Action::Sword)) CHECK_EQ((input.controls2&m3::games::kSwordControl)==0,valid);
+                else if(action==static_cast<std::size_t>(tools::Action::Lightning)) CHECK_EQ((input.controls&0x0b)==0,valid);
+                else CHECK_EQ(input.appeals,valid?(1u<<(action-tools::kFirstAppeal)):0u);
+                release(); read_inputs(shared,0,s,pads,false,false);
+            }
+    std::filesystem::remove_all(load_folder);
     for (auto* pad : pads) {
         const auto id = SDL_GetGamepadID(pad);
         SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);
