@@ -58,10 +58,11 @@ int main(int argc, char** argv) {
         auto* pad = virtual_pad();
         CHECK(pad);
         if (pad) {
-            release(pad); press(pad, code);
+            release(pad); drain();
+            DiyBotEvents events; events.synchronize({pad}, pad);
+            press(pad, code);
             CHECK(diy_pad_active(s, target, pad, code));
             if (target.kind == DiyPadKind::Bot) {
-                DiyBotEvents events;
                 int fired = 0;
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {

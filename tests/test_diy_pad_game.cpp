@@ -100,6 +100,21 @@ int main() {
             CHECK(!tools::pad_shortcut_available(s, pads, SDL_GetGamepadID(pads[player]), rb));
         }
     }
+    // Ordinary direction edits keep the actual original movement path; DIY resolves its new conflict.
+    for (std::size_t player = 0; player < 2; ++player) {
+        release(); s = tools::Settings{};
+        for (auto& keys : s.keys) keys.fill(0);
+        for (auto& bindings : s.pad_buttons) bindings.fill(0);
+        const auto up=static_cast<std::size_t>(tools::Action::Up),thank=tools::kFirstAppeal;
+        const int lx=tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTX,true),ly=tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTY,false);
+        s.pad_buttons[player][up]=ly; CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,thank},lx));
+        push(player,lx); read_inputs(shared,0,s,pads,false,false); CHECK_EQ(shared.screens[player].input().appeals,1);
+        s.pad_buttons[player][up]=0; read_inputs(shared,0,s,pads,false,false);
+        CHECK_EQ(shared.screens[player].input().appeals,0); CHECK_EQ(s.pad_buttons[player][thank],lx);
+        CHECK_EQ(shared.screens[player].input().controls & 0x40,0); // Actual original right movement still executes.
+        s.pad_buttons[player][up]=ly; release(); read_inputs(shared,0,s,pads,false,false);
+        push(player,lx); read_inputs(shared,0,s,pads,false,false); CHECK_EQ(shared.screens[player].input().appeals,1);
+    }
     for (auto* pad : pads) {
         const auto id = SDL_GetGamepadID(pad);
         SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);

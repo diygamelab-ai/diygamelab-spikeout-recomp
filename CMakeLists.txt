@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.124
+    VERSION 0.2.125
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
 
@@ -883,6 +883,10 @@ if(SPIKEOUT_BUILD_TESTS)
             target_include_directories(spikeout_diy_pad_regression_tests PRIVATE tools src)
             target_link_libraries(spikeout_diy_pad_regression_tests PRIVATE m3ui spikeout_warnings)
             add_test(NAME diy_pad_regressions COMMAND spikeout_diy_pad_regression_tests)
+            add_executable(spikeout_diy_pad_transition_tests tests/test_diy_pad_transitions.cpp)
+            target_include_directories(spikeout_diy_pad_transition_tests PRIVATE tools src)
+            target_link_libraries(spikeout_diy_pad_transition_tests PRIVATE m3ui spikeout_warnings)
+            add_test(NAME diy_pad_transitions COMMAND spikeout_diy_pad_transition_tests)
             if(TARGET spikeout-jit)
                 add_executable(spikeout_diy_pad_game_tests tests/test_diy_pad_game.cpp)
                 target_compile_definitions(spikeout_diy_pad_game_tests PRIVATE

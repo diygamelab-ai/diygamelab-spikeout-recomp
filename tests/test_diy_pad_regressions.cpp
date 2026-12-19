@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
             for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) SDL_SetJoystickVirtualButton(joy, b, false);
             for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) SDL_SetJoystickVirtualAxis(joy, a, a >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? -32768 : 0);
         }
-        SDL_UpdateJoysticks(); drain(); events = {}; fired = 0; enabled = true;
+        SDL_UpdateJoysticks(); drain(); events = {}; events.synchronize({pads[0], pads[1]}, pads[0]); fired = 0; enabled = true;
     };
     int short_cases = 0;
     // Every assignable button: down+up before processing any queued events must still fire once.

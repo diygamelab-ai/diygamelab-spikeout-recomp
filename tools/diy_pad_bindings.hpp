@@ -67,6 +67,7 @@ inline bool write_diy_pad_value(Settings& s, DiyPadTarget target, int code) {
     } else if (target.kind == DiyPadKind::Bot) {
         if (target.player != 0 || target.index >= s.bot_buttons.size()) return false;
         s.bot_buttons[target.index] = code;
+        s.invalid_bot_buttons[target.index] = false;
     } else return false;
     return true;
 }
@@ -152,26 +153,62 @@ struct DiyBotPresses {
     bool opens_original_menu = false;
 };
 class DiyBotEvents {
+    using Held = std::array<bool, kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2>;
+    static Held snapshot(SDL_Gamepad* pad) {
+        Held state{};
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            state[static_cast<std::size_t>(1 + b)] = SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(b));
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
+            const int value = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(a));
+            state[static_cast<std::size_t>(kPadAxis + a * 2)] = value < -16000;
+            state[static_cast<std::size_t>(kPadAxis + a * 2 + 1)] = value > 16000;
+        }
+        return state;
+    }
 public:
+    // Called from the DIY update before polling. Prime new connections and paired-device transitions;
+    // never re-sample established input on every frame, which would lose queued short taps.
+    void synchronize(const std::vector<SDL_Gamepad*>& connected, SDL_Gamepad* selected) {
+        for (auto* pad : connected)
+            if (pad && !held_.contains(SDL_GetGamepadID(pad))) held_.emplace(SDL_GetGamepadID(pad), snapshot(pad));
+        for (auto it = held_.begin(); it != held_.end();) {
+            const bool exists = std::any_of(connected.begin(), connected.end(), [&](auto* pad) {
+                return pad && SDL_GetGamepadID(pad) == it->first;
+            });
+            if (!exists) it = held_.erase(it); else ++it;
+        }
+        const auto id = selected ? SDL_GetGamepadID(selected) : 0;
+        if (id != selected_) {
+            if (id) held_[id] = snapshot(selected);
+            selected_ = id;
+        }
+    }
     DiyBotPresses observe(const Settings& s, SDL_Gamepad* pad, const SDL_Event& event) {
         DiyBotPresses result;
-        const auto id = pad ? SDL_GetGamepadID(pad) : 0;
-        if (id != source_) { held_.fill(false); source_ = id; }
+        SDL_JoystickID id = 0;
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) id = event.gbutton.which;
+        else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) id = event.gaxis.which;
+        else if (event.type == SDL_EVENT_GAMEPAD_ADDED) id = event.gdevice.which;
         if (!id) return result;
+        auto* source = SDL_GetGamepadFromID(id);
+        if (!source) return result;
+        auto it = held_.find(id);
+        if (it == held_.end()) it = held_.emplace(id, snapshot(source)).first;
+        auto& state = it->second;
+        const auto selected = pad ? SDL_GetGamepadID(pad) : 0;
         const auto update = [&](int code, bool down) {
             if (!code || !valid_pad_input(code)) return;
-            const bool pressed = down && !held_[static_cast<std::size_t>(code)];
-            held_[static_cast<std::size_t>(code)] = down;
-            if (pressed)
+            const bool pressed = down && !state[static_cast<std::size_t>(code)];
+            state[static_cast<std::size_t>(code)] = down;
+            if (pressed && id == selected)
                 for (std::size_t i = 0; i < s.bot_buttons.size(); ++i)
                     if (s.bot_buttons[i] == code) result.codes[i] = code;
         };
-        if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
-            event.gbutton.which == id) {
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             update(pad_button(static_cast<SDL_GamepadButton>(event.gbutton.button)), event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
             result.opens_original_menu = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
-                SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-        } else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && event.gaxis.which == id) {
+                SDL_GetGamepadButton(source, SDL_GAMEPAD_BUTTON_BACK) && SDL_GetGamepadButton(source, SDL_GAMEPAD_BUTTON_START);
+        } else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             const auto axis = static_cast<SDL_GamepadAxis>(event.gaxis.axis);
             update(pad_axis(axis, false), event.gaxis.value < -16000);
             update(pad_axis(axis, true), event.gaxis.value > 16000);
@@ -180,8 +217,8 @@ public:
         return result;
     }
 private:
-    SDL_JoystickID source_ = 0;
-    std::array<bool, kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2> held_{};
+    SDL_JoystickID selected_ = 0;
+    std::map<SDL_JoystickID, Held> held_;
 };
 template <class Fire>
 inline bool dispatch_diy_bot(const Settings& s, SDL_Gamepad* pad, const DiyBotPresses& presses, bool enabled, Fire fire) {
@@ -195,7 +232,53 @@ inline bool dispatch_diy_bot(const Settings& s, SDL_Gamepad* pad, const DiyBotPr
     return handled;
 }
 inline void clear_diy_bot(Settings& s, std::size_t index, bool controller) {
-    if (controller) s.bot_buttons[index] = 0;
+    if (controller) { s.bot_buttons[index] = 0; s.invalid_bot_buttons[index] = false; }
     else s.bot_keys[index] = 0;
 }
+template <class Menu>
+inline std::string diy_pad_status_suffix(Menu& menu, const Settings& s, DiyPadTarget target, int code) {
+    if (!code) return {};
+    const auto reason = diy_pad_occupied(s, target, code);
+    return reason.empty() ? std::string{} : " (" + menu.translate("used by") + " " + menu.translate(reason) + ")";
+}
+struct DiyPadStatus {
+    DiyPadTarget target;
+    int code;
+    std::string reason;
+};
+inline std::vector<DiyPadStatus> diy_pad_statuses(const Settings& s) {
+    std::vector<DiyPadStatus> result;
+    const auto add = [&](DiyPadTarget target, int code) {
+        if (code) result.push_back({target, code, diy_pad_occupied(s, target, code)});
+    };
+    for (std::size_t p = 0; p < s.pad_buttons.size(); ++p)
+        for (std::size_t a = static_cast<std::size_t>(Action::Sword); a < kActions; ++a)
+            add({DiyPadKind::Action, p, a}, s.pad_buttons[p][a]);
+    add({DiyPadKind::Voice, static_cast<std::size_t>(s.voice_pad_player)}, s.voice_button);
+    for (std::size_t i = 0; i < s.bot_buttons.size(); ++i) add({DiyPadKind::Bot, 0, i}, s.bot_buttons[i]);
+    return result;
+}
+class DiyPadStatusChanges {
+public:
+    std::vector<std::string> update(const Settings& s) {
+        auto current = diy_pad_statuses(s);
+        std::vector<std::string> messages;
+        if (ready_)
+            for (const auto& now : current) {
+                const auto old = std::find_if(previous_.begin(), previous_.end(), [&](const auto& entry) {
+                    return entry.target.kind == now.target.kind && entry.target.player == now.target.player &&
+                        entry.target.index == now.target.index && entry.code == now.code;
+                });
+                if (old == previous_.end() || now.reason.empty() || old->reason == now.reason) continue;
+                const std::string label = now.target.kind == DiyPadKind::Action ? kActionNames[now.target.index] :
+                    now.target.kind == DiyPadKind::Voice ? "Push-to-talk" : "Bot command " + std::to_string(now.target.index + 1);
+                messages.push_back("P" + std::to_string(now.target.player + 1) + " " + label + ": used by " + now.reason);
+            }
+        previous_ = std::move(current); ready_ = true;
+        return messages;
+    }
+private:
+    bool ready_ = false;
+    std::vector<DiyPadStatus> previous_;
+};
 } // namespace tools

@@ -141,6 +141,7 @@ struct Settings {
     bool voice_toggle = false; // mode only; the active microphone state is never saved
     std::array<int, 9> bot_keys{};
     std::array<int, 9> bot_buttons{};
+    std::array<bool, 9> invalid_bot_buttons{}; // Load diagnostics only; never serialized.
     int voice_key = 0;
     int voice_button = 0;
     int voice_pad_player = 0; // Owner of the existing single controller binding; old files belong to P1.
@@ -374,7 +375,17 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get("voice_volume", s.voice_volume, 0, 500);
     for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
         get(("bot_key_" + std::to_string(i)).c_str(), s.bot_keys[i], 0, SDL_SCANCODE_COUNT - 1);
-        get(("bot_button_" + std::to_string(i)).c_str(), s.bot_buttons[i], 0, kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2 - 1);
+        const std::string name = "bot_button_" + std::to_string(i);
+        if (const auto it = v.find(name); it != v.end()) {
+            const auto& text = it->second;
+            int code = 0;
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
+            if (error == std::errc{} && end == text.data() + text.size() && valid_pad_input(code)) s.bot_buttons[i] = code;
+            else {
+                s.invalid_bot_buttons[i] = true;
+                std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
+            }
+        }
     }
     get("voice_key", s.voice_key, 0, SDL_SCANCODE_COUNT - 1);
     get("voice_pad_player", s.voice_pad_player, 0, 1);

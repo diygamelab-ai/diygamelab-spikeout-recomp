@@ -6262,6 +6262,7 @@ int main(int argc, char** argv) {
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
     bool diy_clear_controller = false;
+    tools::DiyPadStatusChanges diy_pad_status_changes;
 #ifdef SPIKEOUT_TEAMMATES
     tools::DiyBotEvents diy_bot_events;
 #endif
@@ -6300,7 +6301,8 @@ int main(int argc, char** argv) {
     };
     auto voice_button_name = [&](SDL_Gamepad* pad) {
         std::string name = menu_pad_input_name(settings.voice_button, pad);
-        if (settings.voice_button && voice_pad_conflicts(settings, settings.voice_button)) name += menu.translate(" (in use)");
+        name += tools::diy_pad_status_suffix(menu, settings,
+            {tools::DiyPadKind::Voice, static_cast<std::size_t>(settings.voice_pad_player)}, settings.voice_button);
         return name;
     };
     auto voice_test_page = [&] {
@@ -6378,6 +6380,10 @@ int main(int argc, char** argv) {
             p.items.push_back(
                 {tools::kActionNames[a], help,
                  [&, player, a] {
+                     if (a >= static_cast<std::size_t>(tools::Action::Sword))
+                         if (SDL_Gamepad* pad = device_pad())
+                             return menu_pad_input_name(settings.pad_buttons[player][a], pad) +
+                                 tools::diy_pad_status_suffix(menu, settings, {tools::DiyPadKind::Action, player, a}, settings.pad_buttons[player][a]);
                      if (SDL_Gamepad* pad = device_pad()) return menu_pad_input_name(settings.pad_buttons[player][a], pad);
                      const int key = settings.keys[player][a];
                      return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : menu.translate("None");
@@ -8527,9 +8533,11 @@ int main(int argc, char** argv) {
                 [&, i] {
                     const int key = settings.bot_keys[i], button = settings.bot_buttons[i];
                     std::string value = key ? SDL_GetScancodeName(static_cast<SDL_Scancode>(key)) : "";
-                    if (button) {
+                    if (button || settings.invalid_bot_buttons[i]) {
                         if (!value.empty()) value += " / ";
-                        value += menu_pad_input_name(button, player_pads()[0]);
+                        if (settings.invalid_bot_buttons[i]) value += menu.translate("None") + " (" + menu.translate("invalid input") + ")";
+                        else value += menu_pad_input_name(button, player_pads()[0]) +
+                            tools::diy_pad_status_suffix(menu, settings, {tools::DiyPadKind::Bot, 0, i}, button);
                     }
                     return value.empty() ? menu.translate("None") : value;
                 }, {}, [&, i] {
@@ -9317,6 +9325,9 @@ int main(int argc, char** argv) {
             test_key_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         lap("tests");
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+        diy_bot_events.synchronize(gamepads, player_pads()[0]);
+#endif
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
 #ifdef SPIKEOUT_GPU
@@ -9764,6 +9775,14 @@ int main(int argc, char** argv) {
                     tools::hex64(voice_session->session_id()), secret, code, seat);
             }
         }
+#ifdef SPIKEOUT_GPU
+        const auto diy_notices = diy_pad_status_changes.update(settings);
+        if (!diy_notices.empty()) {
+            for (const auto& notice : diy_notices) std::printf("controls: %s\n", notice.c_str());
+            shared.say(diy_notices.front());
+            if (menu_ready && menu.is_open() && !menu.capturing()) menu.refresh();
+        }
+#endif
         bool testing_voice = false;
 #ifdef SPIKEOUT_GPU
         testing_voice = menu_ready && menu.is_open() && menu.top_name() == "Microphone test";
