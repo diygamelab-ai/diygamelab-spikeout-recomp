@@ -369,7 +369,7 @@ private:
             "-flvflags", "no_duration_filesize", "-f", "flv", destination
         };
         std::vector<std::string> programs;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
         const auto bundled = [&](const std::string& path) {
             SDL_PathInfo info{};
             if (SDL_GetPathInfo(path.c_str(), &info) && info.type == SDL_PATHTYPE_FILE) programs.push_back(path);
@@ -383,6 +383,8 @@ private:
         }
 #elif defined(_WIN32)
         if (const char* base = SDL_GetBasePath()) bundled(std::string(base) + "ffmpeg.exe");
+#elif defined(__linux__)
+        if (const char* base = SDL_GetBasePath()) bundled(std::string(base) + "ffmpeg");
 #endif
         if (programs.empty()) {
             programs.emplace_back("ffmpeg");

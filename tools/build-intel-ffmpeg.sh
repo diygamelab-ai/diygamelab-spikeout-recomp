@@ -15,7 +15,7 @@ cd "$root/src"
 ./configure --prefix="$root" --arch=x86_64 --target-os=darwin \
     --disable-shared --enable-static --disable-autodetect --disable-x86asm \
     --disable-doc --disable-debug --disable-ffplay --disable-ffprobe \
-    --enable-videotoolbox --enable-audiotoolbox \
+    --enable-videotoolbox --enable-audiotoolbox --enable-securetransport \
     --extra-cflags=-mmacosx-version-min=13.3 --extra-ldflags=-mmacosx-version-min=13.3
 make -j3
 make install

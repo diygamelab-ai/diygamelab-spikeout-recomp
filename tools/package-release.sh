@@ -7,7 +7,7 @@
 #   tools/package-release.sh VERSION PLATFORM EXE BUILD_DIR OUT
 #     PLATFORM: windows-x64, linux-x64, macos-arm64 or macos-x64; EXE: the built spikeout-jit; BUILD_DIR: its build folder (the
 #     libraries' sources are in BUILD_DIR/_deps); OUT: where the files go.
-#   FFMPEG_BINARY=FILE and FFMPEG_NOTICES=FILE: include a standalone encoder in the Mac or Windows package.
+#   FFMPEG_BINARY=FILE and FFMPEG_NOTICES=FILE: include a standalone livestream encoder and its notices.
 #   LLVM_LICENSE=FILE: use the licence from the local LLVM source instead of downloading it.
 #   OPENSSL_LICENSE=FILE: OpenSSL's licence, when OpenSSL is built in (Linux, macOS).
 #   DIY Windows: SPIKEOUT_LOCAL_MULTIPLAYER=1, WINDOWS_READOBJ=llvm-readobj,
@@ -72,8 +72,8 @@ ffmpeg_binary=${FFMPEG_BINARY:-}
 ffmpeg_notices=${FFMPEG_NOTICES:-}
 if [ -n "$ffmpeg_binary" ] || [ -n "$ffmpeg_notices" ]; then
     case "$platform" in
-        macos-arm64|macos-x64|windows-x64) ;;
-        *) echo "Bundled FFmpeg is supported for macOS arm64/x64 and Windows x64." >&2; exit 1 ;;
+        macos-arm64|macos-x64|windows-x64|linux-x64) ;;
+        *) echo "Unsupported platform for bundled FFmpeg: $platform." >&2; exit 1 ;;
     esac
     if [ ! -s "$ffmpeg_binary" ] || [ ! -s "$ffmpeg_notices" ]; then
         echo "Set FFMPEG_BINARY and FFMPEG_NOTICES to the encoder and its licence and source notices." >&2
@@ -328,6 +328,9 @@ PYZIP
     fi ;;
 linux-*)
     cp "$exe" "$stage/spikeout"
+    if [ -n "$ffmpeg_binary" ]; then
+        install -m 755 "$ffmpeg_binary" "$stage/ffmpeg"
+    fi
     (cd "$(dirname "$exe")" && tar -czf "$out/$name-debug-symbols.tar.gz" "$(basename "$exe")")
     strip "$stage/spikeout"
     chmod +x "$stage/spikeout"

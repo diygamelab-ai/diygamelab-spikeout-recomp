@@ -1,21 +1,21 @@
-name: DIY 0.2.135 four-platform artifacts
+name: DIY 0.2.136 four-platform artifacts
 
-# Build review artifacts from the 0.2.135 controller candidate.
+# Build review artifacts from this 0.2.136 branch, without creating a release.
 on:
   push:
-    branches: [codex/build-0.2.135-four-platforms]
+    branches: [codex/build-0.2.136-four-platforms]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: diy-0.2.135-four-platforms-${{ github.ref }}
+  group: diy-0.2.136-four-platforms-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  VERSION: '0.2.135'
-  GAME_SOURCE_SHA: '995cc5bffebadf1da4c150ddc92c8796932f4384'
+  VERSION: '0.2.136'
+  CONTROLLER_BASE_SHA: '995cc5bffebadf1da4c150ddc92c8796932f4384'
   OPENSSL_VERSION: 3.5.9
   OPENSSL_SHA256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
 
@@ -124,6 +124,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
           test "$("$game" --version)" = "spikeout $VERSION"
           "$encoder" -hide_banner -encoders | grep h264_videotoolbox
+          "$encoder" -hide_banner -protocols | grep -Fx '  rtmps'
           game_minos=$(vtool -show-build "$game" | awk '$1 == "minos" { print $2 }')
           encoder_minos=$(otool -l "$encoder" | awk '
             $1 == "cmd" { legacy = ($2 == "LC_VERSION_MIN_MACOSX") }
@@ -144,7 +145,7 @@ jobs:
           cd "$release_dir"
           shasum -a 256 "$package" > SHA256SUMS.txt
           {
-            printf 'Game source commit: %s\nBuild commit: %s\nVersion: %s\nPlatform: %s\n' "$GAME_SOURCE_SHA" "$GITHUB_SHA" "$VERSION" "$PLATFORM"
+            printf 'Controller baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: %s\n' "$CONTROLLER_BASE_SHA" "$GITHUB_SHA" "$VERSION" "$PLATFORM"
             printf 'Runner: %s\nGame minimum macOS: %s\nFFmpeg minimum macOS: %s\n' '${{ matrix.runner }}' "$game_minos" "$encoder_minos"
             if [[ "$PLATFORM" == macos-arm64 ]]; then
               cat "$GITHUB_WORKSPACE/.ffmpeg/ENCODER-SOURCE.txt"
@@ -231,9 +232,10 @@ jobs:
           python tools/verify-release-icons.py windows verify/spikeout.exe
           test "$(verify/spikeout.exe --version | tr -d '\r')" = "spikeout $VERSION"
           verify/ffmpeg.exe -hide_banner -encoders | grep libx264
+          verify/ffmpeg.exe -hide_banner -protocols | tr -d '\r' | grep -Fx '  rtmps'
           cd "out/diygamelab-$VERSION"
           sha256sum "${archive##*/}" > SHA256SUMS.txt
-          printf 'Game source commit: %s\nBuild commit: %s\nVersion: %s\nPlatform: windows-x64\nRunner: windows-2022 x64\n' "$GAME_SOURCE_SHA" "$GITHUB_SHA" "$VERSION" > BUILD-INFO.txt
+          printf 'Controller baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: windows-x64\nRunner: windows-2022 x64\n' "$CONTROLLER_BASE_SHA" "$GITHUB_SHA" "$VERSION" > BUILD-INFO.txt
           cat "$GITHUB_WORKSPACE/.ffmpeg/ENCODER-SOURCE.txt" >> BUILD-INFO.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -284,6 +286,13 @@ jobs:
           tar -xzf ssl.tar.gz && cd "openssl-$OPENSSL_VERSION"
           CC=gcc-14 ./Configure linux-x86_64 no-shared no-tests no-docs "--prefix=$SSL_ROOT" --libdir=lib
           make -j4 && make install_sw && cp LICENSE.txt "$SSL_ROOT/"
+      - name: Build standalone Linux FFmpeg
+        run: |
+          if ! command -v nasm >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends nasm
+          fi
+          bash tools/build-linux-ffmpeg.sh "$SSL_ROOT"
       - name: LLVM from the cache
         id: llvm
         uses: actions/cache/restore@v4
@@ -316,7 +325,7 @@ jobs:
       - name: What it needs from the system
         run: objdump -p build/spikeout-jit | grep -E 'NEEDED|GLIBC_2\.[0-9]+' | sort -u | tail -n 40
       - name: Pack
-        run: SPIKEOUT_LOCAL_MULTIPLAYER=1 OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" linux-x64 build/spikeout-jit build "out/diygamelab-$VERSION"
+        run: FFMPEG_BINARY="$PWD/.ffmpeg/bin/ffmpeg" FFMPEG_NOTICES="$PWD/.ffmpeg/FFMPEG-NOTICES.txt" SPIKEOUT_LOCAL_MULTIPLAYER=1 OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" linux-x64 build/spikeout-jit build "out/diygamelab-$VERSION"
       - name: Verify Linux archive and record build information
         run: |
           archive="out/diygamelab-$VERSION/diygamelab-spikeout-recomp-$VERSION-linux-x64.tar.gz"
@@ -324,11 +333,26 @@ jobs:
           mkdir verify
           tar -xzf "$archive" -C verify
           exe="verify/diygamelab-spikeout-recomp-$VERSION-linux-x64/spikeout"
+          encoder="$PWD/verify/diygamelab-spikeout-recomp-$VERSION-linux-x64/ffmpeg"
           file "$exe" | grep 'ELF 64-bit.*x86-64'
+          file "$encoder" | grep 'ELF 64-bit.*x86-64'
           test "$("$exe" --version)" = "spikeout $VERSION"
-          ldd "$exe" > dependencies.txt
+          ldd "$exe" "$encoder" > dependencies.txt
           cat dependencies.txt
           if grep -q 'not found' dependencies.txt; then exit 1; fi
+          objdump -p "$encoder" > encoder-dependencies.txt
+          if grep -Eq 'NEEDED[[:space:]]+lib(x264|ssl|crypto)[.]so' encoder-dependencies.txt; then
+            echo 'The bundled FFmpeg requires an external x264 or OpenSSL library.' >&2
+            exit 1
+          fi
+          PATH=/nonexistent "$encoder" -hide_banner -protocols | grep -Fx '  rtmps'
+          PATH=/nonexistent "$encoder" -v error -f lavfi -i testsrc2=size=128x96:rate=30 \
+            -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 \
+            -c:v ffv1 -pix_fmt bgra -c:a pcm_s16le -f matroska verify/input.mkv
+          PATH=/nonexistent "$encoder" -v error -i verify/input.mkv -vf setsar=1,fps=30 \
+            -pix_fmt yuv420p -c:v libx264 -preset veryfast -tune zerolatency \
+            -c:a aac -f flv verify/output.flv
+          PATH=/nonexistent "$encoder" -v error -i verify/output.flv -map 0:v -map 0:a -f null -
           objdump -p "$exe" > executable.txt
           if grep -Eq 'NEEDED[[:space:]]+lib(gcc_s|stdc[+][+])[.]so' executable.txt; then
             echo 'The Linux executable requires a dynamically linked GCC runtime.' >&2
@@ -337,9 +361,9 @@ jobs:
           cd "out/diygamelab-$VERSION"
           sha256sum "${archive##*/}" > SHA256SUMS.txt
           {
-            printf 'Game source commit: %s\nBuild commit: %s\nVersion: %s\nPlatform: linux-x64\n' "$GAME_SOURCE_SHA" "$GITHUB_SHA" "$VERSION"
+            printf 'Controller baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: linux-x64\n' "$CONTROLLER_BASE_SHA" "$GITHUB_SHA" "$VERSION"
             printf 'Runner: ubuntu-24.04 with the Steam Runtime sniper SDK (GCC 14)\n'
-            printf 'Live streaming requires system FFmpeg with libx264 and AAC on PATH.\n'
+            sed -n '1,6p' "$GITHUB_WORKSPACE/.ffmpeg/FFMPEG-NOTICES.txt"
           } > BUILD-INFO.txt
       - uses: actions/upload-artifact@v4
         with:
