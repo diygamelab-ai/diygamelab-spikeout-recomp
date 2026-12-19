@@ -1,0 +1,207 @@
+name: DIY 0.2.122 Linux and Intel artifacts
+
+# Dedicated, artifact-only build from v0.2.122 plus packaging changes.
+on:
+  push:
+    branches: [codex/build-0.2.122-linux-intel]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diy-0.2.122-linux-intel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: '0.2.122'
+  OPENSSL_VERSION: 3.5.9
+  OPENSSL_SHA256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_ROOT: ${{ github.workspace }}/.llvm
+      SSL_ROOT: ${{ github.workspace }}/.openssl
+    steps:
+      - uses: actions/checkout@v4
+      # (the SDK's CMake is older than LLVM 18 wants: Kitware's)
+      - name: CMake
+        run: |
+          curl -fsSL -o cmake.tar.gz https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-linux-x86_64.tar.gz
+          echo "ed85135c5a5135b45e50423cb406dea04ca3338da0b8ef3c9ede963559680be0  cmake.tar.gz" | sha256sum -c
+          mkdir -p /opt/cmake && tar -xzf cmake.tar.gz -C /opt/cmake --strip-components=1
+          echo "/opt/cmake/bin" >> "$GITHUB_PATH"
+          command -v ninja || { curl -fsSL -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip &&
+            echo "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6  ninja.zip" | sha256sum -c &&
+            python3 -c "import zipfile; zipfile.ZipFile('ninja.zip').extractall('/usr/local/bin')" && chmod +x /usr/local/bin/ninja; }
+      # (OpenSSL 3 built in: the SDK's is 1.1, which current Linux systems no longer have)
+      - name: OpenSSL from the cache
+        id: ssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SSL_ROOT }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-sniper-gcc14
+      - name: OpenSSL
+        if: steps.ssl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o ssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  ssl.tar.gz" | sha256sum -c
+          tar -xzf ssl.tar.gz && cd "openssl-$OPENSSL_VERSION"
+          CC=gcc-14 ./Configure linux-x86_64 no-shared no-tests no-docs "--prefix=$SSL_ROOT" --libdir=lib
+          make -j4 && make install_sw && cp LICENSE.txt "$SSL_ROOT/"
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-linux-sniper-gcc14-${{ hashFiles('cmake/llvm.cmake') }}
+      - name: Configure (LLVM built here when not in the cache)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release --toolchain /usr/share/steamrt/cmake/gcc-14.cmake -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE
+          -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
+          -DSPIKEOUT_TEST_COURSE=ON -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
+          -DSPIKEOUT_LLVM_JOBS=3
+          -DSPIKEOUT_MANUAL_REPORT_PUBLIC_KEY=d9fd33824dd89b0af6c56e51ab51e0386a2a13414435cb183a231ad6faff384b
+          "-DOPENSSL_ROOT_DIR=$SSL_ROOT" -DOPENSSL_USE_STATIC_LIBS=TRUE
+          -DSPIKEOUT_LLVM_JIT=ON "-DSPIKEOUT_LLVM_ROOT=$LLVM_ROOT" "-DSPIKEOUT_VERSION=$VERSION"
+      - name: LLVM's build logs (when it failed)
+        if: failure()
+        run: tail -n 80 "$LLVM_ROOT"/*.log || true
+      - name: LLVM into the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: rm -rf "$LLVM_ROOT"/*.tar.xz "$LLVM_ROOT"/work-* "$LLVM_ROOT"/*.log
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build build --parallel 4 --target spikeout-jit
+      - name: What it needs from the system
+        run: objdump -p build/spikeout-jit | grep -E 'NEEDED|GLIBC_2\.[0-9]+' | sort -u | tail -n 40
+      - name: Pack
+        run: SPIKEOUT_LOCAL_MULTIPLAYER=1 OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" linux-x64 build/spikeout-jit build "out/diygamelab-$VERSION"
+      - name: Verify Linux archive
+        run: |
+          archive="out/diygamelab-$VERSION/diygamelab-spikeout-recomp-$VERSION-linux-x64.tar.gz"
+          tar -tzf "$archive" > /dev/null
+          mkdir verify
+          tar -xzf "$archive" -C verify
+          exe="verify/diygamelab-spikeout-recomp-$VERSION-linux-x64/spikeout"
+          file "$exe" | grep 'ELF 64-bit.*x86-64'
+          "$exe" --version | grep -F "$VERSION"
+          ldd "$exe" > dependencies.txt
+          cat dependencies.txt
+          if grep -q 'not found' dependencies.txt; then exit 1; fi
+          echo 'Linux live streaming requires system FFmpeg with libx264 and AAC (ffmpeg on PATH).' > "out/diygamelab-$VERSION/LINUX-README.txt"
+          cd "out/diygamelab-$VERSION"
+          sha256sum *.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diygamelab-0.2.122-linux-x64
+          path: |
+            out/diygamelab-0.2.122/*.tar.gz
+            out/diygamelab-0.2.122/*.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            platform: macos-x64
+            ssl: darwin64-x86_64-cc
+            cache: macos-x64-13.3
+            llvm: macos-15-intel-x64-13.3
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      LLVM_ROOT: ${{ github.workspace }}/.llvm
+      SSL_ROOT: ${{ github.workspace }}/.openssl
+      MACOSX_DEPLOYMENT_TARGET: '13.3' # (libc++'s std::format of floats: 13.3; LLVM and OpenSSL in the cache were built for 12.0, which runs there)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ninja
+        run: brew install ninja
+      - name: OpenSSL from the cache
+        id: ssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SSL_ROOT }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ matrix.cache }}
+      # (built in: Homebrew's, which CMake would find, isn't on the players' Macs)
+      - name: OpenSSL
+        if: steps.ssl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o ssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  ssl.tar.gz" | shasum -a 256 -c
+          tar -xzf ssl.tar.gz && cd "openssl-$OPENSSL_VERSION"
+          ./Configure ${{ matrix.ssl }} no-shared no-tests no-docs "--prefix=$SSL_ROOT" --libdir=lib
+          make -j3 && make install_sw && cp LICENSE.txt "$SSL_ROOT/"
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-${{ matrix.llvm }}-${{ hashFiles('cmake/llvm.cmake') }}
+      - name: Configure (LLVM built here when not in the cache)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE
+          -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
+          -DSPIKEOUT_TEST_COURSE=ON -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
+          -DSPIKEOUT_LLVM_JOBS=3
+          -DSPIKEOUT_MANUAL_REPORT_PUBLIC_KEY=d9fd33824dd89b0af6c56e51ab51e0386a2a13414435cb183a231ad6faff384b
+          "-DOPENSSL_ROOT_DIR=$SSL_ROOT" -DOPENSSL_USE_STATIC_LIBS=TRUE
+          -DSPIKEOUT_LLVM_JIT=ON "-DSPIKEOUT_LLVM_ROOT=$LLVM_ROOT" "-DSPIKEOUT_VERSION=$VERSION"
+      - name: LLVM's build logs (when it failed)
+        if: failure()
+        run: tail -n 80 "$LLVM_ROOT"/*.log || true
+      - name: LLVM into the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: rm -rf "$LLVM_ROOT"/*.tar.xz "$LLVM_ROOT"/work-* "$LLVM_ROOT"/*.log
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build build --parallel 3 --target spikeout-jit
+      - name: What it needs from the system
+        run: otool -L build/spikeout-jit
+      - name: Build standalone Intel FFmpeg
+        run: bash tools/build-intel-ffmpeg.sh
+      - name: Pack
+        run: FFMPEG_BINARY="$PWD/.ffmpeg/bin/ffmpeg" FFMPEG_NOTICES="$PWD/.ffmpeg/FFMPEG-NOTICES.txt" SPIKEOUT_LOCAL_MULTIPLAYER=1 OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-release.sh "$VERSION" ${{ matrix.platform }} build/spikeout-jit build "out/diygamelab-$VERSION"
+      - name: Verify Intel archive
+        run: |
+          archive="out/diygamelab-$VERSION/diygamelab-spikeout-recomp-$VERSION-macos-x64.zip"
+          unzip -t "$archive"
+          mkdir verify
+          ditto -x -k "$archive" verify
+          app="verify/diygamelab-spikeout-recomp-$VERSION-macos-x64/Spikeout Local Multiplayer.app"
+          test "$(lipo -archs "$app/Contents/MacOS/spikeout")" = x86_64
+          test "$(lipo -archs "$app/Contents/MacOS/ffmpeg")" = x86_64
+          codesign --verify --deep --strict "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          "$app/Contents/MacOS/spikeout" --version | grep -F "$VERSION"
+          "$app/Contents/MacOS/ffmpeg" -hide_banner -encoders | grep h264_videotoolbox
+          cd "out/diygamelab-$VERSION"
+          shasum -a 256 *.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diygamelab-0.2.122-${{ matrix.platform }}
+          path: |
+            out/diygamelab-0.2.122/*.zip
+            out/diygamelab-0.2.122/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+

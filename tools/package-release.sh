@@ -48,11 +48,11 @@ if [ "$local_multiplayer" = 1 ]; then
             exit 1
         fi
     done
-    if [ "$platform" = macos-arm64 ] && { [ -z "${FFMPEG_BINARY:-}" ] || [ -z "${FFMPEG_NOTICES:-}" ]; }; then
+    if [[ "$platform" = macos-* ]] && { [ -z "${FFMPEG_BINARY:-}" ] || [ -z "${FFMPEG_NOTICES:-}" ]; }; then
         echo 'DIY macOS package requires FFMPEG_BINARY and FFMPEG_NOTICES, as in 0.2.52.' >&2
         exit 1
     fi
-    if [ "$platform" = macos-arm64 ] && ! grep -qx 'CMAKE_BUILD_TYPE:STRING=RelWithDebInfo' "$build/CMakeCache.txt"; then
+    if [[ "$platform" = macos-* ]] && ! grep -qx 'CMAKE_BUILD_TYPE:STRING=RelWithDebInfo' "$build/CMakeCache.txt"; then
         echo 'DIY macOS package requires -DCMAKE_BUILD_TYPE=RelWithDebInfo for its debug-symbols ZIP.' >&2
         exit 1
     fi
@@ -72,8 +72,8 @@ ffmpeg_binary=${FFMPEG_BINARY:-}
 ffmpeg_notices=${FFMPEG_NOTICES:-}
 if [ -n "$ffmpeg_binary" ] || [ -n "$ffmpeg_notices" ]; then
     case "$platform" in
-        macos-arm64|windows-x64) ;;
-        *) echo "Bundled FFmpeg is supported for macOS arm64 and Windows x64." >&2; exit 1 ;;
+        macos-arm64|macos-x64|windows-x64) ;;
+        *) echo "Bundled FFmpeg is supported for macOS arm64/x64 and Windows x64." >&2; exit 1 ;;
     esac
     if [ ! -s "$ffmpeg_binary" ] || [ ! -s "$ffmpeg_notices" ]; then
         echo "Set FFMPEG_BINARY and FFMPEG_NOTICES to the encoder and its licence and source notices." >&2
@@ -364,7 +364,12 @@ macos-*)
     cp "$exe" "$app/MacOS/spikeout"
     if [ -n "$ffmpeg_binary" ]; then
         install -m 755 "$ffmpeg_binary" "$app/MacOS/ffmpeg"
-        [ "$(/usr/bin/lipo -archs "$app/MacOS/ffmpeg")" = arm64 ]
+        case "$platform" in
+            macos-arm64) expected_arch=arm64 ;;
+            macos-x64) expected_arch=x86_64 ;;
+        esac
+        [ "$(/usr/bin/lipo -archs "$app/MacOS/spikeout")" = "$expected_arch" ]
+        [ "$(/usr/bin/lipo -archs "$app/MacOS/ffmpeg")" = "$expected_arch" ]
         codesign --force --sign - "$app/MacOS/ffmpeg"
     fi
     mac_icon="$repo/assets/icon/diygamelab.icns"
