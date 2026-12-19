@@ -68,6 +68,12 @@ constexpr bool valid_pad_input(int code) {
     return (code >= 0 && code <= SDL_GAMEPAD_BUTTON_COUNT) || (code >= kPadAxis && code < kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2);
 }
 
+// Only DIY consumers reject non-existent negative halves of SDL's unipolar triggers.
+constexpr bool valid_diy_pad_input(int code) {
+    return valid_pad_input(code) && code != pad_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, false) &&
+        code != pad_axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, false);
+}
+
 constexpr bool menu_navigation_button(SDL_GamepadButton button) {
     switch (button) {
     case SDL_GAMEPAD_BUTTON_SOUTH:
@@ -380,7 +386,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
             const auto& text = it->second;
             int code = 0;
             const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-            if (error == std::errc{} && end == text.data() + text.size() && valid_pad_input(code)) s.bot_buttons[i] = code;
+            if (error == std::errc{} && end == text.data() + text.size() && valid_diy_pad_input(code)) s.bot_buttons[i] = code;
             else {
                 s.invalid_bot_buttons[i] = true;
                 std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
@@ -393,7 +399,8 @@ inline Settings load_settings(const std::filesystem::path& path) {
         const auto& text = it->second;
         int code = 0;
         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-        if (error == std::errc{} && end == text.data() + text.size() && valid_pad_input(code)) s.voice_button = code;
+        if (error == std::errc{} && end == text.data() + text.size() && valid_diy_pad_input(code)) s.voice_button = code;
+        else std::fprintf(stderr, "settings: invalid voice_button; binding disabled\n");
     }
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a)
@@ -407,7 +414,7 @@ inline Settings load_settings(const std::filesystem::path& path) {
                 const auto& text = it->second;
                 int code = 0;
                 const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-                if (error != std::errc{} || end != text.data() + text.size() || !valid_pad_input(code)) {
+                if (error != std::errc{} || end != text.data() + text.size() || !valid_diy_pad_input(code)) {
                     it->second = "0";
                     std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
                 }

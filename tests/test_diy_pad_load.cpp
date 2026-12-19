@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
         {"500",0},{"999",0},{"1012",0},{"999999999999999999999999999999",0},{"2 3",0},{"2.0",0},
         {"2147483648",0},{"-2147483649",0},{"0",0},{"2",2},{"0002",2},{"  2  ",2}};
     for(int code=1;code<=SDL_GAMEPAD_BUTTON_COUNT;++code) values.emplace_back(std::to_string(code),code);
-    for(int code=kPadAxis;code<kPadAxis+SDL_GAMEPAD_AXIS_COUNT*2;++code) values.emplace_back(std::to_string(code),code);
+    for(int code=kPadAxis;code<kPadAxis+SDL_GAMEPAD_AXIS_COUNT*2;++code) values.emplace_back(std::to_string(code),valid_diy_pad_input(code)?code:0);
     for(std::size_t player=0;player<2;++player)
         for(std::size_t action=static_cast<std::size_t>(Action::Sword);action<kActions;++action)
             for(const auto& [raw,code]:values) {

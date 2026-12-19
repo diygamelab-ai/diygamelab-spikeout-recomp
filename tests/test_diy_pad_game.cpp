@@ -6,7 +6,11 @@
 
 int main() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    CHECK(SDL_Init(SDL_INIT_GAMEPAD));
+    CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
+    auto* event_gpu=SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB,false,nullptr);
+    auto* event_window=SDL_CreateWindow("DIY actual input routing",800,600,SDL_WINDOW_HIDDEN);
+    CHECK(event_gpu && event_window); if(!event_gpu || !event_window) return 2;
+    CHECK(SDL_ClaimWindowForGPUDevice(event_gpu,event_window)); ui::Menu event_menu; CHECK(event_menu.init(event_gpu,event_window));
     std::array<SDL_Gamepad*, 2> pads{};
     for (auto& pad : pads) {
         SDL_VirtualJoystickDesc desc;
@@ -138,6 +142,47 @@ int main() {
                 release(); read_inputs(shared,0,s,pads,false,false);
             }
     std::filesystem::remove_all(load_folder);
+    // The real original Menu consumes A/B, while only DIY inputs wait for release.
+    for(std::size_t player=0;player<2;++player)
+        for(std::size_t action=static_cast<std::size_t>(tools::Action::Sword);action<tools::kActions;++action)
+            for(const auto button:{SDL_GAMEPAD_BUTTON_EAST,SDL_GAMEPAD_BUTTON_SOUTH}) {
+                release(); s=tools::Settings{}; for(auto& keys:s.keys)keys.fill(0); for(auto& bindings:s.pad_buttons)bindings.fill(0);
+                const int code=tools::pad_button(button);CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,action},code));
+                SDL_Event old;while(SDL_PollEvent(&old)){} diy_input_events={};diy_input_events.synchronize({pads[0],pads[1]},s,pads[0]);
+                event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});
+                const auto route=[&]{SDL_Event e;while(SDL_PollEvent(&e)){
+                    diy_input_events.observe(s,pads[0],e,event_menu.is_open(),event_menu.capturing(),event_menu.entering_text(),true);
+                    event_menu.handle_event(e);
+                }};
+                push(player,code);route();CHECK(!event_menu.is_open());read_inputs(shared,0,s,pads,false,false);
+                auto active=[&]{const auto in=shared.screens[player].input();
+                    if(action==static_cast<std::size_t>(tools::Action::Sword))return (in.controls2&m3::games::kSwordControl)==0;
+                    if(action==static_cast<std::size_t>(tools::Action::Lightning))return (in.controls&0x0b)==0;
+                    return in.appeals==(1u<<(action-tools::kFirstAppeal));};
+                CHECK(!active());CHECK(diy_input_events.pad_allowed(pads[1-player],code));
+                release();route();push(player,code);route();read_inputs(shared,0,s,pads,false,false);CHECK(active());
+                release();route();
+            }
+    // D-pad navigation must not survive into a DIY command after keyboard Esc closes the menu.
+    for(std::size_t player=0;player<2;++player) for(const auto button:{SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_DPAD_DOWN,SDL_GAMEPAD_BUTTON_DPAD_LEFT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT}) {
+        release();s=tools::Settings{};for(auto& keys:s.keys)keys.fill(0);for(auto& bindings:s.pad_buttons)bindings.fill(0);
+        const auto action=static_cast<std::size_t>(tools::Action::ThankYou);const int code=tools::pad_button(button);CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,action},code));
+        SDL_Event e;while(SDL_PollEvent(&e)){}diy_input_events={};diy_input_events.synchronize({pads[0],pads[1]},s,pads[0]);
+        event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});push(player,code);
+        while(SDL_PollEvent(&e)){diy_input_events.observe(s,pads[0],e,event_menu.is_open(),false,false,true);event_menu.handle_event(e);}
+        e={};e.type=SDL_EVENT_KEY_DOWN;e.key.scancode=SDL_SCANCODE_ESCAPE;diy_input_events.observe(s,pads[0],e,true,false,false,true);CHECK(event_menu.handle_event(e));
+        read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[player].input().appeals,0);
+        release();while(SDL_PollEvent(&e))diy_input_events.observe(s,pads[0],e,false,false,false,true);
+        push(player,code);while(SDL_PollEvent(&e))diy_input_events.observe(s,pads[0],e,false,false,false,true);
+        read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[player].input().appeals,1);
+    }
+    // Original Jump remains a held input after B exits; no original behavior is intercepted.
+    release();s=tools::Settings{};for(auto& keys:s.keys)keys.fill(0);for(auto& bindings:s.pad_buttons)bindings.fill(0);
+    s.pad_buttons[0][static_cast<std::size_t>(tools::Action::Jump)]=tools::pad_button(SDL_GAMEPAD_BUTTON_EAST);
+    event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});push(0,tools::pad_button(SDL_GAMEPAD_BUTTON_EAST));
+    SDL_Event exit_event;while(SDL_PollEvent(&exit_event)){diy_input_events.observe(s,pads[0],exit_event,event_menu.is_open(),false,false,true);event_menu.handle_event(exit_event);}
+    read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[0].input().controls&0x08,0);
+    event_menu.shutdown();SDL_ReleaseWindowFromGPUDevice(event_gpu,event_window);SDL_DestroyWindow(event_window);SDL_DestroyGPUDevice(event_gpu);
     for (auto* pad : pads) {
         const auto id = SDL_GetGamepadID(pad);
         SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);

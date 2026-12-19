@@ -87,6 +87,7 @@
 // game).
 #include "appeal_input.hpp"
 #include "diy_pad_bindings.hpp"
+#include "diy_input_events.hpp"
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
 #include "games/spikeofe_hooks.hpp"
@@ -673,6 +674,8 @@ bool voice_key_conflicts(const tools::Settings& settings, int key) {
            });
 }
 
+tools::DiyInputEvents diy_input_events;
+
 bool voice_pad_conflicts(const tools::Settings& settings, int code) {
     return !tools::diy_pad_occupied(settings,
         {tools::DiyPadKind::Voice, static_cast<std::size_t>(settings.voice_pad_player)}, code).empty();
@@ -859,8 +862,9 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
         }
         const auto diy_pressed = [&](std::size_t a) {
             const int key = settings.keys[player][a];
-            return (key > 0 && k[key]) || tools::diy_pad_active(settings,
-                {tools::DiyPadKind::Action, player, a}, pads[player], settings.pad_buttons[player][a]);
+            return (key > 0 && k[key] && diy_input_events.key_allowed(key)) ||
+                (diy_input_events.pad_allowed(pads[player], settings.pad_buttons[player][a]) && tools::diy_pad_active(settings,
+                {tools::DiyPadKind::Action, player, a}, pads[player], settings.pad_buttons[player][a]));
         };
         constexpr auto sword = static_cast<std::size_t>(tools::Action::Sword);
         if (diy_pressed(sword)) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
@@ -9325,6 +9329,10 @@ int main(int argc, char** argv) {
             test_key_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         lap("tests");
+#ifdef SPIKEOUT_GPU
+        diy_input_events.synchronize(gamepads, settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+            !voice_key_conflicts(settings, settings.voice_key));
+#endif
 #if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
         diy_bot_events.synchronize(gamepads, player_pads()[0]);
 #endif
@@ -9414,6 +9422,11 @@ int main(int argc, char** argv) {
                 default: break;
                 }
             }
+            const bool diy_editing = menu_ready && (menu.capturing() || (menu.is_open() && menu.top_name() == "Controls") || menu.entering_text());
+            diy_input_events.observe(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], e,
+                menu_ready && menu.is_open(), menu_ready && menu.capturing(), menu_ready && menu.entering_text(),
+                !mute && !diy_editing && SDL_GetKeyboardFocus() == window && active_voice() && settings.voice_chat &&
+                    !voice_account.access_token().empty(), !voice_key_conflicts(settings, settings.voice_key));
 #ifdef SPIKEOUT_TEAMMATES
             const auto diy_bot_presses = diy_bot_events.observe(settings, player_pads()[0], e);
 #endif
@@ -9792,19 +9805,26 @@ int main(int argc, char** argv) {
 #endif
         bool shortcut_down = false;
         const bool shortcut_context = !mute && !editing_controls && SDL_GetKeyboardFocus() == window;
-        if (shortcut_context) {
-            const bool key_talk = !voice_key_conflicts(settings, settings.voice_key) &&
-                                  SDL_GetKeyboardState(nullptr)[settings.voice_key];
-            const bool pad_talk = !voice_pad_conflicts(settings, settings.voice_button) &&
-                                  pad_input_held(player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], settings.voice_button);
-            shortcut_down = key_talk || pad_talk;
-        }
+#ifdef SPIKEOUT_GPU
+        if (shortcut_context)
+            shortcut_down = diy_input_events.voice_down(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+                !voice_key_conflicts(settings, settings.voice_key));
+#else
+        if (shortcut_context) shortcut_down = (!voice_key_conflicts(settings, settings.voice_key) && SDL_GetKeyboardState(nullptr)[settings.voice_key]) ||
+            (!voice_pad_conflicts(settings, settings.voice_button) && pad_input_held(player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], settings.voice_button));
+#endif
         static tools::VoiceShortcut voice_shortcut;
         const bool voice_allowed = shortcut_context && !testing_voice && room_voice && settings.voice_chat &&
             !voice_account.access_token().empty();
-        const bool talk = testing_voice ? shortcut_context && shortcut_down :
-            voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
-                                  voice_session ? voice_session->session_id() : 0);
+#ifdef SPIKEOUT_GPU
+        const bool voice_state = diy_input_events.voice_update(voice_shortcut, settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+            !voice_key_conflicts(settings, settings.voice_key), voice_allowed, settings.voice_toggle,
+            voice_session ? voice_session->session_id() : 0);
+#else
+        const bool voice_state = voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
+            voice_session ? voice_session->session_id() : 0);
+#endif
+        const bool talk = testing_voice ? shortcut_context && shortcut_down : voice_state;
         if (testing_voice) voice_shortcut.update(false, shortcut_down, settings.voice_toggle, 0);
 #ifdef SPIKEOUT_GPU
         if (testing_voice && talk) voice_test_mic.read(now, [](const auto&) {});

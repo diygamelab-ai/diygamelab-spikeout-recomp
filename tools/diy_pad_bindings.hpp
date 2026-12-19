@@ -11,7 +11,7 @@ struct DiyPadTarget {
     std::size_t index = 0;
 };
 inline std::string diy_pad_occupied(const Settings& s, DiyPadTarget target, int code) {
-    if (target.player >= s.pad_buttons.size() || !code || !valid_pad_input(code)) return "Invalid input";
+    if (target.player >= s.pad_buttons.size() || !code || !valid_diy_pad_input(code)) return "Invalid input";
     // These original shortcuts really execute outside the menu, even with no saved Menu binding.
     if (code == pad_button(SDL_GAMEPAD_BUTTON_GUIDE) || code == pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD))
         return "Menu";
@@ -57,7 +57,7 @@ struct DiyPadIssue {
     explicit operator bool() const { return !owner.empty(); }
 };
 inline bool write_diy_pad_value(Settings& s, DiyPadTarget target, int code) {
-    if (target.player >= s.pad_buttons.size() || (code && !valid_pad_input(code))) return false;
+    if (target.player >= s.pad_buttons.size() || (code && !valid_diy_pad_input(code))) return false;
     if (target.kind == DiyPadKind::Action) {
         if (target.index < static_cast<std::size_t>(Action::Sword) || target.index >= kActions) return false;
         s.pad_buttons[target.player][target.index] = code;
@@ -118,7 +118,7 @@ inline int diy_pad_event(const SDL_Event& event, SDL_JoystickID id) {
     return 0;
 }
 inline bool diy_pad_held(SDL_Gamepad* pad, int code) {
-    if (!pad || !code || !valid_pad_input(code)) return false;
+    if (!pad || !code || !valid_diy_pad_input(code)) return false;
     if (code < kPadAxis) return SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(code - 1));
     const auto axis = static_cast<SDL_GamepadAxis>((code - kPadAxis) / 2);
     const int value = SDL_GetGamepadAxis(pad, axis);
@@ -197,7 +197,7 @@ public:
         auto& state = it->second;
         const auto selected = pad ? SDL_GetGamepadID(pad) : 0;
         const auto update = [&](int code, bool down) {
-            if (!code || !valid_pad_input(code)) return;
+            if (!code || !valid_diy_pad_input(code)) return;
             const bool pressed = down && !state[static_cast<std::size_t>(code)];
             state[static_cast<std::size_t>(code)] = down;
             if (pressed && id == selected)
