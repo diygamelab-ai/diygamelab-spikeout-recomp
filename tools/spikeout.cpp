@@ -86,8 +86,7 @@
 // Built only when CMake's SPIKEOUT_ROM_DIR is set (it links the recompiled
 // game).
 #include "appeal_input.hpp"
-#include "diy_pad_bindings.hpp"
-#include "diy_input_events.hpp"
+#include "input_binding.hpp"
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
 #include "games/spikeofe_hooks.hpp"
@@ -664,23 +663,6 @@ bool pad_input_held(SDL_Gamepad* pad, int code) {
     return (code - tools::kPadAxis) % 2 ? value > kAxisPressed : value < -kAxisPressed;
 }
 
-bool voice_key_conflicts(const tools::Settings& settings, int key) {
-    return tools::reserved_key(key) || std::find(settings.hotkey_keys.begin(), settings.hotkey_keys.end(), key) != settings.hotkey_keys.end() || key == SDL_SCANCODE_UNKNOWN || key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_BACKSPACE ||
-           key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER || key == SDL_SCANCODE_SPACE ||
-           key == SDL_SCANCODE_DELETE || key == SDL_SCANCODE_TAB || key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F2 ||
-           (key >= SDL_SCANCODE_F5 && key <= SDL_SCANCODE_F12) ||
-           std::any_of(settings.keys.begin(), settings.keys.end(), [key](const auto& keys) {
-               return std::find(keys.begin(), keys.end(), key) != keys.end();
-           });
-}
-
-tools::DiyInputEvents diy_input_events;
-
-bool voice_pad_conflicts(const tools::Settings& settings, int code) {
-    return !tools::diy_pad_occupied(settings,
-        {tools::DiyPadKind::Voice, static_cast<std::size_t>(settings.voice_pad_player)}, code).empty();
-}
-
 // A player's pad: which of the actions it holds, by their buttons (tools::Settings::pad_buttons).
 // The left stick moves too, unless one of the actions is set to one of its axes.
 std::array<bool, tools::kActions> pad_actions(SDL_Gamepad* pad, const std::array<int, tools::kActions>& buttons) {
@@ -860,21 +842,15 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
         for (std::size_t a = 0; a < kActionBits.size(); ++a) {
             if (pressed(a)) press_arcade(a);
         }
-        const auto diy_pressed = [&](std::size_t a) {
-            const int key = settings.keys[player][a];
-            return (key > 0 && k[key] && diy_input_events.key_allowed(key)) ||
-                (diy_input_events.pad_allowed(pads[player], settings.pad_buttons[player][a]) && tools::diy_pad_active(settings,
-                {tools::DiyPadKind::Action, player, a}, pads[player], settings.pad_buttons[player][a]));
-        };
         constexpr auto sword = static_cast<std::size_t>(tools::Action::Sword);
-        if (diy_pressed(sword)) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
-        if (diy_pressed(static_cast<std::size_t>(tools::Action::Lightning))) {
+        if (pressed(sword)) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
+        if (pressed(static_cast<std::size_t>(tools::Action::Lightning))) {
             press_arcade(static_cast<std::size_t>(tools::Action::Beat));
             press_arcade(static_cast<std::size_t>(tools::Action::Charge));
             press_arcade(static_cast<std::size_t>(tools::Action::Jump));
         }
         for (std::size_t a = tools::kFirstAppeal; a < tools::kActions; ++a) {
-            if (diy_pressed(a)) s.appeals |= static_cast<uint8_t>(1u << (a - tools::kFirstAppeal));
+            if (pressed(a)) s.appeals |= static_cast<uint8_t>(1u << (a - tools::kFirstAppeal));
         }
     };
     if (!pairing_pending && shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
@@ -6266,11 +6242,6 @@ int main(int argc, char** argv) {
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
     bool diy_clear_controller = false;
-    tools::DiyMenuOperations diy_bot_menu_operations;
-    tools::DiyPadStatusChanges diy_pad_status_changes;
-#ifdef SPIKEOUT_TEAMMATES
-    tools::DiyBotEvents diy_bot_events;
-#endif
     SDL_JoystickID controls_device = 0; // (0: the keyboard)
     SDL_JoystickID menu_button_held_by = 0;
     auto device_pad = [&]() -> SDL_Gamepad* {
@@ -6283,51 +6254,63 @@ int main(int argc, char** argv) {
         controls_device = 0; // (unplugged: back to the keyboard)
         return nullptr;
     };
-#ifdef SPIKEOUT_TEAMMATES
-    auto bot_key_conflicts = [&](int key) {
-        return key == settings.voice_key || tools::key_hotkey_used(settings, key) ||
-               key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_TAB || key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F2 ||
-               (key >= SDL_SCANCODE_F5 && key <= SDL_SCANCODE_F12) ||
-               std::any_of(settings.keys.begin(), settings.keys.end(), [key](const auto& keys) {
-                   return std::find(keys.begin(), keys.end(), key) != keys.end();
-               });
-    };
-#endif
     tools::VoiceMicrophone voice_test_mic;
-    std::string voice_test_status = "Hold your push-to-talk key or button";
+    std::string voice_test_status = "Checking microphone";
     auto menu_pad_input_name = [&](int code, SDL_Gamepad* pad) {
         return code > 0 ? pad_input_name(code, pad) : menu.translate("None");
     };
-    auto voice_key_name = [&] {
-        if (!settings.voice_key) return menu.translate("None");
-        std::string name = SDL_GetScancodeName(static_cast<SDL_Scancode>(settings.voice_key));
-        if (voice_key_conflicts(settings, settings.voice_key)) name += menu.translate(" (in use)");
-        return name;
-    };
-    auto voice_button_name = [&](SDL_Gamepad* pad) {
-        std::string name = menu_pad_input_name(settings.voice_button, pad);
-        name += tools::diy_pad_status_suffix(menu, settings,
-            {tools::DiyPadKind::Voice, static_cast<std::size_t>(settings.voice_pad_player)}, settings.voice_button);
-        return name;
-    };
     auto voice_test_page = [&] {
-        ui::MenuPage p{"Microphone test", "Hold your shortcut and speak. This test works solo and stays on this device.", {}};
-        p.items.push_back({"Keyboard", "", voice_key_name, {}, {}, true});
-        p.items.push_back({"Controller", "", [&] { return voice_button_name(player_pads()[static_cast<std::size_t>(settings.voice_pad_player)]); }, {}, {}, true});
-        p.items.push_back({"Microphone", "", [&] { return voice_test_status == "Hold your push-to-talk key or button" ? menu.translate(voice_test_status) : voice_test_status; }, {}, {}, true});
-        p.items.push_back(back_item());
-        return p;
+        ui::MenuPage page{"Microphone test", "", {}};
+        page.items.push_back({"Microphone", "", [&] { return menu.translate(voice_test_status); }, {}, {}, true});
+        page.items.push_back(back_item());
+        return page;
     };
-    const auto pad_action_conflict = [&](std::size_t player, int code) {
-        const auto action = tools::pad_game_action(settings, player, code);
-        if (action == tools::kActions) return false;
-        menu.set_capture_prompt(menu.translate("That control is already used by") + " " +
-                                menu.translate(tools::kActionNames[action]) + ".");
+    // Use the existing Menu capture and page stack. A confirmed transfer saves one complete change.
+    const auto set_binding = [&](tools::Binding target, int code, std::string input, SDL_JoystickID id = 0) {
+        auto owners = tools::binding_owners(settings, target, code);
+        const auto candidate = tools::binding_change(settings, target, code, owners);
+        if (!candidate) {
+            menu.set_capture_prompt(menu.translate("That control is reserved or unavailable."));
+            return false;
+        }
+        const auto apply = [&, target, code, id](const tools::Settings& next) {
+            settings = next;
+            if (target.kind == tools::BindingKind::menu)
+                menu_button_held_by = id && pad_input_held(SDL_GetGamepadFromID(id), code) ? id : 0;
+            else if (!settings.pad_menu_button) menu_button_held_by = 0;
+            changed();
+        };
+        if (owners.empty()) {
+            apply(*candidate);
+            return true;
+        }
+        tools::confirm_binding(menu, input, target, owners, [&, target, code, id, owners, apply] {
+            if (!id || SDL_GetGamepadFromID(id)) {
+                if (const auto confirmed = tools::binding_change(settings, target, code, owners)) apply(*confirmed);
+                else shared.say("BINDINGS CHANGED. TRY AGAIN");
+            } else shared.say("CONTROLLER DISCONNECTED");
+        });
         return true;
     };
-    const auto primary_pad_shortcut = [&](std::size_t player, int code) {
-        return (player == static_cast<std::size_t>(settings.voice_pad_player) && code == settings.voice_button) ||
-            (player == 0 && std::find(settings.bot_buttons.begin(), settings.bot_buttons.end(), code) != settings.bot_buttons.end());
+    const auto capture_binding = [&](tools::Binding target, SDL_JoystickID id = 0, bool either = false) {
+        const auto label = menu.translate(tools::binding_label(target));
+        menu.capture(menu.translate("Press an input for ") + label + menu.translate(" (Esc: cancel)"),
+            [&, target, id, either](const SDL_Event& e) {
+                auto slot = target;
+                if (either) slot.controller = e.type != SDL_EVENT_KEY_DOWN;
+                if (!slot.controller) {
+                    const int key = tools::keyboard_binding_input(e);
+                    return key && set_binding(slot, key, SDL_GetScancodeName(static_cast<SDL_Scancode>(key)));
+                }
+                SDL_Gamepad* pad = either ? player_pads()[0] : (id ? SDL_GetGamepadFromID(id) : nullptr);
+                if (!pad) return false;
+                const auto source = SDL_GetGamepadID(pad);
+                const bool axes = slot.kind != tools::BindingKind::menu && slot.kind != tools::BindingKind::hotkey;
+                const int code = tools::binding_input(e, source, axes);
+                if (code == tools::pad_button(SDL_GAMEPAD_BUTTON_GUIDE) ||
+                    (slot.kind == tools::BindingKind::menu && code == tools::pad_button(SDL_GAMEPAD_BUTTON_EAST))) return true;
+                return code && set_binding(slot, code, menu_pad_input_name(code, pad), source);
+            });
     };
     auto controls_page = [&](std::size_t player) {
         ui::MenuPage p{"Controls", "Enter: change. Delete: none.", {}};
@@ -6385,96 +6368,17 @@ int main(int argc, char** argv) {
             p.items.push_back(
                 {tools::kActionNames[a], help,
                  [&, player, a] {
-                     if (a >= static_cast<std::size_t>(tools::Action::Sword))
-                         if (SDL_Gamepad* pad = device_pad())
-                             return menu_pad_input_name(settings.pad_buttons[player][a], pad) +
-                                 tools::diy_pad_status_suffix(menu, settings, {tools::DiyPadKind::Action, player, a}, settings.pad_buttons[player][a]);
                      if (SDL_Gamepad* pad = device_pad()) return menu_pad_input_name(settings.pad_buttons[player][a], pad);
                      const int key = settings.keys[player][a];
                      return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : menu.translate("None");
                  },
                  {},
-                 [&, player, a, appeal] {
-                     const std::string action = menu.translate(tools::kActionNames[a]);
-                     if (!device_pad()) {
-                         menu.capture(menu.translate("Press a key for ") + action + menu.translate(" (Esc: cancel)"), [&, player, a, appeal](const SDL_Event& e) {
-                             if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat) return false;
-                             const int key = e.key.scancode;
-                             if (key == settings.keys[player][a]) return true;
-                             if (tools::reserved_key(key)) {
-                                 shared.say("THE WINDOW KEEPS THAT KEY");
-                                 return false;
-                             }
-                             if (tools::key_hotkey_used(settings, e.key.scancode)) {
-                                 shared.say("KEY USED BY A HOTKEY");
-                                 return false;
-                             }
-                             const bool overlaps = std::any_of(settings.keys.begin(), settings.keys.end(), [&](const auto& keys) {
-                                 return std::find(keys.begin() + tools::kFirstAppeal, keys.end(), key) != keys.end();
-                             });
-                             if (overlaps || (appeal && (key == settings.voice_key || voice_key_conflicts(settings, key)
-#ifdef SPIKEOUT_TEAMMATES
-                                 || std::find(settings.bot_keys.begin(), settings.bot_keys.end(), key) != settings.bot_keys.end()
-#endif
-                                 ))) {
-                                 menu.set_capture_prompt("That key is already used by the game or a shortcut.");
-                                 return false;
-                             }
-                             settings.keys[player][a] = key;
-                             changed();
-                             return true;
-                         });
-                         return;
-                     }
-                     const SDL_JoystickID id = controls_device;
-                     if (a >= static_cast<std::size_t>(tools::Action::Sword)) {
-                         const tools::DiyPadTarget target{tools::DiyPadKind::Action, player, a};
-                         tools::capture_diy_pad(menu, settings, target, id,
-                             menu.translate("Press a button for ") + action + menu.translate(" (Esc: cancel)"), changed);
-                         return;
-                     }
-                     menu.capture(menu.translate("Press a button for ") + action + menu.translate(" (Guide or Esc: cancel)"),
-                                  [&, player, a, appeal, id](const SDL_Event& e) {
-                                      int code = 0;
-                                      if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == id) {
-                                          if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
-                                          code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
-                                      } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.which == id &&
-                                                 (e.gaxis.value > 24000 || e.gaxis.value < -24000)) {
-                                          code = tools::pad_axis(static_cast<SDL_GamepadAxis>(e.gaxis.axis), e.gaxis.value > 0);
-                                      }
-                                      if (code == 0) return false;
-                                      if (code == settings.pad_menu_button) {
-                                          shared.say("BUTTON OPENS THE MENU");
-                                          return false;
-                                      }
-                                      if (tools::pad_hotkey_used(settings, code)) {
-                                          shared.say("BUTTON USED BY A HOTKEY");
-                                          return false;
-                                      }
-                                      if (code == settings.pad_buttons[player][a]) return true;
-                                      if (pad_action_conflict(player, code)) return false;
-                                      if (primary_pad_shortcut(player, code) ||
-                                          (appeal && voice_pad_conflicts(settings, code))) {
-                                          menu.set_capture_prompt("That control is already used by the game or a shortcut.");
-                                          return false;
-                                      }
-                                      settings.pad_buttons[player][a] = code;
-                                      changed();
-                                      return true;
-                                  });
+                 [&, player, a] {
+                     const bool controller = device_pad() != nullptr;
+                     capture_binding({tools::BindingKind::action, controller, player, a}, controller ? controls_device : 0);
                  },
                  false,
                  [&, player, a] {
-                     // DIY transactional clear: preserve existing bindings if clearing restores occupied movement.
-                     if (device_pad() && a >= static_cast<std::size_t>(tools::Action::Sword)) {
-                         const tools::DiyPadTarget target{tools::DiyPadKind::Action, player, a};
-                         const auto issue = tools::diy_pad_assignment_issue(settings, target, 0);
-                         if (issue) shared.say("This change would conflict with " + issue.owner + " (" + issue.consequence + ").");
-                         else if (tools::assign_diy_pad(settings, target, 0)) changed();
-                         return;
-                     }
-                     // End DIY transactional clear.
                      if (device_pad()) settings.pad_buttons[player][a] = 0;
                      else settings.keys[player][a] = 0;
                      changed();
@@ -6483,27 +6387,13 @@ int main(int argc, char** argv) {
         p.items.push_back({"Push-to-talk",
                            "Set the shortcut for the selected device. Enter or A changes it. Delete or Y clears it.",
                            [&, player] {
-                               if (SDL_Gamepad* pad = device_pad()) return settings.voice_pad_player == static_cast<int>(player) ? voice_button_name(pad) : menu.translate("None");
-                               return voice_key_name();
+                               if (SDL_Gamepad* pad = device_pad()) return settings.voice_pad_player == static_cast<int>(player) ? menu_pad_input_name(settings.voice_button, pad) : menu.translate("None");
+                               return settings.voice_key ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(settings.voice_key))) : menu.translate("None");
                            },
                            {}, [&, player] {
-                               if (!device_pad()) {
-                                   menu.capture("Press a push-to-talk key (Esc: cancel)", [&](const SDL_Event& e) {
-                                       if (e.type != SDL_EVENT_KEY_DOWN) return false;
-                                       if (voice_key_conflicts(settings, e.key.scancode)) {
-                                           menu.set_capture_prompt("That key is used by the game or menu. Try another key (Esc: cancel).");
-                                           return false;
-                                       }
-                                       settings.voice_key = e.key.scancode;
-                                       changed();
-                                       return true;
-                                   });
-                                   return;
-                               }
-                               const SDL_JoystickID id = controls_device;
-                               const tools::DiyPadTarget target{tools::DiyPadKind::Voice, player};
-                               tools::capture_diy_pad(menu, settings, target, id,
-                                   "Press a push-to-talk button (Esc: cancel)", changed);
+                               const bool controller = device_pad() != nullptr;
+                               capture_binding({tools::BindingKind::voice, controller, controller ? player : 0},
+                                   controller ? controls_device : 0);
                            }, false, [&, player] {
                                if (device_pad()) {
                                    if (settings.voice_pad_player == static_cast<int>(player)) settings.voice_button = 0;
@@ -6511,7 +6401,7 @@ int main(int argc, char** argv) {
                                else settings.voice_key = 0;
                                changed();
                            }});
-        p.items.push_back({"Microphone test", "Check that your shortcut works and the microphone picks up your voice.",
+        p.items.push_back({"Microphone test", "Check whether the microphone picks up your voice.",
                            {}, {}, [&] { menu.push(voice_test_page()); }});
         // The window's hotkeys, the same for every player (issue 44): the keyboard's keys, or with a pad chosen, the
         // buttons usable on a player's pad when free. Esc is always available.
@@ -6534,8 +6424,10 @@ int main(int argc, char** argv) {
                          const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
                          if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
                          const int code = tools::pad_button(button);
-                         if (pad_action_conflict(player, code)) return false;
-                         if (!tools::menu_button_allowed(settings, code) || primary_pad_shortcut(player, code)) {
+                         const tools::Binding target{tools::BindingKind::menu, true, player};
+                         if (!tools::binding_owners(settings, target, code).empty())
+                             return set_binding(target, code, menu_pad_input_name(code, device_pad()), id);
+                         if (!tools::menu_button_allowed(settings, code)) {
                              shared.say("BUTTON ALREADY USED");
                              return false;
                          }
@@ -6573,6 +6465,9 @@ int main(int argc, char** argv) {
                      if (!device_pad()) {
                          menu.capture(menu.translate("Press a key for ") + menu.translate(name) + menu.translate(" (Esc: cancel)"), [&, h](const SDL_Event& e) {
                              if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             const tools::Binding target{tools::BindingKind::hotkey, false, 0, h};
+                             if (!tools::binding_owners(settings, target, e.key.scancode).empty())
+                                 return set_binding(target, e.key.scancode, SDL_GetScancodeName(e.key.scancode));
                              if (!tools::hotkey_key_allowed(settings, h, e.key.scancode)) {
                                  shared.say(tools::reserved_key(e.key.scancode) ? "THE WINDOW KEEPS THAT KEY" : "KEY ALREADY USED");
                                  return false;
@@ -6588,8 +6483,10 @@ int main(int argc, char** argv) {
                          if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
                          if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
                          const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
-                         if (pad_action_conflict(player, code)) return false;
-                         if (!tools::hotkey_pad_allowed(settings, h, code) || primary_pad_shortcut(player, code)) {
+                         const tools::Binding target{tools::BindingKind::hotkey, true, player, h};
+                         if (!tools::binding_owners(settings, target, code).empty())
+                             return set_binding(target, code, menu_pad_input_name(code, device_pad()), id);
+                         if (!tools::hotkey_pad_allowed(settings, h, code)) {
                              shared.say("BUTTON ALREADY USED");
                              return false;
                          }
@@ -8531,50 +8428,22 @@ int main(int argc, char** argv) {
                 if (bot.state == tools::BotProcesses::State::closed) return state;
                 return menu.translate(tools::spikebot::kFighterNames[static_cast<std::size_t>(bot.fighter)]) + " · " + state;
             }, {}, {}, true});
-        static constexpr std::array<const char*, 9> labels{
-            "Follow me", "Hold here", "Fight freely", "Go ahead", "Cycle Bots", "Select P2", "Select P3", "Select P4", "Select all my Bots"};
-        for (std::size_t i = 0; i < labels.size(); ++i) {
-            p.items.push_back({labels[i], "Bind a keyboard key or a button on your controller.",
+        for (std::size_t i = 0; i < tools::kBotBindingNames.size(); ++i) {
+            p.items.push_back({tools::kBotBindingNames[i], "Bind a keyboard key or a button on your controller.",
                 [&, i] {
                     const int key = settings.bot_keys[i], button = settings.bot_buttons[i];
                     std::string value = key ? SDL_GetScancodeName(static_cast<SDL_Scancode>(key)) : "";
                     if (button || settings.invalid_bot_buttons[i]) {
                         if (!value.empty()) value += " / ";
-                        if (settings.invalid_bot_buttons[i]) value += menu.translate("None") + " (" + menu.translate("invalid input") + ")";
-                        else value += menu_pad_input_name(button, player_pads()[0]) +
-                            tools::diy_pad_status_suffix(menu, settings, {tools::DiyPadKind::Bot, 0, i}, button);
+                        if (settings.invalid_bot_buttons[i])
+                            value += menu.translate("None") + " (" + menu.translate("invalid input") + ")";
+                        else value += menu_pad_input_name(button, player_pads()[0]);
                     }
                     return value.empty() ? menu.translate("None") : value;
                 }, {}, [&, i] {
-                    menu.capture("Press a key or controller button (Esc: cancel)", [&, i](const SDL_Event& event) {
-                        const auto assign = [&](auto& bindings, int code, bool reserved) {
-                            const auto used = std::find(bindings.begin(), bindings.end(), code);
-                            if (reserved || (used != bindings.end() && used != bindings.begin() + static_cast<std::ptrdiff_t>(i))) {
-                                menu.set_capture_prompt("That shortcut is already in use. Press another or Esc.");
-                                return false;
-                            }
-                            bindings[i] = code;
-                            changed();
-                            return true;
-                        };
-                        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
-                            return assign(settings.bot_keys, event.key.scancode, bot_key_conflicts(event.key.scancode));
-                        SDL_Gamepad* pad = player_pads()[0];
-                        const int code = pad ? tools::diy_pad_event(event, SDL_GetGamepadID(pad)) : 0;
-                        if (code) {
-                            const auto issue = tools::diy_pad_assignment_issue(settings, {tools::DiyPadKind::Bot, 0, i}, code);
-                            if (issue) {
-                                tools::show_diy_pad_issue(menu, issue);
-                                return false;
-                            }
-                            if (!tools::assign_diy_pad(settings, {tools::DiyPadKind::Bot, 0, i}, code)) return false;
-                            changed();
-                            return true;
-                        }
-                        return false;
-                    });
+                    capture_binding({tools::BindingKind::bot, false, 0, i}, 0, true);
                 }, false, [&, i] {
-                    tools::clear_diy_bot(settings, i, diy_clear_controller);
+                    tools::write_binding(settings, {tools::BindingKind::bot, diy_clear_controller, 0, i}, 0);
                     changed();
                 }});
         }
@@ -8596,7 +8465,6 @@ int main(int argc, char** argv) {
         p.items.push_back({"Network training uploads", "Previous launch only. Held copies wait for host information; failed uploads remain pending.",
                            [&] { const auto counts = shared.training->network_counts(); return menu.format("Pending {} / Held {} / Sent {}", counts[0], counts[1], counts[2]); }, {}, {}, true});
         p.items.push_back(back_item());
-        diy_bot_menu_operations.track(p);
         return p;
     };
 #endif
@@ -9331,13 +9199,6 @@ int main(int argc, char** argv) {
             test_key_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         lap("tests");
-#ifdef SPIKEOUT_GPU
-        diy_input_events.synchronize(gamepads, settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-            !voice_key_conflicts(settings, settings.voice_key));
-#endif
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-        diy_bot_events.synchronize(gamepads, player_pads()[0]);
-#endif
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
 #ifdef SPIKEOUT_GPU
@@ -9424,27 +9285,6 @@ int main(int argc, char** argv) {
                 default: break;
                 }
             }
-            const bool diy_menu_open = menu_ready && menu.is_open();
-            const bool diy_capture = menu_ready && menu.capturing();
-            const bool diy_text = menu_ready && menu.entering_text();
-            const bool diy_typing_code = diy_menu_open && !diy_text && SDL_TextInputActive(window);
-            if (diy_typing_code)
-                diy_input_events.enter_code_input(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-                    !voice_key_conflicts(settings, settings.voice_key));
-            const bool diy_editing = diy_capture || diy_text || (diy_menu_open && menu.top_name() == "Controls");
-            const bool diy_needs_menu_result = diy_menu_open && !diy_capture && menu.top_name() == "Bot settings" &&
-                tools::DiyMenuOperations::needs_result(e);
-            const auto diy_observe = [&](std::optional<bool> used_by_menu) {
-                diy_input_events.observe(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], e,
-                    diy_menu_open, diy_capture, diy_text,
-                    !mute && !diy_editing && SDL_GetKeyboardFocus() == window && active_voice() && settings.voice_chat &&
-                        !voice_account.access_token().empty(), !voice_key_conflicts(settings, settings.voice_key),
-                    diy_typing_code, used_by_menu);
-            };
-            if (!diy_needs_menu_result) diy_observe(std::nullopt);
-#ifdef SPIKEOUT_TEAMMATES
-            const auto diy_bot_presses = diy_bot_events.observe(settings, player_pads()[0], e);
-#endif
             if (menu_ready && settings.pad_menu_button &&
                 (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
                 tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) == settings.pad_menu_button) {
@@ -9465,31 +9305,13 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
                 diy_clear_controller = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-            if (diy_needs_menu_result) {
-                if (diy_bot_menu_operations.handle(menu, e, diy_observe)) continue;
-            } else {
             if (menu_ready && menu.handle_event(e)) continue;
-            }
-#ifdef SPIKEOUT_TEAMMATES
-            if (((netgame && netgame->running && !netgame->spectator) || direct_running) &&
-                !menu.is_open() && !pairing_pending()) {
-                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !bot_key_conflicts(e.key.scancode)) {
-                    const auto key = std::find(settings.bot_keys.begin(), settings.bot_keys.end(), e.key.scancode);
-                    if (key != settings.bot_keys.end() && bots.shortcut(static_cast<std::size_t>(key - settings.bot_keys.begin()))) continue;
-                }
-                if (tools::dispatch_diy_bot(settings, player_pads()[0], diy_bot_presses, true,
-                    [&](std::size_t i) { return bots.shortcut(i); })) continue;
-            }
-#endif
             if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
                 const bool both = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
                                   SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD || both)
                     open_menu();
-                if (both && !diy_menu_open && menu.is_open())
-                    diy_input_events.opened_by_pad_chord(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-                        !voice_key_conflicts(settings, settings.voice_key), e.gbutton);
             }
 #endif
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
@@ -9810,53 +9632,45 @@ int main(int argc, char** argv) {
                     tools::hex64(voice_session->session_id()), secret, code, seat);
             }
         }
-#ifdef SPIKEOUT_GPU
-        const auto diy_notices = diy_pad_status_changes.update(settings);
-        if (!diy_notices.empty()) {
-            for (const auto& notice : diy_notices) std::printf("controls: %s\n", notice.c_str());
-            shared.say(diy_notices.front());
-            if (menu_ready && menu.is_open() && !menu.capturing()) menu.refresh();
+        // Commands and voice read the same current keyboard/pad state as game controls.
+        const bool game_shortcuts = !menu_open && !waiting_for_pad;
+        const auto shortcut_pads = player_pads();
+        const auto* shortcut_keys = SDL_GetKeyboardState(nullptr);
+        const auto shortcut_held = [&](tools::Binding target) {
+            const int code = tools::binding_value(settings, target);
+            const bool held = target.controller
+                ? !pad_waiting_for_neutral && pad_input_held(shortcut_pads[target.player], code)
+                : code > 0 && shortcut_keys[code];
+            if (!held || !tools::allowed_binding(settings, target, code)) return false;
+            // Old settings can contain duplicates. Leave the file alone and
+            // preserve the existing game / voice / first Bot priority.
+            for (const auto owner : tools::binding_owners(settings, target, code)) {
+                if (owner.kind != tools::BindingKind::bot ||
+                    (target.kind == tools::BindingKind::bot && owner.index < target.index)) return false;
+            }
+            return true;
+        };
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+        static std::array<bool, tools::kBotBindingNames.size()> bot_command_was_down{};
+        const bool bot_commands = game_shortcuts &&
+            ((netgame && netgame->running && !netgame->spectator) || direct_running);
+        for (std::size_t i = 0; i < bot_command_was_down.size(); ++i) {
+            const bool down = bot_commands && (shortcut_held({tools::BindingKind::bot, false, 0, i}) ||
+                                               shortcut_held({tools::BindingKind::bot, true, 0, i}));
+            if (tools::binding_just_pressed(down, bot_command_was_down[i])) bots.shortcut(i);
         }
 #endif
-        bool testing_voice = false;
-#ifdef SPIKEOUT_GPU
-        testing_voice = menu_ready && menu.is_open() && menu.top_name() == "Microphone test";
-        const bool editing_controls = menu_ready && (menu.capturing() || (menu.is_open() && menu.top_name() == "Controls") || menu.entering_text());
-        // The page may have opened on the final event of the batch.
-        if (menu_ready && menu.is_open() && !menu.entering_text() && SDL_TextInputActive(window))
-            diy_input_events.enter_code_input(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-                !voice_key_conflicts(settings, settings.voice_key));
-#else
-        constexpr bool editing_controls = false;
-#endif
-        bool shortcut_down = false;
-        const bool shortcut_context = !mute && !editing_controls && SDL_GetKeyboardFocus() == window;
-#ifdef SPIKEOUT_GPU
-        if (shortcut_context)
-            shortcut_down = diy_input_events.voice_down(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-                !voice_key_conflicts(settings, settings.voice_key));
-#else
-        if (shortcut_context) shortcut_down = (!voice_key_conflicts(settings, settings.voice_key) && SDL_GetKeyboardState(nullptr)[settings.voice_key]) ||
-            (!voice_pad_conflicts(settings, settings.voice_button) && pad_input_held(player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], settings.voice_button));
-#endif
         static tools::VoiceShortcut voice_shortcut;
-        const bool voice_allowed = shortcut_context && !testing_voice && room_voice && settings.voice_chat &&
+        const bool voice_allowed = game_shortcuts && !mute && SDL_GetKeyboardFocus() == window && room_voice && settings.voice_chat &&
             !voice_account.access_token().empty();
-#ifdef SPIKEOUT_GPU
-        const bool voice_state = diy_input_events.voice_update(voice_shortcut, settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
-            !voice_key_conflicts(settings, settings.voice_key), voice_allowed, settings.voice_toggle,
+        const bool shortcut_down = voice_allowed && (shortcut_held({tools::BindingKind::voice, false}) ||
+            shortcut_held({tools::BindingKind::voice, true, static_cast<std::size_t>(settings.voice_pad_player)}));
+        const bool talk = voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
             voice_session ? voice_session->session_id() : 0);
-#else
-        const bool voice_state = voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
-            voice_session ? voice_session->session_id() : 0);
-#endif
-        const bool talk = testing_voice ? shortcut_context && shortcut_down : voice_state;
-        if (testing_voice) voice_shortcut.update(false, shortcut_down, settings.voice_toggle, 0);
 #ifdef SPIKEOUT_GPU
-        if (testing_voice && talk) voice_test_mic.read(now, [](const auto&) {});
-        else voice_test_mic.stop();
+        const bool testing_voice = menu_open && menu.top_name() == "Microphone test";
+        const auto status = tools::update_microphone_test(voice_test_mic, testing_voice, mute, now);
         if (testing_voice) {
-            const std::string_view status = mute ? "Audio disabled" : talk ? voice_test_mic.status(now) : "Hold your push-to-talk key or button";
             if (voice_test_status != status) {
                 voice_test_status = status;
                 menu.refresh();

@@ -21,6 +21,17 @@
 
 namespace tools {
 
+// The test page consumes samples locally and does not need a room or shortcut.
+template<class Microphone, class Time>
+std::string_view update_microphone_test(Microphone& mic, bool page_open, bool mute, Time now) {
+    if (!page_open || mute) {
+        mic.stop();
+        return page_open ? "Audio disabled" : "";
+    }
+    mic.read(now, [](const auto&) {});
+    return mic.status(now);
+}
+
 class VoiceMicrophone {
 public:
     using Clock = std::chrono::steady_clock;

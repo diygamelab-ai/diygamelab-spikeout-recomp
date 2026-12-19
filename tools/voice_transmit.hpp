@@ -14,13 +14,6 @@ namespace tools {
 // Input edges, never key-repeat events. An unsafe context requires a fresh press.
 class VoiceShortcut {
 public:
-    // Cancel the pending click while retaining a completed Toggle.
-    void cancel_press() {
-        down_ = false;
-        blocked_ = false;
-        if (!toggle_) active_ = false;
-    }
-
     bool update(bool allowed, bool pressed, bool toggle, uint64_t room) {
         if (!allowed || !allowed_ || room != room_ || toggle != toggle_) {
             active_ = false; down_ = false; blocked_ = pressed;

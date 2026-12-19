@@ -1,4 +1,4 @@
-#include "diy_pad_bindings.hpp"
+#include "input_binding.hpp"
 #include "test.hpp"
 #include <chrono>
 #include <iostream>
@@ -18,19 +18,7 @@ int main(int argc, char** argv) {
         const auto s=load_settings(argv[2]);
         const auto player=static_cast<std::size_t>(std::atoi(argv[3])), action=static_cast<std::size_t>(std::atoi(argv[4]));
         const int code=std::atoi(argv[5]); verify(s,player,action,code);
-        CHECK(SDL_Init(SDL_INIT_GAMEPAD));
-        SDL_VirtualJoystickDesc desc; SDL_INIT_INTERFACE(&desc); desc.type=SDL_JOYSTICK_TYPE_GAMEPAD;
-        desc.name="Reloaded DIY pad field"; desc.nbuttons=SDL_GAMEPAD_BUTTON_COUNT; desc.naxes=SDL_GAMEPAD_AXIS_COUNT;
-        auto* pad=SDL_OpenGamepad(SDL_AttachVirtualJoystick(&desc)); CHECK(pad);
-        if(pad) {
-            auto* joy=SDL_GetGamepadJoystick(pad); const int input=code?code:2;
-            if(input<kPadAxis) CHECK(SDL_SetJoystickVirtualButton(joy,input-1,true));
-            else CHECK(SDL_SetJoystickVirtualAxis(joy,(input-kPadAxis)/2,(input-kPadAxis)%2?32767:-32768));
-            SDL_UpdateJoysticks(); const DiyPadTarget target{DiyPadKind::Action,player,action};
-            CHECK_EQ(diy_pad_active(s,target,pad,code),code!=0&&diy_pad_occupied(s,target,code).empty());
-            const auto id=SDL_GetGamepadID(pad); SDL_CloseGamepad(pad); CHECK(SDL_DetachVirtualJoystick(id));
-        }
-        SDL_Quit(); return test::failures() ? 1 : 0;
+        return test::failures() ? 1 : 0;
     }
     CHECK(SDL_Init(SDL_INIT_GAMEPAD));
     const auto folder = fs::temp_directory_path() / ("diy-pad-load-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -65,10 +53,12 @@ int main(int argc, char** argv) {
     CHECK(load_settings(folder/"missing.ini").pad_buttons==Settings::defaults().pad_buttons);
     // Valid-but-occupied values are retained; loading does not invent a remap or clear duplicates.
     {std::ofstream out(file); out<<"p1_pad_thank_you=2\np1_pad_jump=2\np2_pad_thank_you=2\np2_pad_jump=2\n";}
-    const auto overlap=load_settings(file);
+    auto overlap=load_settings(file);
     for(std::size_t p=0;p<2;++p) {
         const auto a=static_cast<std::size_t>(Action::ThankYou); CHECK_EQ(overlap.pad_buttons[p][a],2);
-        CHECK_EQ(diy_pad_occupied(overlap,{DiyPadKind::Action,p,a},2),"Jump");
+        const auto owners=binding_owners(overlap,{BindingKind::action,true,p,a},2);
+        CHECK_EQ(owners.size(),1u);
+        if (!owners.empty()) CHECK_EQ(owners.front().index,static_cast<std::size_t>(Action::Jump));
     }
     SDL_Quit(); fs::remove_all(folder);
     std::cout<<"DIY pad load: "<<cases<<" P1/P2/field/value cases, untouched original/keyboard parser, no load writes, save/reload and new-process checks passed.\n";

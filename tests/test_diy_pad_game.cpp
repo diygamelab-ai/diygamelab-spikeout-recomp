@@ -4,13 +4,19 @@
 #undef main
 #include "test.hpp"
 
-int main() {
+int main(int argc, char** argv) {
+    // Exercise real BotProcesses command delivery, acknowledgement and banners
+    // without starting a room. Child stdin/stdout use the existing Bot protocol.
+    if (argc > 1 && std::string_view(argv[1]) == "--headless-teammate") {
+        while (const int command = std::getchar()) {
+            if (command == EOF || command == tools::spikebot::kQuit) break;
+            std::printf("bot-control: order %d\n", command);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
-    auto* event_gpu=SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB,false,nullptr);
-    auto* event_window=SDL_CreateWindow("DIY actual input routing",800,600,SDL_WINDOW_HIDDEN);
-    CHECK(event_gpu && event_window); if(!event_gpu || !event_window) return 2;
-    CHECK(SDL_ClaimWindowForGPUDevice(event_gpu,event_window)); ui::Menu event_menu; CHECK(event_menu.init(event_gpu,event_window));
     std::array<SDL_Gamepad*, 2> pads{};
     for (auto& pad : pads) {
         SDL_VirtualJoystickDesc desc;
@@ -52,7 +58,7 @@ int main() {
                 release();
                 for (auto& bindings : s.pad_buttons) bindings.fill(0);
                 const int code = tools::pad_button(button);
-                CHECK(tools::assign_diy_pad(s, {tools::DiyPadKind::Action, player, a}, code));
+                s.pad_buttons[player][a] = code;
                 // Same number on the other controller must not prevent the DIY action.
                 s.pad_buttons[1-player][static_cast<std::size_t>(tools::Action::Jump)] = code;
                 push(1-player, code);
@@ -78,8 +84,8 @@ int main() {
         for (auto& bindings : s.pad_buttons) bindings.fill(0);
         const int lt = tools::pad_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, true);
         const int rt = tools::pad_axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, true);
-        CHECK(tools::assign_diy_pad(s, {tools::DiyPadKind::Action, player, static_cast<std::size_t>(tools::Action::Sword)}, lt));
-        CHECK(tools::assign_diy_pad(s, {tools::DiyPadKind::Action, player, static_cast<std::size_t>(tools::Action::Lightning)}, rt));
+        s.pad_buttons[player][static_cast<std::size_t>(tools::Action::Sword)] = lt;
+        s.pad_buttons[player][static_cast<std::size_t>(tools::Action::Lightning)] = rt;
         release(); push(player, lt); push(player, rt);
         read_inputs(shared, 0, s, pads, false, false);
         const auto input = shared.screens[player].input();
@@ -94,7 +100,7 @@ int main() {
             for (auto& bindings : s.pad_buttons) bindings.fill(0);
             const int rb = tools::pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
             const auto action = static_cast<std::size_t>(tools::Action::Sword);
-            CHECK(tools::assign_diy_pad(s, {tools::DiyPadKind::Action, player, action}, rb));
+            s.pad_buttons[player][action] = rb;
             if (overlap == 0) s.hotkey_pads[static_cast<std::size_t>(tools::Hotkey::Screenshot)] = rb;
             if (overlap == 1) s.pad_menu_button = rb;
             if (overlap == 2) { s.voice_button = rb; s.voice_pad_player = static_cast<int>(player); }
@@ -103,21 +109,6 @@ int main() {
             CHECK_EQ(shared.screens[player].input().controls2 & m3::games::kSwordControl, 0);
             CHECK(!tools::pad_shortcut_available(s, pads, SDL_GetGamepadID(pads[player]), rb));
         }
-    }
-    // Ordinary direction edits keep the actual original movement path; DIY resolves its new conflict.
-    for (std::size_t player = 0; player < 2; ++player) {
-        release(); s = tools::Settings{};
-        for (auto& keys : s.keys) keys.fill(0);
-        for (auto& bindings : s.pad_buttons) bindings.fill(0);
-        const auto up=static_cast<std::size_t>(tools::Action::Up),thank=tools::kFirstAppeal;
-        const int lx=tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTX,true),ly=tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTY,false);
-        s.pad_buttons[player][up]=ly; CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,thank},lx));
-        push(player,lx); read_inputs(shared,0,s,pads,false,false); CHECK_EQ(shared.screens[player].input().appeals,1);
-        s.pad_buttons[player][up]=0; read_inputs(shared,0,s,pads,false,false);
-        CHECK_EQ(shared.screens[player].input().appeals,0); CHECK_EQ(s.pad_buttons[player][thank],lx);
-        CHECK_EQ(shared.screens[player].input().controls & 0x40,0); // Actual original right movement still executes.
-        s.pad_buttons[player][up]=ly; release(); read_inputs(shared,0,s,pads,false,false);
-        push(player,lx); read_inputs(shared,0,s,pads,false,false); CHECK_EQ(shared.screens[player].input().appeals,1);
     }
     // Load actual file text through the production loader before driving actual cabinet inputs.
     const auto load_folder=std::filesystem::temp_directory_path() /
@@ -142,51 +133,89 @@ int main() {
                 release(); read_inputs(shared,0,s,pads,false,false);
             }
     std::filesystem::remove_all(load_folder);
-    // The real original Menu consumes A/B, while only DIY inputs wait for release.
-    for(std::size_t player=0;player<2;++player)
-        for(std::size_t action=static_cast<std::size_t>(tools::Action::Sword);action<tools::kActions;++action)
-            for(const auto button:{SDL_GAMEPAD_BUTTON_EAST,SDL_GAMEPAD_BUTTON_SOUTH}) {
-                release(); s=tools::Settings{}; for(auto& keys:s.keys)keys.fill(0); for(auto& bindings:s.pad_buttons)bindings.fill(0);
-                const int code=tools::pad_button(button);CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,action},code));
-                SDL_Event old;while(SDL_PollEvent(&old)){} diy_input_events={};diy_input_events.synchronize({pads[0],pads[1]},s,pads[0]);
-                event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});
-                const auto route=[&]{SDL_Event e;while(SDL_PollEvent(&e)){
-                    diy_input_events.observe(s,pads[0],e,event_menu.is_open(),event_menu.capturing(),event_menu.entering_text(),true);
-                    event_menu.handle_event(e);
-                }};
-                push(player,code);route();CHECK(!event_menu.is_open());read_inputs(shared,0,s,pads,false,false);
-                auto active=[&]{const auto in=shared.screens[player].input();
-                    if(action==static_cast<std::size_t>(tools::Action::Sword))return (in.controls2&m3::games::kSwordControl)==0;
-                    if(action==static_cast<std::size_t>(tools::Action::Lightning))return (in.controls&0x0b)==0;
-                    return in.appeals==(1u<<(action-tools::kFirstAppeal));};
-                CHECK(!active());CHECK(diy_input_events.pad_allowed(pads[1-player],code));
-                release();route();push(player,code);route();read_inputs(shared,0,s,pads,false,false);CHECK(active());
-                release();route();
-            }
-    // D-pad navigation must not survive into a DIY command after keyboard Esc closes the menu.
-    for(std::size_t player=0;player<2;++player) for(const auto button:{SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_DPAD_DOWN,SDL_GAMEPAD_BUTTON_DPAD_LEFT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT}) {
-        release();s=tools::Settings{};for(auto& keys:s.keys)keys.fill(0);for(auto& bindings:s.pad_buttons)bindings.fill(0);
-        const auto action=static_cast<std::size_t>(tools::Action::ThankYou);const int code=tools::pad_button(button);CHECK(tools::assign_diy_pad(s,{tools::DiyPadKind::Action,player,action},code));
-        SDL_Event e;while(SDL_PollEvent(&e)){}diy_input_events={};diy_input_events.synchronize({pads[0],pads[1]},s,pads[0]);
-        event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});push(player,code);
-        while(SDL_PollEvent(&e)){diy_input_events.observe(s,pads[0],e,event_menu.is_open(),false,false,true);event_menu.handle_event(e);}
-        e={};e.type=SDL_EVENT_KEY_DOWN;e.key.scancode=SDL_SCANCODE_ESCAPE;diy_input_events.observe(s,pads[0],e,true,false,false,true);CHECK(event_menu.handle_event(e));
-        read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[player].input().appeals,0);
-        release();while(SDL_PollEvent(&e))diy_input_events.observe(s,pads[0],e,false,false,false,true);
-        push(player,code);while(SDL_PollEvent(&e))diy_input_events.observe(s,pads[0],e,false,false,false,true);
-        read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[player].input().appeals,1);
+    // Bot command sampling uses the current logical input, including after a live remap.
+    release();
+    bool previous = false;
+    CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    push(0, rb);
+    CHECK(tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    char* raw_mapping = SDL_GetGamepadMapping(pads[0]);
+    CHECK(raw_mapping);
+    if (raw_mapping) {
+        const std::string original = raw_mapping;
+        SDL_free(raw_mapping);
+        std::string remap = original;
+        const auto a = remap.find(",a:b0,");
+        const auto shoulder = remap.find(",rightshoulder:b10,");
+        CHECK(a != std::string::npos && shoulder != std::string::npos);
+        if (a != std::string::npos && shoulder != std::string::npos) {
+            remap.replace(shoulder, std::string_view(",rightshoulder:b10,").size(), ",rightshoulder:b0,");
+            remap.replace(a, std::string_view(",a:b0,").size(), ",a:b10,");
+            const auto id = SDL_GetGamepadID(pads[0]);
+            CHECK(SDL_SetGamepadMapping(id, remap.c_str()));
+            SDL_UpdateJoysticks();
+            CHECK(!pad_input_held(pads[0], rb));
+            CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+            push(0, tools::pad_button(SDL_GAMEPAD_BUTTON_SOUTH));
+            CHECK(tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+            CHECK(SDL_SetGamepadMapping(id, original.c_str()));
+        }
     }
-    // Original Jump remains a held input after B exits; no original behavior is intercepted.
-    release();s=tools::Settings{};for(auto& keys:s.keys)keys.fill(0);for(auto& bindings:s.pad_buttons)bindings.fill(0);
-    s.pad_buttons[0][static_cast<std::size_t>(tools::Action::Jump)]=tools::pad_button(SDL_GAMEPAD_BUTTON_EAST);
-    event_menu.open({"Pause","",{{"Resume","",{},{},[&]{event_menu.close();}}}});push(0,tools::pad_button(SDL_GAMEPAD_BUTTON_EAST));
-    SDL_Event exit_event;while(SDL_PollEvent(&exit_event)){diy_input_events.observe(s,pads[0],exit_event,event_menu.is_open(),false,false,true);event_menu.handle_event(exit_event);}
-    read_inputs(shared,0,s,pads,false,false);CHECK_EQ(shared.screens[0].input().controls&0x08,0);
-    event_menu.shutdown();SDL_ReleaseWindowFromGPUDevice(event_gpu,event_window);SDL_DestroyWindow(event_window);SDL_DestroyGPUDevice(event_gpu);
+    release();
     for (auto* pad : pads) {
         const auto id = SDL_GetGamepadID(pad);
         SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);
     }
+    {
+        tools::BotProcesses bots;
+        CHECK(bots.open(tools::spikebot::Fighter::spike, false));
+        CHECK(bots.open(tools::spikebot::Fighter::spike, false));
+        const std::vector<std::string> names{"Host", bots.bots()[0].name, bots.bots()[1].name};
+        bots.launch(std::filesystem::absolute(argv[0]).string(), "", 1, 0, {}, 3, "", "", 0, false);
+        CHECK_EQ(bots.start(names), 0);
+        const auto await_orders = [&] {
+            for (int i = 0; i < 100 && bots.banner().find("(sending)") != std::string::npos; ++i) {
+                SDL_Delay(5);
+                bots.poll();
+            }
+            CHECK(bots.banner().find("(sending)") == std::string::npos);
+        };
+        for (std::size_t command = 0; command < tools::kBotBindingNames.size(); ++command) {
+            CHECK(bots.shortcut(command));
+            await_orders();
+            CHECK(!bots.banner().empty());
+        }
+        CHECK(bots.shortcut(8)); // Select all, then Fight freely.
+        CHECK(bots.shortcut(2));
+        await_orders();
+        const auto banner = bots.banner();
+        CHECK(banner.starts_with("ALL BOTS"));
+        CHECK(banner.find("BOT P2 Fight freely") != std::string::npos);
+        CHECK(banner.find("BOT P3 Fight freely") != std::string::npos);
+        CHECK(bots.shortcut(5)); // Select P2 then Hold here; P3 remains free.
+        CHECK(bots.shortcut(1));
+        await_orders();
+        CHECK(bots.banner().find("BOT P2 Hold here") != std::string::npos);
+        CHECK(bots.bots()[1].order == tools::spikebot::Order::free);
+        bots.shutdown();
+    }
+    // The page starts and stops the local collector independently of a bound PTT key.
+    struct TestMicrophone {
+        int reads = 0;
+        bool active = false;
+        void read(int, const std::function<void(int)>& consume) { active = true; ++reads; consume(1); }
+        void stop() { active = false; }
+        std::string_view status(int) const { return "Sound detected"; }
+    } mic;
+    CHECK(tools::update_microphone_test(mic, false, false, 0).empty());
+    CHECK_EQ(mic.reads, 0);
+    CHECK_EQ(tools::update_microphone_test(mic, true, false, 1), "Sound detected");
+    CHECK(mic.active);
+    CHECK(tools::update_microphone_test(mic, false, false, 2).empty());
+    CHECK(!mic.active);
+    CHECK_EQ(tools::update_microphone_test(mic, true, true, 3), "Audio disabled");
+    CHECK_EQ(mic.reads, 1);
     SDL_Quit();
     std::printf("Actual frontend read_inputs and arcade appeal sequences: %d cases\n", cases);
     return test::failures() ? 1 : 0;
