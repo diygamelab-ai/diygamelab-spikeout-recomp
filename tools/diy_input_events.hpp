@@ -1,18 +1,63 @@
 #pragma once
 #include "diy_pad_bindings.hpp"
+#include <optional>
 
 namespace tools {
+// Only attach to DIY-owned pages. The original Menu still invokes the callbacks.
+class DiyMenuOperations {
+    bool performed_ = false;
+public:
+    template<class Page>
+    void track(Page& page) {
+        for (auto& item : page.items) {
+            if (item.change) item.change = [this, change=std::move(item.change)](int direction) {
+                performed_ = true;
+                change(direction);
+            };
+            if (item.clear) item.clear = [this, clear=std::move(item.clear)] {
+                performed_ = true;
+                clear();
+            };
+        }
+    }
+
+    static bool needs_result(const SDL_Event& event) {
+        if (event.type==SDL_EVENT_KEY_DOWN) {
+            const auto key=event.key.scancode;
+            return key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT || key==SDL_SCANCODE_DELETE;
+        }
+        if (event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION) return event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFTX;
+        if (event.type!=SDL_EVENT_GAMEPAD_BUTTON_DOWN) return false;
+        const auto button=event.gbutton.button;
+        return button==SDL_GAMEPAD_BUTTON_NORTH || button==SDL_GAMEPAD_BUTTON_DPAD_LEFT ||
+            button==SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+    }
+
+    template<class Menu, class Observe>
+    bool handle(Menu& menu, const SDL_Event& event, Observe observe) {
+        performed_ = false;
+        const bool handled = menu.handle_event(event);
+        observe(performed_);
+        return handled;
+    }
+};
+
 // DIY input bookkeeping only. Never consumes or rewrites an original SDL/menu event.
 class DiyInputEvents {
     using PadState = std::array<bool, kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2>;
     struct Pad { PadState held{}, blocked{}; };
-    struct Edge { bool down, safe; };
+    struct Levels {
+        bool key = false, pad = false;
+        bool down() const { return key || pad; }
+    };
+    struct Edge { bool controller, down, safe, cancelled; };
     std::map<SDL_JoystickID, Pad> pads_;
     std::array<bool, SDL_SCANCODE_COUNT> keys_{}, blocked_keys_{};
     std::vector<Edge> voice_edges_;
     std::array<int64_t, 6> binding_{};
-    bool configured_ = false, reset_voice_ = true, reset_down_ = false;
-    bool last_toggle_ = false, last_down_ = false;
+    bool configured_ = false, reset_voice_ = true;
+    bool last_toggle_ = false;
+    Levels reset_levels_, last_levels_;
     uint64_t last_room_ = 0;
     static PadState snapshot(SDL_Gamepad* pad) {
         PadState state{};
@@ -25,7 +70,7 @@ class DiyInputEvents {
         }
         return state;
     }
-    bool down(const Settings& s, SDL_Gamepad* voice_pad, bool key_available) const {
+    Levels levels(const Settings& s, SDL_Gamepad* voice_pad, bool key_available) const {
         const int key=s.voice_key;
         const bool keyboard=key_available && key>0 && key<SDL_SCANCODE_COUNT && keys_[static_cast<std::size_t>(key)] && key_allowed(key);
         const int code=s.voice_button; const auto id=voice_pad?SDL_GetGamepadID(voice_pad):0;
@@ -33,7 +78,7 @@ class DiyInputEvents {
         const bool controller=it!=pads_.end() && code && valid_diy_pad_input(code) &&
             diy_pad_occupied(s,{DiyPadKind::Voice,static_cast<std::size_t>(s.voice_pad_player)},code).empty() &&
             it->second.held[static_cast<std::size_t>(code)] && pad_allowed(voice_pad,code);
-        return keyboard || controller;
+        return {keyboard, controller};
     }
     void configure(const Settings& s, SDL_Gamepad* voice_pad, bool key_available) {
         const auto id=voice_pad?SDL_GetGamepadID(voice_pad):0;
@@ -48,7 +93,7 @@ class DiyInputEvents {
             // ordinary live-device switches retain their already observed event order.
             if (id && (!pads_.contains(id) || (configured_ && binding_[3]==0))) pads_[id].held=snapshot(voice_pad);
             binding_=current; configured_=true; reset_voice_=true; voice_edges_.clear();
-            reset_down_=down(s,voice_pad,key_available);
+            reset_levels_=levels(s,voice_pad,key_available);
         }
     }
     static bool menu_key(int k) {
@@ -76,15 +121,28 @@ public:
     // Capture/text entry consumes bindings. Normal menus only use their navigation inputs;
     // unrelated inputs such as RB remain usable for push-to-talk in those menus.
     void observe(const Settings& s, SDL_Gamepad* voice_pad, const SDL_Event& e,
-                 bool menu_open, bool capture, bool text, bool safe, bool key_available=true) {
+                 bool menu_open, bool capture, bool text, bool safe, bool key_available=true,
+                 bool typing_code=false, std::optional<bool> used_by_menu={}) {
         configure(s,voice_pad,key_available);
-        const bool before=down(s,voice_pad,key_available);
+        const auto before=levels(s,voice_pad,key_available);
+        if (e.type==SDL_EVENT_GAMEPAD_REMAPPED) {
+            if (auto* device=SDL_GetGamepadFromID(e.gdevice.which)) {
+                auto& state=pads_[e.gdevice.which];
+                state.held=snapshot(device);
+                state.blocked=state.held;
+                if (voice_pad && SDL_GetGamepadID(voice_pad)==e.gdevice.which) {
+                    std::erase_if(voice_edges_, [](const Edge& edge) { return edge.controller; });
+                    voice_edges_.insert(voice_edges_.begin(), Edge{true,false,true,true});
+                }
+            }
+            return;
+        }
         bool cancelled=false;
         if (e.type==SDL_EVENT_KEY_DOWN || e.type==SDL_EVENT_KEY_UP) {
             const auto k=static_cast<std::size_t>(e.key.scancode);
             if (k<keys_.size()) {
                 const bool held=e.type==SDL_EVENT_KEY_DOWN;
-                const bool used=held && menu_open && (capture || text || menu_key(static_cast<int>(k)));
+                const bool used=held && menu_open && (capture || text || typing_code || used_by_menu.value_or(menu_key(static_cast<int>(k))));
                 keys_[k]=held;
                 if (!held) blocked_keys_[k]=false;
                 else if (used) { blocked_keys_[k]=true; cancelled=true; }
@@ -100,7 +158,7 @@ public:
                     if (!valid_diy_pad_input(code)) return;
                     state.held[static_cast<std::size_t>(code)]=held;
                     if (!held) state.blocked[static_cast<std::size_t>(code)]=false;
-                    else if (menu_open && (capture || navigation)) {
+                    else if (menu_open && (capture || used_by_menu.value_or(navigation))) {
                         state.blocked[static_cast<std::size_t>(code)]=true; cancelled=true;
                     }
                 };
@@ -117,39 +175,44 @@ public:
                 }
             }
         }
-        const bool after=down(s,voice_pad,key_available);
-        if (before!=after) voice_edges_.push_back({after,safe && !(cancelled && before && !after)});
+        const auto after=levels(s,voice_pad,key_available);
+        if (before.key!=after.key) voice_edges_.push_back({false,after.key,safe,cancelled});
+        if (before.pad!=after.pad) voice_edges_.push_back({true,after.pad,safe,cancelled});
     }
     bool voice_down(const Settings& s, SDL_Gamepad* pad,bool key_available=true) {
-        configure(s,pad,key_available); return down(s,pad,key_available);
+        configure(s,pad,key_available); return levels(s,pad,key_available).down();
     }
     template<class Shortcut>
     bool voice_update(Shortcut& shortcut,const Settings& s,SDL_Gamepad* pad,bool key_available,
                       bool allowed,bool toggle,uint64_t room) {
-        configure(s,pad,key_available); const bool held=down(s,pad,key_available);
-        bool previous=last_down_;
+        configure(s,pad,key_available);
+        const auto held=levels(s,pad,key_available);
+        auto previous=last_levels_;
         if (reset_voice_) {
             // Prime selection-time state before replaying subsequent edges, including the first short tap.
-            previous=reset_down_;
-            shortcut.update(false,previous,toggle,room);
-            shortcut.update(allowed,previous,toggle,room);
+            previous=reset_levels_;
+            shortcut.update(false,previous.down(),toggle,room);
+            shortcut.update(allowed,previous.down(),toggle,room);
             reset_voice_=false;
         } else if (toggle!=last_toggle_ || room!=last_room_) {
-            voice_edges_.clear(); previous=held;
+            voice_edges_.clear();
+            previous=held;
         }
-        bool result=false;
         for (const auto& edge:voice_edges_) {
             const bool eligible=allowed && edge.safe;
-            // Establish a newly safe context at its previous level, before applying its new press.
-            // Held unsafe input still requires release; a genuinely new short tap is not swallowed.
-            shortcut.update(eligible,previous,toggle,room);
-            result=shortcut.update(eligible,edge.down,toggle,room);
-            previous=edge.down;
+            const bool was_down=previous.down();
+            (edge.controller ? previous.pad : previous.key)=edge.down;
+            if (was_down==previous.down()) continue;
+            shortcut.update(eligible,was_down,toggle,room);
+            if (eligible && edge.cancelled) shortcut.cancel_press();
+            else shortcut.update(eligible,previous.down(),toggle,room);
         }
         voice_edges_.clear();
-        shortcut.update(allowed,previous,toggle,room);
-        result=shortcut.update(allowed,held,toggle,room);
-        last_down_=held;last_toggle_=toggle;last_room_=room;
+        shortcut.update(allowed,previous.down(),toggle,room);
+        const bool result=shortcut.update(allowed,held.down(),toggle,room);
+        last_levels_=held;
+        last_toggle_=toggle;
+        last_room_=room;
         return result;
     }
 };

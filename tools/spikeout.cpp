@@ -6266,6 +6266,7 @@ int main(int argc, char** argv) {
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
     bool diy_clear_controller = false;
+    tools::DiyMenuOperations diy_bot_menu_operations;
     tools::DiyPadStatusChanges diy_pad_status_changes;
 #ifdef SPIKEOUT_TEAMMATES
     tools::DiyBotEvents diy_bot_events;
@@ -8595,6 +8596,7 @@ int main(int argc, char** argv) {
         p.items.push_back({"Network training uploads", "Previous launch only. Held copies wait for host information; failed uploads remain pending.",
                            [&] { const auto counts = shared.training->network_counts(); return menu.format("Pending {} / Held {} / Sent {}", counts[0], counts[1], counts[2]); }, {}, {}, true});
         p.items.push_back(back_item());
+        diy_bot_menu_operations.track(p);
         return p;
     };
 #endif
@@ -9422,11 +9424,21 @@ int main(int argc, char** argv) {
                 default: break;
                 }
             }
-            const bool diy_editing = menu_ready && (menu.capturing() || (menu.is_open() && menu.top_name() == "Controls") || menu.entering_text());
-            diy_input_events.observe(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], e,
-                menu_ready && menu.is_open(), menu_ready && menu.capturing(), menu_ready && menu.entering_text(),
-                !mute && !diy_editing && SDL_GetKeyboardFocus() == window && active_voice() && settings.voice_chat &&
-                    !voice_account.access_token().empty(), !voice_key_conflicts(settings, settings.voice_key));
+            const bool diy_menu_open = menu_ready && menu.is_open();
+            const bool diy_capture = menu_ready && menu.capturing();
+            const bool diy_text = menu_ready && menu.entering_text();
+            const bool diy_typing_code = diy_menu_open && !diy_text && SDL_TextInputActive(window);
+            const bool diy_editing = diy_capture || diy_text || (diy_menu_open && menu.top_name() == "Controls");
+            const bool diy_needs_menu_result = diy_menu_open && !diy_capture && menu.top_name() == "Bot settings" &&
+                tools::DiyMenuOperations::needs_result(e);
+            const auto diy_observe = [&](std::optional<bool> used_by_menu) {
+                diy_input_events.observe(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)], e,
+                    diy_menu_open, diy_capture, diy_text,
+                    !mute && !diy_editing && SDL_GetKeyboardFocus() == window && active_voice() && settings.voice_chat &&
+                        !voice_account.access_token().empty(), !voice_key_conflicts(settings, settings.voice_key),
+                    diy_typing_code, used_by_menu);
+            };
+            if (!diy_needs_menu_result) diy_observe(std::nullopt);
 #ifdef SPIKEOUT_TEAMMATES
             const auto diy_bot_presses = diy_bot_events.observe(settings, player_pads()[0], e);
 #endif
@@ -9450,7 +9462,11 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
                 diy_clear_controller = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+            if (diy_needs_menu_result) {
+                if (diy_bot_menu_operations.handle(menu, e, diy_observe)) continue;
+            } else {
             if (menu_ready && menu.handle_event(e)) continue;
+            }
 #ifdef SPIKEOUT_TEAMMATES
             if (((netgame && netgame->running && !netgame->spectator) || direct_running) &&
                 !menu.is_open() && !pairing_pending()) {

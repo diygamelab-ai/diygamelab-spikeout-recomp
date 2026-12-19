@@ -77,6 +77,123 @@ int main(int argc,char** argv){
  reset();s.voice_button=rb;prime();allowed=false;CHECK(!tick());allowed=true;set(0,rb,true);set(0,rb,false);drain();CHECK(tick());
  // A microphone-test update uses allowed=false and drains its edges before returning to room voice.
  reset();s.voice_button=rb;prime();allowed=false;set(0,rb,true);set(0,rb,false);drain();CHECK(!tick());allowed=true;CHECK(!tick());
+ // Replay the four 0.2.127 counterexamples through genuine Menu and SDL events.
+ DiyMenuOperations operations;
+ const auto route = [&](const SDL_Event& event) {
+    const bool open = menu.is_open(), capture = menu.capturing(), text = menu.entering_text();
+    const bool typing_code = open && !text && SDL_TextInputActive(w);
+    const auto observe = [&](std::optional<bool> operation) {
+        inputs.observe(s, vp(), event, open, capture, text, !text && !capture, true, typing_code, operation);
+    };
+    if (open && !capture && menu.top_name()=="Bot settings" && operations.needs_result(event))
+        operations.handle(menu, event, observe);
+    else {
+        observe(std::nullopt);
+        menu.handle_event(event);
+    }
+ };
+ const auto route_pending = [&] {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) route(event);
+ };
+ const auto send_key = [&](SDL_Scancode key, bool pressed, bool repeat=false) {
+    SDL_Event event{};
+    event.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.scancode = key;
+    event.key.repeat = repeat;
+    route(event);
+ };
+ reset(); s.voice_key=SDL_SCANCODE_Q; prime();
+ auto name=std::make_shared<ui::CodeInput>();
+ name->alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+ name->length=10;
+ ui::MenuPage code_page{"Player name","",{}};
+ code_page.code=name;
+ menu.open(std::move(code_page));
+ CHECK(!menu.entering_text() && SDL_TextInputActive(w));
+ send_key(SDL_SCANCODE_Q,true);
+ SDL_Event typed{};
+ typed.type=SDL_EVENT_TEXT_INPUT;
+ typed.text.text="Q";
+ route(typed);
+ send_key(SDL_SCANCODE_Q,false);
+ CHECK_EQ(name->text,"Q"); CHECK(!tick());
+ menu.close();
+ send_key(SDL_SCANCODE_Q,true); send_key(SDL_SCANCODE_Q,false); CHECK(tick());
+
+ for (const auto button : {SDL_GAMEPAD_BUTTON_NORTH,SDL_GAMEPAD_BUTTON_DPAD_LEFT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT}) {
+    for (const bool has_operation : {false,true}) {
+        reset(); s.voice_button=pad_button(button); prime();
+        int calls=0;
+        ui::MenuPage page{"Bot settings","",{{"Resume","",{},{},[]{}}}};
+        if (has_operation && button==SDL_GAMEPAD_BUTTON_NORTH) page.items.front().clear=[&]{++calls;};
+        else if (has_operation) page.items.front().change=[&](int){++calls;};
+        operations.track(page);
+        menu.open(std::move(page));
+        set(0,s.voice_button,true); set(0,s.voice_button,false); route_pending();
+        CHECK_EQ(calls,has_operation?1:0); CHECK_EQ(tick(),!has_operation);
+    }
+ }
+
+ reset(); s.voice_key=SDL_SCANCODE_UP; prime();
+ send_key(SDL_SCANCODE_UP,true); send_key(SDL_SCANCODE_UP,false); CHECK(tick());
+ send_key(SDL_SCANCODE_UP,true); CHECK(tick());
+ menu.open({"Pause","",{{"Resume","",{},{},[]{}}}});
+ send_key(SDL_SCANCODE_UP,true,true); CHECK(tick());
+ send_key(SDL_SCANCODE_UP,false); CHECK(tick());
+ menu.close();
+ send_key(SDL_SCANCODE_UP,true); send_key(SDL_SCANCODE_UP,false); CHECK(!tick());
+
+ // A real remap can omit the old logical button-up. Hold must still stop.
+ reset(); s.voice_key=SDL_SCANCODE_Q; s.voice_button=rb; toggle=false; prime();
+ set(0,rb,true); route_pending(); CHECK(tick());
+ char* raw_mapping=SDL_GetGamepadMapping(pads[0]); CHECK(raw_mapping);
+ if (raw_mapping) {
+    const std::string original=raw_mapping;
+    SDL_free(raw_mapping);
+    auto remapped=original;
+    const auto at=remapped.find(",rightshoulder:");
+    CHECK(at!=std::string::npos);
+    if (at!=std::string::npos) {
+        const auto value=at+std::string_view(",rightshoulder:").size();
+        remapped.replace(value,remapped.find(',',value)-value,"b0");
+        const auto id=SDL_GetGamepadID(pads[0]);
+        CHECK(SDL_SetGamepadMapping(id,remapped.c_str()));
+        SDL_UpdateJoysticks();
+        bool saw_remap=false;
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            saw_remap |= event.type==SDL_EVENT_GAMEPAD_REMAPPED && event.gdevice.which==id;
+            route(event);
+        }
+        CHECK(saw_remap);
+        CHECK(!SDL_GetGamepadButton(pads[0],SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)); CHECK(!tick());
+        set(0,rb,false); route_pending(); CHECK(!tick());
+        send_key(SDL_SCANCODE_Q,true); CHECK(tick());
+        CHECK(SDL_SetGamepadMapping(id,original.c_str())); SDL_UpdateJoysticks(); route_pending();
+        CHECK(tick()); // A remap must not interrupt the independently held keyboard source.
+        send_key(SDL_SCANCODE_Q,false); CHECK(!tick());
+        set(0,rb,true); route_pending(); CHECK(tick());
+        set(0,rb,false); route_pending(); CHECK(!tick());
+    }
+ }
+
+ reset(); selected=1; s.voice_pad_player=1; s.voice_button=rb; toggle=false; prime();
+ set(1,rb,true); route_pending(); CHECK(tick());
+ const auto removed=SDL_GetGamepadID(pads[1]);
+ SDL_CloseGamepad(pads[1]); CHECK(SDL_DetachVirtualJoystick(removed)); pads[1]=nullptr;
+ inputs.synchronize({pads[0]},s,nullptr); route_pending(); CHECK(!tick());
+ SDL_VirtualJoystickDesc replacement; SDL_INIT_INTERFACE(&replacement);
+ replacement.type=SDL_JOYSTICK_TYPE_GAMEPAD; replacement.name="Replacement DIY test pad";
+ replacement.nbuttons=SDL_GAMEPAD_BUTTON_COUNT; replacement.naxes=SDL_GAMEPAD_AXIS_COUNT;
+ pads[1]=SDL_OpenGamepad(SDL_AttachVirtualJoystick(&replacement));
+ CHECK(pads[1]); if (!pads[1]) return 2;
+ CHECK(SDL_GetGamepadID(pads[1])!=removed);
+ set(1,rb,true); inputs.synchronize({pads[0],pads[1]},s,vp()); route_pending(); CHECK(!tick());
+ set(1,rb,false); route_pending(); CHECK(!tick());
+ set(1,rb,true); route_pending(); CHECK(tick());
+ set(1,rb,false); route_pending(); CHECK(!tick());
+ std::cout<<"Remap, code entry, DIY menu callbacks, repeat cancellation and SDL hotplug regressions passed.\n";
  const auto folder=fs::temp_directory_path()/("diy127-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(folder);const auto file=folder/"settings.ini";
  {std::ofstream f(file);f<<"p1_pad_sword=1008\np2_pad_thank_you=1010\nvoice_button=1008\n";for(int i=0;i<9;++i)f<<"bot_button_"<<i<<"="<<(i%2?1008:1010)<<"\n";}
  auto loaded=load_settings(file);CHECK_EQ(loaded.voice_button,0);for(int code:loaded.bot_buttons)CHECK_EQ(code,0);CHECK_EQ(loaded.pad_buttons[0][static_cast<std::size_t>(Action::Sword)],0);CHECK_EQ(loaded.pad_buttons[1][static_cast<std::size_t>(Action::ThankYou)],0);
@@ -84,6 +201,6 @@ int main(int argc,char** argv){
  loaded.voice_pad_player=1;loaded.voice_button=rb;CHECK(save_settings(file,loaded));
  const std::string exe=fs::absolute(argv[0]).string(),path=file.string();const char* args[]{exe.c_str(),"--reload",path.c_str(),nullptr};auto* child=SDL_CreateProcess(args,true);CHECK(child);if(child){int rc=-1;CHECK(SDL_WaitProcess(child,true,&rc));CHECK_EQ(rc,0);SDL_DestroyProcess(child);}
  menu.shutdown();SDL_ReleaseWindowFromGPUDevice(gpu,w);SDL_DestroyWindow(w);SDL_DestroyGPUDevice(gpu);for(auto*p:pads){auto id=SDL_GetGamepadID(p);SDL_CloseGamepad(p);SDL_DetachVirtualJoystick(id);}SDL_Quit();fs::remove_all(folder);
- std::cout<<"127: "<<pulses<<" P1/P2 voice pulse families; menu consumption, free RB, Hold/Toggle, OR, physical switch, capture/context, invalid trigger load/save/new-process checked.\n";
+ std::cout<<"128: "<<pulses<<" P1/P2 voice pulse families; menu consumption, free RB, Hold/Toggle, OR, physical switch, capture/context, invalid trigger load/save/new-process checked.\n";
  return test::failures()?1:0;
 }
