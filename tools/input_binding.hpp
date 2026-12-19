@@ -4,9 +4,15 @@
 #include <chrono>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include "ui/menu.hpp"
 #include <span>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace tools {
 
@@ -263,15 +269,61 @@ inline std::optional<Settings> binding_change(Settings& s, Binding target, int c
     return candidate;
 }
 
-// Commit a complete binding edit without truncating the previous settings.
+inline std::optional<std::string> read_binding_file(std::FILE* file) {
+    if (std::fseek(file, 0, SEEK_SET) != 0) return std::nullopt;
+    std::array<char, 4096> buffer{};
+    std::string text;
+    while (const auto count = std::fread(buffer.data(), 1, buffer.size(), file))
+        text.append(buffer.data(), count);
+    if (std::ferror(file)) return std::nullopt;
+    return text;
+}
+
+inline bool write_binding_file(std::FILE* file, std::string_view text) {
+    if (std::fseek(file, 0, SEEK_SET) != 0 ||
+        std::fwrite(text.data(), 1, text.size(), file) != text.size() ||
+        std::fflush(file) != 0) return false;
+#ifdef _WIN32
+    return _chsize_s(_fileno(file), text.size()) == 0;
+#else
+    return ::ftruncate(::fileno(file), static_cast<off_t>(text.size())) == 0;
+#endif
+}
+
+// The rename path remains the default. Only directory access restrictions
+// permit an in-place write to an existing file that the OS opened for editing.
 inline bool save_binding_edit(const std::filesystem::path& path, const Settings& next) {
     namespace fs = std::filesystem;
     std::error_code error;
     const auto destination = fs::weakly_canonical(path, error);
     if (error) return false;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> original(nullptr, &std::fclose);
+    if (fs::exists(destination, error)) {
+        if (!fs::is_regular_file(destination, error) || error) return false;
+#ifdef _WIN32
+        original.reset(_wfopen(destination.c_str(), L"r+b"));
+#else
+        original.reset(std::fopen(destination.c_str(), "r+b"));
+#endif
+        if (!original) return false;
+    }
+    if (error) return false;
+
     auto temporary = destination;
     temporary += ".bindings-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    if (!fs::create_directory(temporary, error)) return false;
+    if (!fs::create_directory(temporary, error)) {
+        if (!original || (error != std::errc::permission_denied &&
+            error != std::errc::operation_not_permitted && error != std::errc::read_only_file_system)) return false;
+        const auto previous = read_binding_file(original.get());
+        if (!previous) return false;
+        const auto replacement = settings_text(next);
+        if (write_binding_file(original.get(), replacement) &&
+            read_binding_file(original.get()) == replacement) return true;
+        std::clearerr(original.get());
+        write_binding_file(original.get(), *previous);
+        return false;
+    }
+    original.reset(); // Windows cannot replace an open destination.
     const auto staged = temporary / "settings.ini";
     bool complete = save_settings(staged, next);
     if (complete) {
