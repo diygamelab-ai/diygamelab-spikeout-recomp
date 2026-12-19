@@ -68,6 +68,30 @@ int main() {
     CHECK(!focus_before_menu.update(true, false, false, 1));
     CHECK(focus_before_menu.update(true, true, false, 1));
 
+    // A neutral/pairing gate is not a physical release. Closing the menu
+    // with Jump and PTT held must not release PTT's existing focus block.
+    CHECK(!focus_before_menu.update(false, std::nullopt, false, 1));
+    CHECK(!focus_before_menu.update(true, true, false, 1));
+    CHECK(!focus_before_menu.update(true, std::nullopt, false, 1, true));
+    CHECK(!focus_before_menu.update(true, std::nullopt, false, 1));
+    CHECK(!focus_before_menu.update(true, true, false, 1));
+    CHECK(!focus_before_menu.update(true, false, false, 1));
+    CHECK(focus_before_menu.update(true, true, false, 1));
+    CHECK(!focus_before_menu.update(true, true, false, 1, false, true)); // loss + gain in one event batch
+    CHECK(!focus_before_menu.update(true, true, false, 1));
+    CHECK(!focus_before_menu.update(true, false, false, 1));
+    CHECK(focus_before_menu.update(true, true, false, 1));
+
+    tools::VoiceShortcut unplugged;
+    CHECK(!unplugged.update(true, false, true, 1));
+    CHECK(!unplugged.update(true, true, true, 1));
+    CHECK(!unplugged.update(true, std::nullopt, true, 1, false, true));
+    CHECK(!unplugged.update(true, true, true, 1, false, true));
+    CHECK(!unplugged.update(true, false, true, 1));
+    CHECK(!unplugged.update(true, true, true, 1));
+    CHECK(unplugged.update(true, false, true, 1));
+    CHECK(!unplugged.update(true, std::nullopt, true, 1, false, true));
+
     tools::VoiceTransmission transmitter;
     tools::VoiceTransmission::Frame silence{};
     std::vector<tools::VoiceTransmission::Packet> sent;

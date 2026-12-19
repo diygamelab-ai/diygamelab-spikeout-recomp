@@ -134,6 +134,55 @@ inline bool binding_controller_current(const std::array<SDL_Gamepad*, 2>& pads, 
     return !id || (pads[player] && SDL_GetGamepadID(pads[player]) == id && SDL_GamepadConnected(pads[player]));
 }
 
+class ControllerMappingRevisions {
+public:
+    void observe(const SDL_Event& event) {
+        if (event.type == SDL_EVENT_GAMEPAD_REMAPPED) revisions_[event.gdevice.which] = ++next_;
+        else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) revisions_.erase(event.gdevice.which);
+    }
+
+    std::uint64_t for_device(SDL_JoystickID id) const {
+        const auto it = revisions_.find(id);
+        return it == revisions_.end() ? 0 : it->second;
+    }
+
+private:
+    std::map<SDL_JoystickID, std::uint64_t> revisions_;
+    std::uint64_t next_ = 0;
+};
+
+struct ControllerBindingReview {
+    SDL_JoystickID id;
+    std::uint64_t revision;
+    std::optional<std::string> mapping;
+
+    ControllerBindingReview(SDL_Gamepad* pad, std::uint64_t generation)
+        : id(pad ? SDL_GetGamepadID(pad) : 0), revision(generation), mapping(current_mapping(pad)) {}
+
+    bool current(const std::array<SDL_Gamepad*, 2>& pads, std::size_t player, std::uint64_t generation) const {
+        return !id || (mapping && binding_controller_current(pads, player, id) && generation == revision &&
+                       mapping == current_mapping(pads[player]));
+    }
+
+private:
+    static std::optional<std::string> current_mapping(SDL_Gamepad* pad) {
+        if (char* raw = pad ? SDL_GetGamepadMapping(pad) : nullptr) {
+            std::string result(raw);
+            SDL_free(raw);
+            return result;
+        }
+        return std::nullopt;
+    }
+};
+
+inline std::optional<bool> voice_binding_sample(bool key_assigned, bool key_down, bool pad_connected,
+                                                std::optional<bool> pad_down) {
+    if (key_down) return true;
+    if (pad_connected) return pad_down;
+    if (key_assigned) return false;
+    return std::nullopt;
+}
+
 inline std::vector<int> binding_codes(const Settings& s, const std::vector<Binding>& slots) {
     std::vector<int> codes;
     codes.reserve(slots.size());
@@ -251,6 +300,14 @@ inline bool binding_just_pressed(bool held, bool& previously_held) {
 // commands are down, and a held input without a known edge has no SDL rank.
 class BotPressOrder {
 public:
+    void player_pad(SDL_JoystickID id) {
+        if (pad_selected_ && pad_ == id) return;
+        if (pad_selected_) pad_since_ = next_;
+        pad_ = id;
+        pad_selected_ = true;
+        previously_pad_held_.fill(false);
+    }
+
     void observe(const SDL_Event& e, int axis_threshold) {
         switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
@@ -271,6 +328,10 @@ public:
         case SDL_EVENT_GAMEPAD_REMOVED:
         case SDL_EVENT_GAMEPAD_REMAPPED:
             clear_device(e.gdevice.which);
+            if (e.gdevice.which == pad_) {
+                pad_since_ = next_;
+                previously_pad_held_.fill(false);
+            }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             clear_device(0);
@@ -284,13 +345,20 @@ public:
     void dispatch(const Settings& s, SDL_JoystickID pad, bool enabled, Held held, Dispatch fire) {
         std::array<std::pair<std::uint64_t, std::size_t>, kBotBindingNames.size()> pending{};
         auto end = pending.begin();
-        for (std::size_t i = 0; i < previously_held_.size(); ++i) {
+        player_pad(pad);
+        for (std::size_t i = 0; i < previously_key_held_.size(); ++i) {
             const bool key_down = enabled && held(Binding{BindingKind::bot, false, 0, i});
-            const bool pad_down = enabled && held(Binding{BindingKind::bot, true, 0, i});
-            if (binding_just_pressed(key_down || pad_down, previously_held_[i])) {
+            const auto pad_rank = rank(pad, s.bot_buttons[i]);
+            const bool pad_down = enabled && pad &&
+                (!pad_since_ || (pad_rank != unknown && pad_rank >= *pad_since_)) &&
+                held(Binding{BindingKind::bot, true, 0, i});
+            const bool already_held = (key_down && previously_key_held_[i]) ||
+                                      (pad_down && previously_pad_held_[i]);
+            previously_key_held_[i] = key_down;
+            previously_pad_held_[i] = pad_down;
+            if ((key_down || pad_down) && !already_held) {
                 const auto key_rank = key_down ? rank(0, s.bot_keys[i]) : unknown;
-                const auto pad_rank = pad_down ? rank(pad, s.bot_buttons[i]) : unknown;
-                *end++ = {std::min(key_rank, pad_rank), i};
+                *end++ = {std::min(key_rank, pad_down ? pad_rank : unknown), i};
             }
         }
         std::stable_sort(pending.begin(), end, [](auto a, auto b) { return a.first < b.first; });
@@ -300,7 +368,10 @@ public:
 private:
     static constexpr auto unknown = std::numeric_limits<std::uint64_t>::max();
     std::map<std::pair<SDL_JoystickID, int>, std::uint64_t> presses_;
-    std::array<bool, kBotBindingNames.size()> previously_held_{};
+    std::array<bool, kBotBindingNames.size()> previously_key_held_{}, previously_pad_held_{};
+    std::optional<std::uint64_t> pad_since_;
+    SDL_JoystickID pad_ = 0;
+    bool pad_selected_ = false;
     std::uint64_t next_ = 0;
 
     void record(SDL_JoystickID id, int code, bool down) {

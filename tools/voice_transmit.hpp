@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <utility>
 #include <deque>
+#include <optional>
 #include <vector>
 
 namespace tools {
@@ -14,30 +15,29 @@ namespace tools {
 // Input edges, never key-repeat events. An unsafe context requires a fresh press.
 class VoiceShortcut {
 public:
-    bool update(bool allowed, bool pressed, bool toggle, uint64_t room, bool menu_open = false) {
-        const bool same_context = allowed && allowed_ && room == room_ && toggle == toggle_;
-        if (menu_open) resume_from_menu_ = same_context && (!menu_open_ || resume_from_menu_);
-        const bool resuming = !menu_open && menu_open_ && resume_from_menu_ && same_context;
-        if (!same_context || menu_open || menu_open_) {
-            active_ = false;
-            down_ = false;
-            // Menu samples are muted, not physical releases. Keep an existing
-            // focus/session block until gameplay sees the input released.
-            if (!menu_open) blocked_ = pressed && (!resuming || blocked_);
-        }
+    bool update(bool allowed, std::optional<bool> pressed, bool toggle, uint64_t room,
+                bool menu_open = false, bool interrupted = false) {
+        if (!allowed || !allowed_ || interrupted || room != room_ || toggle != toggle_)
+            blocked_ = true;
+        if (blocked_ || menu_open || !pressed) active_ = down_ = false;
+
         room_ = room;
         toggle_ = toggle;
         allowed_ = allowed;
-        menu_open_ = menu_open;
-        if (!allowed || menu_open) return false;
-        if (blocked_) { if (!pressed) blocked_ = false; return false; }
-        if (toggle) { if (down_ && !pressed) active_ = !active_; }
-        else active_ = pressed;
-        down_ = pressed;
+        if (!allowed || menu_open || interrupted || !pressed) return false;
+
+        // Only a sampled physical release can re-arm an interrupted shortcut.
+        if (blocked_) {
+            if (!*pressed) blocked_ = false;
+            return false;
+        }
+        if (toggle) { if (down_ && !*pressed) active_ = !active_; }
+        else active_ = *pressed;
+        down_ = *pressed;
         return active_;
     }
 private:
-    bool allowed_ = false, menu_open_ = false, resume_from_menu_ = false;
+    bool allowed_ = false;
     bool active_ = false, down_ = false, blocked_ = false, toggle_ = false;
     uint64_t room_ = 0;
 };

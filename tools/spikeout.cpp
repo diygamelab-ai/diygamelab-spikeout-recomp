@@ -129,6 +129,7 @@
 #include "speed_report.hpp"
 #include "settings.hpp"
 #include "live_stream.hpp"
+#include <tuple>
 #include <future>
 #include "controller_pairing.hpp"
 #if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
@@ -4587,6 +4588,7 @@ int main(int argc, char** argv) {
         SDL_free(ids);
     }
     std::array<SDL_JoystickID, 2> selected_pad_ids{};
+    tools::ControllerMappingRevisions controller_mappings;
     const auto player_pads = [&] {
         if (instance_id) return std::array<SDL_Gamepad*, 2>{pairing.active(), nullptr};
         return tools::assign_player_pads(gamepads, settings.pads, selected_pad_ids);
@@ -6306,8 +6308,10 @@ int main(int argc, char** argv) {
         }
         const auto reviewed = tools::binding_codes(settings, displaced);
         const auto source = pad ? settings.pad_buttons[player] : settings.keys[player];
-        tools::confirm_binding_change(menu, prompt, [&, make_candidate, apply, pad, player, reset, id, displaced, reviewed, source] {
-            if (id && !tools::binding_controller_current(player_pads(), player, id)) {
+        const tools::ControllerBindingReview controller(id ? SDL_GetGamepadFromID(id) : nullptr,
+            controller_mappings.for_device(id));
+        tools::confirm_binding_change(menu, prompt, [&, make_candidate, apply, pad, player, reset, id, displaced, reviewed, source, controller] {
+            if (id && (controller.id != id || !controller.current(player_pads(), player, controller_mappings.for_device(id)))) {
                 shared.say("CONTROLLER CHANGED. TRY AGAIN");
                 return;
             }
@@ -6347,8 +6351,10 @@ int main(int argc, char** argv) {
         }
         const auto old_code = tools::binding_value(settings, target);
         const auto reviewed = tools::binding_codes(settings, displaced);
-        const auto confirm = [&, target, code, id, owners, displaced, apply, old_code, reviewed] {
-            if (id && !tools::binding_controller_current(player_pads(), target.player, id)) {
+        const tools::ControllerBindingReview controller(id ? SDL_GetGamepadFromID(id) : nullptr,
+            controller_mappings.for_device(id));
+        const auto confirm = [&, target, code, id, owners, displaced, apply, old_code, reviewed, controller] {
+            if (id && (controller.id != id || !controller.current(player_pads(), target.player, controller_mappings.for_device(id)))) {
                 shared.say("CONTROLLER CHANGED. TRY AGAIN");
                 return;
             }
@@ -9267,10 +9273,20 @@ int main(int argc, char** argv) {
         lap("tests");
 #if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
         static tools::BotPressOrder bot_press_order;
+        const auto observe_bot_controller = [&] {
+            auto* pad = player_pads()[0];
+            bot_press_order.player_pad(pad ? SDL_GetGamepadID(pad) : 0);
+        };
 #endif
+        bool voice_focus_lost = false;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == SDL_GetWindowID(window))
+                voice_focus_lost = true;
+            controller_mappings.observe(e);
 #if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+                e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) observe_bot_controller();
             bot_press_order.observe(e, kAxisPressed);
 #endif
 #ifdef SPIKEOUT_GPU
@@ -9305,6 +9321,10 @@ int main(int argc, char** argv) {
                         break;
                     }
             }
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED)
+                observe_bot_controller();
+#endif
             if (instance_id) {
                 const SDL_JoystickID id = tools::controller_input_id(e);
                 if (id && pairing_pending()) {
@@ -9730,10 +9750,27 @@ int main(int argc, char** argv) {
         static tools::VoiceShortcut voice_shortcut;
         const bool voice_allowed = shortcuts_available && !mute && SDL_GetKeyboardFocus() == window && room_voice && settings.voice_chat &&
             !voice_account.access_token().empty();
-        const bool shortcut_down = voice_allowed && !diy_menu_open && (shortcut_held({tools::BindingKind::voice, false}) ||
-            shortcut_held({tools::BindingKind::voice, true, static_cast<std::size_t>(settings.voice_pad_player)}));
-        const bool talk = voice_shortcut.update(voice_allowed, shortcut_down, settings.voice_toggle,
-            voice_session ? voice_session->session_id() : 0, diy_menu_open);
+        const auto voice_pad_player = static_cast<std::size_t>(settings.voice_pad_player);
+        const tools::Binding voice_key{tools::BindingKind::voice, false};
+        const tools::Binding voice_pad{tools::BindingKind::voice, true, voice_pad_player};
+        const bool voice_key_assigned = tools::allowed_binding(settings, voice_key, settings.voice_key) &&
+            tools::diy_binding_problem(settings, voice_key, settings.voice_key).empty();
+        auto* voice_controller = shortcut_pads[voice_pad_player];
+        const bool voice_pad_connected = voice_controller && SDL_GamepadConnected(voice_controller) &&
+            tools::allowed_binding(settings, voice_pad, settings.voice_button) &&
+            tools::diy_binding_problem(settings, voice_pad, settings.voice_button).empty();
+        const auto voice_id = voice_pad_connected ? SDL_GetGamepadID(voice_controller) : 0;
+        const auto voice_source = std::tuple{voice_key_assigned ? settings.voice_key : 0, voice_id,
+            voice_pad_connected ? settings.voice_button : 0, controller_mappings.for_device(voice_id)};
+        static auto last_voice_source = voice_source;
+        const bool voice_interrupted = voice_focus_lost || voice_source != last_voice_source;
+        last_voice_source = voice_source;
+        const auto voice_sample = tools::voice_binding_sample(voice_key_assigned,
+            voice_key_assigned && shortcut_keys[settings.voice_key], voice_pad_connected,
+            voice_pad_connected && !pad_waiting_for_neutral ?
+                std::optional{pad_input_held(voice_controller, settings.voice_button)} : std::nullopt);
+        const bool talk = voice_shortcut.update(voice_allowed, voice_sample, settings.voice_toggle,
+            voice_session ? voice_session->session_id() : 0, diy_menu_open, voice_interrupted);
 #ifdef SPIKEOUT_GPU
         const bool testing_voice = menu_open && menu.top_name() == "Microphone test";
         const auto status = tools::update_microphone_test(voice_test_mic, testing_voice, mute, now);

@@ -309,6 +309,82 @@ int main(int argc, char** argv) {
         await_orders();
         CHECK(bots.banner().find("BOT P2 Hold here") != std::string::npos);
         CHECK(bots.bots()[1].order == tools::spikebot::Order::free);
+        // The replacement may already have been used while it was P2.
+        // Use the same SDL event batch to exercise the handoff, rejected
+        // confirmation, focus loss, menu return and actual Bot dispatch.
+        tools::ControllerMappingRevisions revisions;
+        const tools::ControllerBindingReview old_review(pads[0], revisions.for_device(id));
+        const auto read_order = [&] {
+            for (SDL_Event e; SDL_PollEvent(&e);) {
+                revisions.observe(e);
+                order.observe(e, kAxisPressed);
+            }
+        };
+        const auto held_on_replacement = [&](tools::Binding slot) {
+            return slot.controller && pad_input_held(pads[1], tools::binding_value(s, slot));
+        };
+        tools::VoiceShortcut voice;
+        CHECK(!voice.update(true, false, false, 1));
+        CHECK(voice.update(true, true, false, 1));
+        push(1, rb); // Not yet P1, and this press must never become a command.
+        read_order();
+        order.player_pad(preferred);
+        CHECK(!old_review.current(after_return, 0, revisions.for_device(id)));
+        CHECK(!voice.update(true, std::nullopt, false, 1, true, true));
+        order.dispatch(s, preferred, false, held_on_replacement, fire);
+        CHECK_EQ(dispatched.size(), 2u);
+        order.dispatch(s, preferred, true, held_on_replacement, fire);
+        CHECK_EQ(dispatched.size(), 2u);
+        CHECK(!voice.update(true, tools::voice_binding_sample(true, false, true, std::nullopt), false, 1));
+        CHECK(!voice.update(true, tools::voice_binding_sample(true, false, true, true), false, 1));
+
+        auto* replacement_joystick = SDL_GetGamepadJoystick(pads[1]);
+        SDL_SetJoystickVirtualButton(replacement_joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, false);
+        SDL_UpdateJoysticks();
+        push(1, all_button);
+        push(1, rb);
+        read_order(); // No unheld command sample between old and new controller.
+        CHECK(pad_input_held(pads[0], rb)); // The original controller never released its command.
+        order.dispatch(s, preferred, true, held_on_replacement, fire);
+        CHECK((dispatched == std::vector<std::size_t>{8, 2, 8, 2}));
+        order.dispatch(s, preferred, true, held_on_replacement, fire);
+        CHECK_EQ(dispatched.size(), 4u);
+        CHECK(!voice.update(true, tools::voice_binding_sample(true, false, true, false), false, 1));
+        CHECK(voice.update(true, tools::voice_binding_sample(true, false, true, true), false, 1));
+        await_orders();
+        CHECK(bots.banner().find("BOT P2 Fight freely") != std::string::npos);
+        CHECK(bots.banner().find("BOT P3 Fight freely") != std::string::npos);
+
+        tools::BotPressOrder both_bindings;
+        s.bot_keys[2] = SDL_SCANCODE_Q;
+        const auto keyboard_held = [](tools::Binding slot) { return !slot.controller && slot.index == 2; };
+        std::vector<std::size_t> shared_edges;
+        const auto mark_edge = [&](std::size_t i) { shared_edges.push_back(i); };
+        both_bindings.dispatch(s, id, true, keyboard_held, mark_edge);
+        both_bindings.player_pad(preferred);
+        SDL_Event fresh{};
+        fresh.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        fresh.gbutton.which = preferred;
+        fresh.gbutton.button = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+        both_bindings.observe(fresh, kAxisPressed);
+        both_bindings.dispatch(s, preferred, true, [&](tools::Binding slot) {
+            return keyboard_held(slot) || (slot.controller && slot.index == 2);
+        }, mark_edge);
+        CHECK(shared_edges == std::vector<std::size_t>{2});
+
+        tools::BotPressOrder first_pairing;
+        first_pairing.player_pad(0); // During pairing there is no active pad.
+        first_pairing.observe(fresh, kAxisPressed);
+        first_pairing.player_pad(preferred);
+        const auto same_button = [](tools::Binding slot) { return slot.controller && slot.index == 2; };
+        first_pairing.dispatch(s, preferred, true, same_button, mark_edge);
+        CHECK_EQ(shared_edges.size(), 1u); // A button pressed before assignment cannot issue a command.
+        fresh.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        first_pairing.observe(fresh, kAxisPressed);
+        fresh.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        first_pairing.observe(fresh, kAxisPressed);
+        first_pairing.dispatch(s, preferred, true, same_button, mark_edge);
+        CHECK_EQ(shared_edges.size(), 2u);
         bots.shutdown();
     }
     for (auto* pad : pads) {

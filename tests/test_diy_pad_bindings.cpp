@@ -198,6 +198,62 @@ int main() {
             send_key(SDL_SCANCODE_DOWN);
             send_key(SDL_SCANCODE_RETURN);
             CHECK_EQ(binding_value(s, fight_pad), rb);
+            const int circle = pad_button(SDL_GAMEPAD_BUTTON_EAST);
+            const Binding jump{BindingKind::action, true, 0, static_cast<std::size_t>(Action::Jump)};
+            const Binding ptt{BindingKind::voice, true, 0};
+            write_binding(s, jump, circle);
+            write_binding(s, ptt, rb);
+            ControllerMappingRevisions revisions;
+            const auto confirm_ptt = [&] {
+                const ControllerBindingReview review(preferred, revisions.for_device(preferred_id));
+                const auto owners = binding_owners(s, ptt, circle);
+                confirm_binding(menu, "B", ptt, owners, [&, review, owners] {
+                    if (review.current(assign_player_pads(connected, {}, selected), 0, revisions.for_device(preferred_id)))
+                        if (const auto next = binding_change(s, ptt, circle, owners)) s = *next;
+                });
+            };
+            const auto check_unchanged = [&] {
+                CHECK_EQ(binding_value(s, jump), circle);
+                CHECK_EQ(binding_value(s, ptt), rb);
+            };
+            confirm_ptt();
+            check_unchanged();
+            send_key(SDL_SCANCODE_RETURN); // Cancel
+            check_unchanged();
+            char* raw = SDL_GetGamepadMapping(preferred);
+            CHECK(raw);
+            if (raw) {
+                const std::string original(raw);
+                SDL_free(raw);
+                auto mapping = original;
+                const auto first = mapping.find(",a:b0,"), second = mapping.find(",b:b1,");
+                CHECK(first != mapping.npos && second != mapping.npos);
+                if (first != mapping.npos && second != mapping.npos) {
+                    mapping[first + 4] = '1';
+                    mapping[second + 4] = '0';
+                    confirm_ptt();
+                    CHECK(SDL_SetGamepadMapping(preferred_id, mapping.c_str()));
+                    // Compare the live mapping even if SDL's notification hasn't been handled yet.
+                    send_key(SDL_SCANCODE_DOWN);
+                    send_key(SDL_SCANCODE_RETURN);
+                    check_unchanged();
+                    CHECK(SDL_SetGamepadMapping(preferred_id, original.c_str()));
+                    for (SDL_Event e; SDL_PollEvent(&e);) revisions.observe(e);
+                    confirm_ptt();
+                    CHECK(SDL_SetGamepadMapping(preferred_id, mapping.c_str()));
+                    CHECK(SDL_SetGamepadMapping(preferred_id, original.c_str()));
+                    for (SDL_Event e; SDL_PollEvent(&e);) revisions.observe(e);
+                    send_key(SDL_SCANCODE_DOWN);
+                    send_key(SDL_SCANCODE_RETURN);
+                    check_unchanged(); // Same final mapping, different revision.
+                }
+            }
+            confirm_ptt();
+            check_unchanged();
+            send_key(SDL_SCANCODE_DOWN);
+            send_key(SDL_SCANCODE_RETURN);
+            CHECK_EQ(binding_value(s, jump), 0);
+            CHECK_EQ(binding_value(s, ptt), circle);
             SDL_CloseGamepad(preferred);
         }
         if (preferred_id) SDL_DetachVirtualJoystick(preferred_id);
