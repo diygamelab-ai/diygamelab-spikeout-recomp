@@ -93,6 +93,78 @@ int main() {
     CHECK_EQ(binding_value(s, key_bot), SDL_SCANCODE_Q);
     CHECK(!binding_change(s, key_bot, SDL_SCANCODE_ESCAPE, {}));
 
+    // Original defaults regain the direction, but only the confirmed DIY
+    // controller binding is lost. Another controller and keyboard stay intact.
+    s = Settings::defaults();
+    binding_value(s, move) = 0;
+    const Binding fight_pad{BindingKind::bot, true, 0, 2};
+    const Binding voice_p2{BindingKind::voice, true, 1};
+    const int rb = pad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    write_binding(s, fight_pad, up);
+    write_binding(s, key_bot, SDL_SCANCODE_Q);
+    write_binding(s, voice_p2, up);
+    auto reset = original_binding_defaults(s, true, 0);
+    const auto displaced = displaced_diy_bindings(s, reset, true, 0, true);
+    CHECK(displaced == std::vector<Binding>{fight_pad});
+    CHECK_EQ(binding_value(s, move), 0);
+    CHECK_EQ(binding_value(reset, move), up);
+    CHECK_EQ(binding_value(reset, fight_pad), up);
+    const auto confirm_reset = [&] {
+        confirm_binding_change(menu, "Restoring defaults will clear: " + binding_labels(menu, displaced), [&] {
+            for (const auto slot : displaced) write_binding(reset, slot, 0);
+            s = reset;
+        });
+    };
+    confirm_reset();
+    send_key(SDL_SCANCODE_RETURN);
+    CHECK_EQ(binding_value(s, move), 0);
+    CHECK_EQ(binding_value(s, fight_pad), up);
+    confirm_reset();
+    send_key(SDL_SCANCODE_DOWN);
+    send_key(SDL_SCANCODE_RETURN);
+    CHECK_EQ(binding_value(s, move), up);
+    CHECK_EQ(binding_value(s, fight_pad), 0);
+    CHECK_EQ(binding_value(s, key_bot), SDL_SCANCODE_Q);
+    CHECK_EQ(binding_value(s, voice_p2), up);
+    CHECK_EQ(binding_value(s, other_player), up);
+
+    const Binding beat{BindingKind::action, true, 0, static_cast<std::size_t>(Action::Beat)};
+    const Binding voice_p1{BindingKind::voice, true, 0};
+    const int stick_up = pad_axis(SDL_GAMEPAD_AXIS_LEFTY, false);
+    const int stick_left = pad_axis(SDL_GAMEPAD_AXIS_LEFTX, false);
+    CHECK(automatic_left_stick(s, 0));
+    for (const auto slot : {thank, fight_pad, voice_p1})
+        CHECK(!binding_change(s, slot, stick_up, {}));
+    CHECK(binding_change(s, beat, stick_left, {}));
+    write_binding(s, beat, stick_left);
+    CHECK(!automatic_left_stick(s, 0));
+    for (const auto slot : {thank, fight_pad, voice_p1})
+        CHECK(binding_change(s, slot, stick_up, {}));
+    write_binding(s, thank, stick_up);
+    write_binding(s, fight_pad, pad_axis(SDL_GAMEPAD_AXIS_LEFTY, true));
+    auto cleared = s;
+    write_binding(cleared, beat, rb);
+    CHECK((displaced_diy_bindings(s, cleared, true, 0, false) == std::vector<Binding>{thank, fight_pad}));
+    CHECK(displaced_diy_bindings(s, cleared, true, 1, false).empty());
+    CHECK_EQ(binding_value(s, thank), stick_up);
+    for (const auto slot : {key_bot, Binding{BindingKind::voice, false},
+                           Binding{BindingKind::action, false, 0, thank.index}}) {
+        CHECK(!binding_change(s, slot, SDL_SCANCODE_TAB, {}));
+        CHECK(!fixed_diy_input(s, slot, SDL_SCANCODE_TAB).empty());
+    }
+    const Binding jump_key{BindingKind::action, false, 0, static_cast<std::size_t>(Action::Jump)};
+    CHECK(binding_change(s, jump_key, SDL_SCANCODE_TAB, {}));
+    reset = original_binding_defaults(s, true, 0);
+    const auto stick_displaced = displaced_diy_bindings(s, reset, true, 0, true);
+    CHECK((stick_displaced == std::vector<Binding>{thank, fight_pad}));
+    for (const auto slot : stick_displaced) write_binding(reset, slot, 0);
+    s = reset;
+    CHECK(automatic_left_stick(s, 0));
+    CHECK_EQ(binding_value(s, thank), 0);
+    CHECK_EQ(binding_value(s, fight_pad), 0);
+    CHECK_EQ(binding_value(s, key_bot), SDL_SCANCODE_Q);
+    CHECK_EQ(binding_value(s, voice_p2), up);
+
     const auto folder = std::filesystem::temp_directory_path() /
         ("spikeout-bindings-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(folder);

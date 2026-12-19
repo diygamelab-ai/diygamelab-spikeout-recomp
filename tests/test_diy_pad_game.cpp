@@ -110,6 +110,22 @@ int main(int argc, char** argv) {
             CHECK(!tools::pad_shortcut_available(s, pads, SDL_GetGamepadID(pads[player]), rb));
         }
     }
+    // Legacy DIY left-stick values must not also fire while the original
+    // implicit stick drives movement. Explicit ordinary stick input frees it.
+    release();
+    s = tools::Settings::defaults();
+    const auto thank = static_cast<std::size_t>(tools::Action::ThankYou);
+    const int stick_up = tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTY, false);
+    s.pad_buttons[0][thank] = stick_up;
+    push(0, stick_up);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK_EQ(shared.screens[0].input().appeals, 0);
+    CHECK((shared.screens[0].input().controls & (1u << kActionBits[static_cast<std::size_t>(tools::Action::Up)].bit)) == 0);
+    s.pad_buttons[0][static_cast<std::size_t>(tools::Action::Beat)] = tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTX, true);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK_EQ(shared.screens[0].input().appeals, 1u);
+    CHECK((shared.screens[0].input().controls & (1u << kActionBits[static_cast<std::size_t>(tools::Action::Up)].bit)) != 0);
+    release();
     // Load actual file text through the production loader before driving actual cabinet inputs.
     const auto load_folder=std::filesystem::temp_directory_path() /
         ("diy126-game-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -140,6 +156,16 @@ int main(int argc, char** argv) {
     push(0, rb);
     CHECK(tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
     CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    // A Bot command sees the held state on returning, only once. A press
+    // released before returning has no edge left to dispatch.
+    CHECK(!tools::binding_just_pressed(false, previous)); // menu open
+    CHECK(tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    CHECK(!tools::binding_just_pressed(false, previous)); // menu open again
+    release();
+    CHECK(!tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
+    push(0, rb);
+    CHECK(tools::binding_just_pressed(pad_input_held(pads[0], rb), previous));
     char* raw_mapping = SDL_GetGamepadMapping(pads[0]);
     CHECK(raw_mapping);
     if (raw_mapping) {

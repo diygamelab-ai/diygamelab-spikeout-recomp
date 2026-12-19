@@ -29,6 +29,34 @@ int main() {
     CHECK(!shortcut.update(true, false, false, 2));
     CHECK(shortcut.update(true, true, false, 2));
 
+    // Menu is the same gameplay boundary as other buttons. Only a held input
+    // that is still present on return is read, and the room may not send in menu.
+    tools::VoiceShortcut menu_shortcut;
+    CHECK(!menu_shortcut.update(true, false, false, 1));
+    CHECK(!menu_shortcut.update(true, true, false, 1, true));
+    CHECK(menu_shortcut.update(true, true, false, 1));
+    CHECK(!menu_shortcut.update(true, true, false, 1, true));
+    CHECK(!menu_shortcut.update(true, false, false, 1, true));
+    CHECK(!menu_shortcut.update(true, false, false, 1));
+
+    CHECK(!menu_shortcut.update(true, false, true, 1));
+    CHECK(!menu_shortcut.update(true, true, true, 1, true));
+    CHECK(!menu_shortcut.update(true, true, true, 1));
+    CHECK(menu_shortcut.update(true, false, true, 1));
+    CHECK(!menu_shortcut.update(true, true, true, 1, true));
+    CHECK(!menu_shortcut.update(true, false, true, 1, true));
+    CHECK(!menu_shortcut.update(true, false, true, 1));
+    CHECK(!menu_shortcut.update(true, true, false, 1, true));
+    CHECK(!menu_shortcut.update(true, true, false, 2)); // room change still needs release
+    CHECK(!menu_shortcut.update(true, false, false, 2));
+    CHECK(menu_shortcut.update(true, true, false, 2));
+    CHECK(!menu_shortcut.update(true, true, false, 2, true));
+    CHECK(!menu_shortcut.update(false, false, false, 2, true)); // focus or voice access lost
+    CHECK(!menu_shortcut.update(true, false, false, 2, true));
+    CHECK(!menu_shortcut.update(true, true, false, 2));
+    CHECK(!menu_shortcut.update(true, false, false, 2));
+    CHECK(menu_shortcut.update(true, true, false, 2));
+
     tools::VoiceTransmission transmitter;
     tools::VoiceTransmission::Frame silence{};
     std::vector<tools::VoiceTransmission::Packet> sent;

@@ -76,26 +76,90 @@ inline void write_binding(Settings& s, Binding slot, int code) {
         s.invalid_bot_buttons[slot.index] = false;
 }
 
+inline constexpr auto kFirstDiyAction = static_cast<std::size_t>(Action::Sword);
+
+inline bool diy_binding(Binding slot) {
+    return slot.kind == BindingKind::voice || slot.kind == BindingKind::bot ||
+        (slot.kind == BindingKind::action && slot.index >= kFirstDiyAction);
+}
+
+inline bool left_stick_input(int code) {
+    return code >= kPadAxis && (code - kPadAxis) / 2 <= SDL_GAMEPAD_AXIS_LEFTY;
+}
+
+inline bool automatic_left_stick(const Settings& s, std::size_t player) {
+    // Match pad_actions: explicit bindings before the appeal slots take over the stick.
+    const auto& actions = s.pad_buttons[player];
+    return std::none_of(actions.begin(), actions.begin() + kFirstAppeal, left_stick_input);
+}
+
+inline std::string_view fixed_diy_input(const Settings& s, Binding slot, int code) {
+    if (!diy_binding(slot)) return {};
+    if (!slot.controller && code == SDL_SCANCODE_TAB) return "Tab is used by the game to run fast.";
+    if (slot.controller && left_stick_input(code) && automatic_left_stick(s, slot.player))
+        return "The left stick is used for movement.";
+    return {};
+}
+
 inline bool allowed_binding(const Settings& s, Binding target, int code) {
+    if (!fixed_diy_input(s, target, code).empty()) return false;
     if (target.controller) {
         if (!code || !valid_diy_pad_input(code) || code == pad_button(SDL_GAMEPAD_BUTTON_GUIDE) ||
             code == pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD)) return false;
         if (target.kind == BindingKind::menu) return menu_button_allowed(s, code);
         if (target.kind == BindingKind::hotkey) return hotkey_pad_allowed(s, target.index, code);
-        if (target.kind == BindingKind::voice || target.kind == BindingKind::bot) {
-            // The left stick still drives the original movement when no action
-            // claims a left-stick axis. It is not a transferable saved binding.
-            if (code >= kPadAxis && (code - kPadAxis) / 2 <= SDL_GAMEPAD_AXIS_LEFTY) {
-                const auto& actions = s.pad_buttons[target.player];
-                return std::any_of(actions.begin(), actions.begin() + kFirstAppeal, [](int button) {
-                    return button >= kPadAxis && (button - kPadAxis) / 2 <= SDL_GAMEPAD_AXIS_LEFTY;
-                });
-            }
-        }
         return true;
     }
     if (code <= 0 || code >= SDL_SCANCODE_COUNT || reserved_key(code)) return false;
     return target.kind != BindingKind::hotkey || hotkey_key_allowed(s, target.index, code);
+}
+
+// Restoring original bindings or returning the stick to automatic movement can
+// take inputs back from DIY. List those assignments before applying anything.
+inline std::vector<Binding> displaced_diy_bindings(const Settings& before, Settings& next,
+                                                   bool pad, std::size_t player, bool reset) {
+    std::vector<Binding> displaced;
+    const auto check = [&](Binding slot) {
+        const int code = binding_value(next, slot);
+        if (!code) return;
+        const bool stick_reclaimed = pad && left_stick_input(code) &&
+            (reset || !automatic_left_stick(before, player)) && automatic_left_stick(next, player);
+        const auto owners = reset ? binding_owners(next, slot, code) : std::vector<Binding>{};
+        const bool restored_owner = std::ranges::any_of(owners, [&](Binding owner) {
+            return owner.kind == BindingKind::hotkey ||
+                (owner.kind == BindingKind::action && owner.player == player && !diy_binding(owner));
+        });
+        if (stick_reclaimed || restored_owner) displaced.push_back(slot);
+    };
+    for (std::size_t p = 0; p < next.keys.size(); ++p) {
+        if (pad && p != player) continue;
+        for (std::size_t a = kFirstDiyAction; a < kActions; ++a)
+            check({BindingKind::action, pad, p, a});
+    }
+    if (!pad || next.voice_pad_player == static_cast<int>(player))
+        check({BindingKind::voice, pad, pad ? player : 0});
+    if (!pad || player == 0)
+        for (std::size_t i = 0; i < kBotBindingNames.size(); ++i)
+            check({BindingKind::bot, pad, 0, i});
+    return displaced;
+}
+
+inline Settings original_binding_defaults(Settings next, bool pad, std::size_t player) {
+    const auto defaults = Settings::defaults();
+    if (pad) {
+        std::copy_n(defaults.pad_buttons[player].begin(), kFirstDiyAction, next.pad_buttons[player].begin());
+        next.pad_menu_button = 0;
+        next.hotkey_pads = {};
+    } else {
+        std::copy_n(defaults.keys[player].begin(), kFirstDiyAction, next.keys[player].begin());
+        next.hotkey_keys = {};
+        auto original = next;
+        for (auto& keys : original.keys) std::fill(keys.begin() + kFirstDiyAction, keys.end(), 0);
+        for (std::size_t h = 0; h < kHotkeys; ++h)
+            if (hotkey_key_allowed(original, h, kDefaultHotkeys[h]))
+                next.hotkey_keys[h] = original.hotkey_keys[h] = kDefaultHotkeys[h];
+    }
+    return next;
 }
 
 inline std::optional<Settings> binding_change(Settings& s, Binding target, int code,
@@ -109,24 +173,33 @@ inline std::optional<Settings> binding_change(Settings& s, Binding target, int c
     return candidate;
 }
 
+inline std::string binding_labels(ui::Menu& menu, const std::vector<Binding>& slots) {
+    std::string labels;
+    for (const auto slot : slots) {
+        if (!labels.empty()) labels += ", ";
+        labels += menu.translate(binding_label(slot));
+    }
+    return labels;
+}
+
 // The default choice leaves the existing settings intact.
 template<class Confirm>
-void confirm_binding(ui::Menu& menu, const std::string& input, Binding target,
-                     const std::vector<Binding>& owners, Confirm confirm) {
-    std::string labels;
-    for (const auto old : owners) {
-        if (!labels.empty()) labels += ", ";
-        labels += menu.translate(binding_label(old));
-    }
-    const std::string prompt = input + " " + menu.translate("is currently used by") + " " + labels +
-        ". " + menu.translate("Move it to") + " " + menu.translate(binding_label(target)) + "?";
-    ui::MenuPage page{"Replace binding?", prompt, {}};
+void confirm_binding_change(ui::Menu& menu, std::string prompt, Confirm confirm) {
+    ui::MenuPage page{"Replace binding?", std::move(prompt), {}};
     page.items.push_back({"Cancel", "", {}, {}, [&menu] { menu.pop(); }});
     page.items.push_back({"Replace binding", "", {}, {}, [&menu, confirm = std::move(confirm)] {
         confirm();
         menu.pop();
     }});
     menu.push(std::move(page));
+}
+
+template<class Confirm>
+void confirm_binding(ui::Menu& menu, const std::string& input, Binding target,
+                     const std::vector<Binding>& owners, Confirm confirm) {
+    confirm_binding_change(menu, input + " " + menu.translate("is currently used by") + " " +
+        binding_labels(menu, owners) + ". " + menu.translate("Move it to") + " " +
+        menu.translate(binding_label(target)) + "?", std::move(confirm));
 }
 
 inline bool binding_just_pressed(bool held, bool& previously_held) {
