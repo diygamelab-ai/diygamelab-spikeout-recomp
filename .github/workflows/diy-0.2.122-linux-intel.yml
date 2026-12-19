@@ -65,6 +65,7 @@ jobs:
       - name: Configure (LLVM built here when not in the cache)
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release --toolchain /usr/share/steamrt/cmake/gcc-14.cmake -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE
+          "-DCMAKE_EXE_LINKER_FLAGS=-static-libgcc -static-libstdc++"
           -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
           -DSPIKEOUT_TEST_COURSE=ON -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
           -DSPIKEOUT_LLVM_JOBS=3
