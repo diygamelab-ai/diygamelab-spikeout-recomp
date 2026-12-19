@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
         CHECK_EQ(input.controls2 & m3::games::kSwordControl, 0);
         CHECK_EQ(input.controls & 0x0b, 0); // Beat, Charge, Jump.
     }
-    // Existing overlapping shortcuts must yield to the actual gameplay input, including after reloading old values.
+    // Legacy overlap blocks DIY, while the original Menu and hotkey keep their button.
     for (std::size_t player = 0; player < 2; ++player) {
         for (int overlap = 0; overlap < 4; ++overlap) {
             release(); s = tools::Settings{};
@@ -106,8 +106,10 @@ int main(int argc, char** argv) {
             if (overlap == 2) { s.voice_button = rb; s.voice_pad_player = static_cast<int>(player); }
             if (overlap == 3 && player == 0) s.bot_buttons[0] = rb;
             push(player, rb); read_inputs(shared, 0, s, pads, false, false);
-            CHECK_EQ(shared.screens[player].input().controls2 & m3::games::kSwordControl, 0);
-            CHECK(!tools::pad_shortcut_available(s, pads, SDL_GetGamepadID(pads[player]), rb));
+            const bool occupied = overlap != 3 || player == 0;
+            CHECK_EQ((shared.screens[player].input().controls2 & m3::games::kSwordControl) != 0, occupied);
+            const auto effective = tools::gameplay_buttons_with_diy(s, player);
+            CHECK_EQ(std::ranges::find(effective, rb) == effective.end(), occupied);
         }
     }
     // Legacy DIY left-stick values must not also fire while the original
@@ -148,6 +150,60 @@ int main(int argc, char** argv) {
                 else CHECK_EQ(input.appeals,valid?(1u<<(action-tools::kFirstAppeal)):0u);
                 release(); read_inputs(shared,0,s,pads,false,false);
             }
+    // The legacy overlap survives loading as text, but Jump alone reaches the cabinet.
+    s = tools::Settings::defaults();
+    const auto jump = static_cast<std::size_t>(tools::Action::Jump);
+    const int circle = tools::pad_button(SDL_GAMEPAD_BUTTON_EAST);
+    s.pad_buttons[0][thank] = circle;
+    CHECK(tools::save_settings(load_file, s));
+    s = tools::load_settings(load_file);
+    CHECK_EQ(s.pad_buttons[0][thank], circle);
+    push(0, circle);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK_EQ(shared.screens[0].input().appeals, 0);
+    CHECK((shared.screens[0].input().controls & (1u << kActionBits[jump].bit)) == 0);
+    release();
+
+    // With no original owner, two DIY bindings stay inactive until the player transfers the input.
+    s.pad_buttons[0][jump] = 0;
+    const tools::Binding thank_slot{tools::BindingKind::action, true, 0, thank};
+    const tools::Binding sorry_slot{tools::BindingKind::action, true, 0, static_cast<std::size_t>(tools::Action::Sorry)};
+    tools::write_binding(s, sorry_slot, circle);
+    push(0, circle);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK_EQ(shared.screens[0].input().appeals, 0);
+    const auto owners = tools::binding_owners(s, thank_slot, circle);
+    CHECK(owners == std::vector<tools::Binding>{sorry_slot});
+    const auto approved = tools::binding_change(s, thank_slot, circle, owners);
+    CHECK(approved);
+    if (approved) CHECK(tools::save_settings(load_file, *approved));
+    s = tools::load_settings(load_file);
+    CHECK_EQ(tools::binding_value(s, sorry_slot), 0);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK_EQ(shared.screens[0].input().appeals, 1);
+    release();
+
+    // A saved Sword or Lightning on the stick used to survive reset and prevent
+    // automatic movement. The confirmation now includes each such slot.
+    s = tools::Settings::defaults();
+    const tools::Binding sword_slot{tools::BindingKind::action, true, 0, static_cast<std::size_t>(tools::Action::Sword)};
+    const tools::Binding lightning_slot{tools::BindingKind::action, true, 0, static_cast<std::size_t>(tools::Action::Lightning)};
+    s.pad_buttons[0][static_cast<std::size_t>(tools::Action::Beat)] = tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTX, true);
+    tools::write_binding(s, sword_slot, stick_up);
+    tools::write_binding(s, lightning_slot, tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTX, false));
+    tools::write_binding(s, thank_slot, tools::pad_axis(SDL_GAMEPAD_AXIS_LEFTY, true));
+    auto reset = tools::original_binding_defaults(s, true, 0);
+    const auto reclaimed = tools::displaced_diy_bindings(s, reset, true, 0, true);
+    CHECK((reclaimed == std::vector<tools::Binding>{sword_slot, lightning_slot, thank_slot}));
+    for (const auto slot : reclaimed) tools::write_binding(reset, slot, 0);
+    CHECK(tools::save_settings(load_file, reset));
+    s = tools::load_settings(load_file);
+    push(0, stick_up);
+    read_inputs(shared, 0, s, pads, false, false);
+    CHECK(tools::automatic_left_stick(s, 0));
+    CHECK((shared.screens[0].input().controls & (1u << kActionBits[static_cast<std::size_t>(tools::Action::Up)].bit)) == 0);
+    CHECK((shared.screens[0].input().controls2 & m3::games::kSwordControl) != 0);
+    release();
     std::filesystem::remove_all(load_folder);
     // Bot command sampling uses the current logical input, including after a live remap.
     release();
@@ -189,10 +245,6 @@ int main(int argc, char** argv) {
         }
     }
     release();
-    for (auto* pad : pads) {
-        const auto id = SDL_GetGamepadID(pad);
-        SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);
-    }
     {
         tools::BotProcesses bots;
         CHECK(bots.open(tools::spikebot::Fighter::spike, false));
@@ -212,8 +264,41 @@ int main(int argc, char** argv) {
             await_orders();
             CHECK(!bots.banner().empty());
         }
-        CHECK(bots.shortcut(8)); // Select all, then Fight freely.
-        CHECK(bots.shortcut(2));
+        CHECK(bots.shortcut(5)); // Begin with only P2 selected.
+        CHECK(bots.shortcut(1));
+        await_orders();
+        const auto id = SDL_GetGamepadID(pads[0]);
+        const auto preferred = SDL_GetGamepadID(pads[1]);
+        const auto before_return = tools::assign_player_pads({pads[0]}, {}, {preferred, 0});
+        const auto after_return = tools::assign_player_pads({pads[0], pads[1]}, {}, {preferred, 0});
+        CHECK(tools::binding_controller_current(before_return, 0, id));
+        CHECK(SDL_GetGamepadFromID(id));
+        CHECK(!tools::binding_controller_current(after_return, 0, id));
+        CHECK(tools::binding_controller_current(after_return, 0, preferred));
+
+        s = tools::Settings::defaults();
+        const int all_button = tools::pad_button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        s.bot_buttons[8] = all_button;
+        s.bot_buttons[2] = rb;
+        tools::BotPressOrder order;
+        for (SDL_Event e; SDL_PollEvent(&e);) order.observe(e, kAxisPressed);
+        push(0, all_button);
+        push(0, rb);
+        for (SDL_Event e; SDL_PollEvent(&e);) order.observe(e, kAxisPressed);
+        const auto held = [&](tools::Binding slot) {
+            return slot.controller && pad_input_held(pads[0], tools::binding_value(s, slot));
+        };
+        std::vector<std::size_t> dispatched;
+        const auto fire = [&](std::size_t i) {
+            dispatched.push_back(i);
+            CHECK(bots.shortcut(i));
+        };
+        order.dispatch(s, id, false, held, fire); // menu still open
+        CHECK(dispatched.empty());
+        order.dispatch(s, id, true, held, fire); // both held in the same sample on return
+        CHECK((dispatched == std::vector<std::size_t>{8, 2}));
+        order.dispatch(s, id, true, held, fire);
+        CHECK_EQ(dispatched.size(), 2u);
         await_orders();
         const auto banner = bots.banner();
         CHECK(banner.starts_with("ALL BOTS"));
@@ -225,6 +310,10 @@ int main(int argc, char** argv) {
         CHECK(bots.banner().find("BOT P2 Hold here") != std::string::npos);
         CHECK(bots.bots()[1].order == tools::spikebot::Order::free);
         bots.shutdown();
+    }
+    for (auto* pad : pads) {
+        const auto id = SDL_GetGamepadID(pad);
+        SDL_CloseGamepad(pad); SDL_DetachVirtualJoystick(id);
     }
     // The page starts and stops the local collector independently of a bound PTT key.
     struct TestMicrophone {

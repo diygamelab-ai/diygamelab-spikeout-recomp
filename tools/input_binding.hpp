@@ -1,6 +1,8 @@
 #pragma once
 
 #include "settings.hpp"
+#include <limits>
+#include <map>
 #include <optional>
 #include "ui/menu.hpp"
 #include <span>
@@ -17,7 +19,8 @@ struct Binding {
     bool operator==(const Binding&) const = default;
 };
 
-inline int& binding_value(Settings& s, Binding binding) {
+template<class S>
+auto& binding_value(S& s, Binding binding) {
     switch (binding.kind) {
     case BindingKind::action: return (binding.controller ? s.pad_buttons : s.keys)[binding.player][binding.index];
     case BindingKind::voice: return binding.controller ? s.voice_button : s.voice_key;
@@ -46,7 +49,7 @@ inline std::string binding_label(Binding binding) {
 
 // A shared controller shortcut belongs to both players. Keyboard shortcuts and
 // actions are checked together because both players use the same keyboard.
-inline std::vector<Binding> binding_owners(Settings& settings, Binding target, int code) {
+inline std::vector<Binding> binding_owners(const Settings& settings, Binding target, int code) {
     std::vector<Binding> owners;
     const auto add = [&](Binding slot) {
         if (slot != target && binding_value(settings, slot) == code) owners.push_back(slot);
@@ -87,18 +90,55 @@ inline bool left_stick_input(int code) {
     return code >= kPadAxis && (code - kPadAxis) / 2 <= SDL_GAMEPAD_AXIS_LEFTY;
 }
 
+inline bool diy_binding_has_conflict(const Settings& s, Binding slot, int code) {
+    return code && !binding_owners(s, slot, code).empty();
+}
+
 inline bool automatic_left_stick(const Settings& s, std::size_t player) {
-    // Match pad_actions: explicit bindings before the appeal slots take over the stick.
+    // Match pad_actions for the assignments that will actually reach gameplay.
     const auto& actions = s.pad_buttons[player];
-    return std::none_of(actions.begin(), actions.begin() + kFirstAppeal, left_stick_input);
+    if (std::any_of(actions.begin(), actions.begin() + kFirstDiyAction, left_stick_input)) return false;
+    for (std::size_t a = kFirstDiyAction; a < kFirstAppeal; ++a)
+        if (left_stick_input(actions[a]) &&
+            !diy_binding_has_conflict(s, {BindingKind::action, true, player, a}, actions[a])) return false;
+    return true;
 }
 
 inline std::string_view fixed_diy_input(const Settings& s, Binding slot, int code) {
     if (!diy_binding(slot)) return {};
     if (!slot.controller && code == SDL_SCANCODE_TAB) return "Tab is used by the game to run fast.";
+    if ((!slot.controller && reserved_key(code)) ||
+        (slot.controller && (code == pad_button(SDL_GAMEPAD_BUTTON_GUIDE) ||
+                             code == pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD))))
+        return "That control is reserved by the game.";
     if (slot.controller && left_stick_input(code) && automatic_left_stick(s, slot.player))
         return "The left stick is used for movement.";
     return {};
+}
+
+inline std::string_view diy_binding_problem(const Settings& s, Binding slot, int code) {
+    if (!code || !diy_binding(slot)) return {};
+    if (const auto fixed = fixed_diy_input(s, slot, code); !fixed.empty()) return fixed;
+    if (diy_binding_has_conflict(s, slot, code)) return "conflicting binding";
+    return {};
+}
+
+inline auto gameplay_buttons_with_diy(const Settings& s, std::size_t player) {
+    auto buttons = s.pad_buttons[player];
+    for (std::size_t i = kFirstDiyAction; i < buttons.size(); ++i)
+        if (!diy_binding_problem(s, {BindingKind::action, true, player, i}, buttons[i]).empty()) buttons[i] = 0;
+    return buttons;
+}
+
+inline bool binding_controller_current(const std::array<SDL_Gamepad*, 2>& pads, std::size_t player, SDL_JoystickID id) {
+    return !id || (pads[player] && SDL_GetGamepadID(pads[player]) == id && SDL_GamepadConnected(pads[player]));
+}
+
+inline std::vector<int> binding_codes(const Settings& s, const std::vector<Binding>& slots) {
+    std::vector<int> codes;
+    codes.reserve(slots.size());
+    for (auto slot : slots) codes.push_back(binding_value(s, slot));
+    return codes;
 }
 
 inline bool allowed_binding(const Settings& s, Binding target, int code) {
@@ -123,7 +163,7 @@ inline std::vector<Binding> displaced_diy_bindings(const Settings& before, Setti
         const int code = binding_value(next, slot);
         if (!code) return;
         const bool stick_reclaimed = pad && left_stick_input(code) &&
-            (reset || !automatic_left_stick(before, player)) && automatic_left_stick(next, player);
+            (reset || (!automatic_left_stick(before, player) && automatic_left_stick(next, player)));
         const auto owners = reset ? binding_owners(next, slot, code) : std::vector<Binding>{};
         const bool restored_owner = std::ranges::any_of(owners, [&](Binding owner) {
             return owner.kind == BindingKind::hotkey ||
@@ -206,6 +246,79 @@ inline bool binding_just_pressed(bool held, bool& previously_held) {
     const bool was_held = std::exchange(previously_held, held);
     return held && !was_held;
 }
+
+// SDL records order only. The current gameplay sample still decides which
+// commands are down, and a held input without a known edge has no SDL rank.
+class BotPressOrder {
+public:
+    void observe(const SDL_Event& e, int axis_threshold) {
+        switch (e.type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            if (!e.key.repeat) record(0, e.key.scancode, e.type == SDL_EVENT_KEY_DOWN);
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            record(e.gbutton.which, pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)),
+                e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            break;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+            const auto axis = static_cast<SDL_GamepadAxis>(e.gaxis.axis);
+            record(e.gaxis.which, pad_axis(axis, false), e.gaxis.value < -axis_threshold);
+            record(e.gaxis.which, pad_axis(axis, true), e.gaxis.value > axis_threshold);
+            break;
+        }
+        case SDL_EVENT_GAMEPAD_REMOVED:
+        case SDL_EVENT_GAMEPAD_REMAPPED:
+            clear_device(e.gdevice.which);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            clear_device(0);
+            break;
+        default:
+            break;
+        }
+    }
+
+    template<class Held, class Dispatch>
+    void dispatch(const Settings& s, SDL_JoystickID pad, bool enabled, Held held, Dispatch fire) {
+        std::array<std::pair<std::uint64_t, std::size_t>, kBotBindingNames.size()> pending{};
+        auto end = pending.begin();
+        for (std::size_t i = 0; i < previously_held_.size(); ++i) {
+            const bool key_down = enabled && held(Binding{BindingKind::bot, false, 0, i});
+            const bool pad_down = enabled && held(Binding{BindingKind::bot, true, 0, i});
+            if (binding_just_pressed(key_down || pad_down, previously_held_[i])) {
+                const auto key_rank = key_down ? rank(0, s.bot_keys[i]) : unknown;
+                const auto pad_rank = pad_down ? rank(pad, s.bot_buttons[i]) : unknown;
+                *end++ = {std::min(key_rank, pad_rank), i};
+            }
+        }
+        std::stable_sort(pending.begin(), end, [](auto a, auto b) { return a.first < b.first; });
+        for (auto it = pending.begin(); it != end; ++it) fire(it->second);
+    }
+
+private:
+    static constexpr auto unknown = std::numeric_limits<std::uint64_t>::max();
+    std::map<std::pair<SDL_JoystickID, int>, std::uint64_t> presses_;
+    std::array<bool, kBotBindingNames.size()> previously_held_{};
+    std::uint64_t next_ = 0;
+
+    void record(SDL_JoystickID id, int code, bool down) {
+        const auto input = std::pair{id, code};
+        if (down) {
+            if (const auto [it, inserted] = presses_.try_emplace(input, next_); inserted) ++next_;
+        } else presses_.erase(input);
+    }
+
+    void clear_device(SDL_JoystickID id) {
+        std::erase_if(presses_, [id](const auto& entry) { return entry.first.first == id; });
+    }
+
+    std::uint64_t rank(SDL_JoystickID id, int code) const {
+        const auto it = presses_.find({id, code});
+        return it == presses_.end() ? unknown : it->second;
+    }
+};
 
 // Matches the original Controls capture thresholds and selected controller.
 inline int binding_input(const SDL_Event& e, SDL_JoystickID id, bool axes = true) {

@@ -57,6 +57,17 @@ int main() {
     CHECK(!menu_shortcut.update(true, false, false, 2));
     CHECK(menu_shortcut.update(true, true, false, 2));
 
+    tools::VoiceShortcut focus_before_menu;
+    CHECK(!focus_before_menu.update(true, false, false, 1));
+    CHECK(!focus_before_menu.update(false, false, false, 1));
+    CHECK(!focus_before_menu.update(true, true, false, 1));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!focus_before_menu.update(true, false, false, 1, true));
+        CHECK(!focus_before_menu.update(true, true, false, 1));
+    }
+    CHECK(!focus_before_menu.update(true, false, false, 1));
+    CHECK(focus_before_menu.update(true, true, false, 1));
+
     tools::VoiceTransmission transmitter;
     tools::VoiceTransmission::Frame silence{};
     std::vector<tools::VoiceTransmission::Packet> sent;

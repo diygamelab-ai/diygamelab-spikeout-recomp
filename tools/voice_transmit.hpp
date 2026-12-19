@@ -21,7 +21,9 @@ public:
         if (!same_context || menu_open || menu_open_) {
             active_ = false;
             down_ = false;
-            blocked_ = pressed && !resuming;
+            // Menu samples are muted, not physical releases. Keep an existing
+            // focus/session block until gameplay sees the input released.
+            if (!menu_open) blocked_ = pressed && (!resuming || blocked_);
         }
         room_ = room;
         toggle_ = toggle;

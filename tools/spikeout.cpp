@@ -830,7 +830,7 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
     std::array<Bytes, kMaxBoards> bytes{};
     auto apply = [&](Bytes& s, std::size_t player) {
         s.accepts_appeals = true;
-        const auto held = pad_actions(pads[player], settings.pad_buttons[player]);
+        const auto held = pad_actions(pads[player], tools::gameplay_buttons_with_diy(settings, player));
         auto pressed = [&](std::size_t a) {
             const int key = settings.keys[player][a];
             return held[a] || (key > 0 && k[key]);
@@ -845,9 +845,7 @@ void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& setti
         const auto diy_pressed = [&](std::size_t a) {
             const int key = settings.keys[player][a];
             const tools::Binding keyboard{tools::BindingKind::action, false, player, a};
-            const tools::Binding controller{tools::BindingKind::action, true, player, a};
-            return (held[a] && tools::fixed_diy_input(settings, controller, settings.pad_buttons[player][a]).empty()) ||
-                   (key > 0 && k[key] && tools::fixed_diy_input(settings, keyboard, key).empty());
+            return held[a] || (key > 0 && k[key] && tools::diy_binding_problem(settings, keyboard, key).empty());
         };
         constexpr auto sword = static_cast<std::size_t>(tools::Action::Sword);
         if (diy_pressed(sword)) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
@@ -4597,7 +4595,7 @@ int main(int argc, char** argv) {
         const auto pads = player_pads();
         if (pad_waiting_for_neutral) {
             for (std::size_t i = 0; i < pads.size(); ++i) {
-                const auto held = pad_actions(pads[i], settings.pad_buttons[i]);
+                const auto held = pad_actions(pads[i], tools::gameplay_buttons_with_diy(settings, i));
                 if (std::find(held.begin(), held.end(), true) != held.end()) return std::array<SDL_Gamepad*, 2>{};
             }
             pad_waiting_for_neutral = false;
@@ -4605,7 +4603,12 @@ int main(int argc, char** argv) {
         return pads;
     };
     const auto pad_shortcut_available = [&](SDL_JoystickID id, int code) {
-        return tools::pad_shortcut_available(settings, player_pads(), id, code);
+        const auto pads = player_pads();
+        if (tools::pad_shortcut_available(settings, pads, id, code)) return true;
+        const auto player = tools::pad_player(pads, id);
+        if (!code || player >= pads.size()) return false;
+        const auto buttons = tools::gameplay_buttons_with_diy(settings, player);
+        return std::ranges::find(buttons, code) == buttons.end();
     };
     // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
     // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
@@ -6273,14 +6276,11 @@ int main(int argc, char** argv) {
         return page;
     };
     const auto diy_binding_name = [&](tools::Binding slot, int code, SDL_Gamepad* pad = nullptr) {
-        const auto fixed = tools::fixed_diy_input(settings, slot, code);
-        if (!fixed.empty()) {
-            const auto name = slot.controller ? menu_pad_input_name(code, pad) :
-                std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(code)));
-            return name + " (" + menu.translate("unavailable") + ")";
-        }
-        if (slot.controller) return menu_pad_input_name(code, pad);
-        return code ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(code))) : menu.translate("None");
+        const auto name = slot.controller ? menu_pad_input_name(code, pad) :
+            (code ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(code))) : menu.translate("None"));
+        const auto problem = tools::diy_binding_problem(settings, slot, code);
+        if (problem.empty()) return name;
+        return name + " (" + menu.translate(problem == "conflicting binding" ? "conflicting binding" : "unavailable") + ")";
     };
     const auto apply_diy_update = [&](bool pad, std::size_t player, bool reset, SDL_JoystickID id, auto make_candidate) {
         auto candidate = make_candidate(settings);
@@ -6304,13 +6304,17 @@ int main(int argc, char** argv) {
                 id ? SDL_GetGamepadFromID(id) : nullptr);
             prompt += (i ? ", " : " ") + menu.translate(tools::binding_label(slot)) + " (" + input + ")";
         }
-        tools::confirm_binding_change(menu, prompt, [&, make_candidate, apply, pad, player, reset, id, displaced] {
-            if (id && !SDL_GetGamepadFromID(id)) {
-                shared.say("CONTROLLER DISCONNECTED");
+        const auto reviewed = tools::binding_codes(settings, displaced);
+        const auto source = pad ? settings.pad_buttons[player] : settings.keys[player];
+        tools::confirm_binding_change(menu, prompt, [&, make_candidate, apply, pad, player, reset, id, displaced, reviewed, source] {
+            if (id && !tools::binding_controller_current(player_pads(), player, id)) {
+                shared.say("CONTROLLER CHANGED. TRY AGAIN");
                 return;
             }
             auto next = make_candidate(settings);
-            if (tools::displaced_diy_bindings(settings, next, pad, player, reset) == displaced)
+            if ((pad ? settings.pad_buttons[player] : settings.keys[player]) == source &&
+                tools::binding_codes(settings, displaced) == reviewed &&
+                tools::displaced_diy_bindings(settings, next, pad, player, reset) == displaced)
                 apply(std::move(next), displaced);
             else shared.say("BINDINGS CHANGED. TRY AGAIN");
         });
@@ -6341,13 +6345,16 @@ int main(int argc, char** argv) {
             apply(std::move(*candidate));
             return true;
         }
-        const auto confirm = [&, target, code, id, owners, displaced, apply] {
-            if (id && !SDL_GetGamepadFromID(id)) {
-                shared.say("CONTROLLER DISCONNECTED");
+        const auto old_code = tools::binding_value(settings, target);
+        const auto reviewed = tools::binding_codes(settings, displaced);
+        const auto confirm = [&, target, code, id, owners, displaced, apply, old_code, reviewed] {
+            if (id && !tools::binding_controller_current(player_pads(), target.player, id)) {
+                shared.say("CONTROLLER CHANGED. TRY AGAIN");
                 return;
             }
             auto next = tools::binding_change(settings, target, code, owners);
-            if (next && tools::displaced_diy_bindings(settings, *next, target.controller, target.player, false) == displaced)
+            if (next && tools::binding_value(settings, target) == old_code && tools::binding_codes(settings, displaced) == reviewed &&
+                tools::displaced_diy_bindings(settings, *next, target.controller, target.player, false) == displaced)
                 apply(std::move(*next));
             else shared.say("BINDINGS CHANGED. TRY AGAIN");
         };
@@ -9258,8 +9265,14 @@ int main(int argc, char** argv) {
             test_key_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         lap("tests");
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+        static tools::BotPressOrder bot_press_order;
+#endif
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
+            bot_press_order.observe(e, kAxisPressed);
+#endif
 #ifdef SPIKEOUT_GPU
             if (e.type == SDL_EVENT_QUIT && direct_running && menu_ready) { // (a direct game: closing ends it for everyone:
                                                                             // asked first, as Leave game)
@@ -9705,24 +9718,14 @@ int main(int argc, char** argv) {
             const bool held = target.controller
                 ? !pad_waiting_for_neutral && pad_input_held(shortcut_pads[target.player], code)
                 : code > 0 && shortcut_keys[code];
-            if (!held || !tools::allowed_binding(settings, target, code)) return false;
-            // Old settings can contain duplicates. Leave the file alone and
-            // preserve the existing game / voice / first Bot priority.
-            for (const auto owner : tools::binding_owners(settings, target, code)) {
-                if (owner.kind != tools::BindingKind::bot ||
-                    (target.kind == tools::BindingKind::bot && owner.index < target.index)) return false;
-            }
-            return true;
+            return held && tools::allowed_binding(settings, target, code) &&
+                tools::diy_binding_problem(settings, target, code).empty();
         };
 #if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-        static std::array<bool, tools::kBotBindingNames.size()> bot_command_was_down{};
         const bool bot_commands = !diy_menu_open && shortcuts_available &&
             ((netgame && netgame->running && !netgame->spectator) || direct_running);
-        for (std::size_t i = 0; i < bot_command_was_down.size(); ++i) {
-            const bool down = bot_commands && (shortcut_held({tools::BindingKind::bot, false, 0, i}) ||
-                                               shortcut_held({tools::BindingKind::bot, true, 0, i}));
-            if (tools::binding_just_pressed(down, bot_command_was_down[i])) bots.shortcut(i);
-        }
+        bot_press_order.dispatch(settings, shortcut_pads[0] ? SDL_GetGamepadID(shortcut_pads[0]) : 0,
+            bot_commands, shortcut_held, [&](std::size_t i) { bots.shortcut(i); });
 #endif
         static tools::VoiceShortcut voice_shortcut;
         const bool voice_allowed = shortcuts_available && !mute && SDL_GetKeyboardFocus() == window && room_voice && settings.voice_chat &&

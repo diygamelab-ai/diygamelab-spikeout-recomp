@@ -165,6 +165,46 @@ int main() {
     CHECK_EQ(binding_value(s, key_bot), SDL_SCANCODE_Q);
     CHECK_EQ(binding_value(s, voice_p2), up);
 
+    // An actual confirmation remains open when the preferred SDL device
+    // appears. The reviewed fallback is still connected but no longer P1.
+    SDL_VirtualJoystickDesc virtual_pad;
+    SDL_INIT_INTERFACE(&virtual_pad);
+    virtual_pad.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    virtual_pad.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    const auto fallback_id = SDL_AttachVirtualJoystick(&virtual_pad);
+    auto* fallback = SDL_OpenGamepad(fallback_id);
+    CHECK(fallback);
+    if (fallback) {
+        const auto preferred_id = SDL_AttachVirtualJoystick(&virtual_pad);
+        auto* preferred = SDL_OpenGamepad(preferred_id);
+        CHECK(preferred);
+        if (preferred) {
+            std::vector<SDL_Gamepad*> connected{fallback};
+            const std::array<SDL_JoystickID, 2> selected{preferred_id, 0};
+            const auto reviewed = assign_player_pads(connected, {}, selected);
+            CHECK(binding_controller_current(reviewed, 0, fallback_id));
+            const auto previously_saved = settings_text(s);
+            const auto accept = [&](SDL_JoystickID id) {
+                if (!binding_controller_current(assign_player_pads(connected, {}, selected), 0, id)) return;
+                write_binding(s, fight_pad, rb);
+            };
+            confirm_binding_change(menu, "Move the shoulder button?", [&] { accept(fallback_id); });
+            connected.push_back(preferred);
+            CHECK(SDL_GamepadConnected(fallback));
+            send_key(SDL_SCANCODE_DOWN);
+            send_key(SDL_SCANCODE_RETURN);
+            CHECK_EQ(settings_text(s), previously_saved);
+            confirm_binding_change(menu, "Move the shoulder button?", [&] { accept(preferred_id); });
+            send_key(SDL_SCANCODE_DOWN);
+            send_key(SDL_SCANCODE_RETURN);
+            CHECK_EQ(binding_value(s, fight_pad), rb);
+            SDL_CloseGamepad(preferred);
+        }
+        if (preferred_id) SDL_DetachVirtualJoystick(preferred_id);
+        SDL_CloseGamepad(fallback);
+    }
+    if (fallback_id) SDL_DetachVirtualJoystick(fallback_id);
+
     const auto folder = std::filesystem::temp_directory_path() /
         ("spikeout-bindings-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(folder);

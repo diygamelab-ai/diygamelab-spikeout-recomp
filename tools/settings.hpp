@@ -447,6 +447,13 @@ inline Settings load_settings(const std::filesystem::path& path) {
     for (std::size_t h = 0; h < kHotkeys; ++h) {
         const int key = std::exchange(s.hotkey_keys[h], 0), pad = std::exchange(s.hotkey_pads[h], 0);
         if (hotkey_key_allowed(s, h, key)) s.hotkey_keys[h] = key;
+        else {
+            // Legacy DIY actions must not displace an original window hotkey.
+            auto original = s;
+            for (auto& keys : original.keys)
+                std::fill(keys.begin() + static_cast<std::size_t>(Action::Sword), keys.end(), 0);
+            if (hotkey_key_allowed(original, h, key)) s.hotkey_keys[h] = key;
+        }
         if (hotkey_pad_allowed(s, h, pad)) s.hotkey_pads[h] = pad;
     }
     return s;

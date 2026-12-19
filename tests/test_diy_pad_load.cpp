@@ -60,6 +60,15 @@ int main(int argc, char** argv) {
         CHECK_EQ(owners.size(),1u);
         if (!owners.empty()) CHECK_EQ(owners.front().index,static_cast<std::size_t>(Action::Jump));
     }
+    // A legacy DIY key cannot take the original save shortcut at load time.
+    {std::ofstream out(file); out<<"p1_thank_you="<<SDL_SCANCODE_F9<<"\n";}
+    auto old_key = load_settings(file);
+    const Binding thank_key{BindingKind::action, false, 0, static_cast<std::size_t>(Action::ThankYou)};
+    CHECK_EQ(binding_value(old_key, thank_key), SDL_SCANCODE_F9);
+    CHECK_EQ(old_key.hotkey_keys[static_cast<std::size_t>(Hotkey::Save)], SDL_SCANCODE_F9);
+    CHECK(!diy_binding_problem(old_key, thank_key, SDL_SCANCODE_F9).empty());
+    CHECK(save_settings(file, old_key));
+    CHECK_EQ(settings_text(load_settings(file)), settings_text(old_key));
     SDL_Quit(); fs::remove_all(folder);
     std::cout<<"DIY pad load: "<<cases<<" P1/P2/field/value cases, untouched original/keyboard parser, no load writes, save/reload and new-process checks passed.\n";
     return test::failures()?1:0;
