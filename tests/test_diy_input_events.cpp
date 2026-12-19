@@ -79,9 +79,11 @@ int main(int argc,char** argv){
  reset();s.voice_button=rb;prime();allowed=false;set(0,rb,true);set(0,rb,false);drain();CHECK(!tick());allowed=true;CHECK(!tick());
  // Replay the four 0.2.127 counterexamples through genuine Menu and SDL events.
  DiyMenuOperations operations;
+ int chord_opens=0;
  const auto route = [&](const SDL_Event& event) {
     const bool open = menu.is_open(), capture = menu.capturing(), text = menu.entering_text();
     const bool typing_code = open && !text && SDL_TextInputActive(w);
+    if (typing_code) inputs.enter_code_input(s,vp(),true);
     const auto observe = [&](std::optional<bool> operation) {
         inputs.observe(s, vp(), event, open, capture, text, !text && !capture, true, typing_code, operation);
     };
@@ -89,7 +91,18 @@ int main(int argc,char** argv){
         operations.handle(menu, event, observe);
     else {
         observe(std::nullopt);
-        menu.handle_event(event);
+        const bool handled = menu.handle_event(event);
+        if (!handled && !open && event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+            if (auto* source=SDL_GetGamepadFromID(event.gbutton.which)) {
+                const bool both=SDL_GetGamepadButton(source,SDL_GAMEPAD_BUTTON_BACK) &&
+                    SDL_GetGamepadButton(source,SDL_GAMEPAD_BUTTON_START);
+                if (both) {
+                    ++chord_opens;
+                    menu.open({"Pause","",{{"Resume","",{},{},[&]{menu.close();}}}});
+                    inputs.opened_by_pad_chord(s,vp(),true,event.gbutton);
+                }
+            }
+        }
     }
  };
  const auto route_pending = [&] {
@@ -121,6 +134,58 @@ int main(int argc,char** argv){
  menu.close();
  send_key(SDL_SCANCODE_Q,true); send_key(SDL_SCANCODE_Q,false); CHECK(tick());
 
+ // A press started before the text page must not complete inside it or after exiting.
+ for (bool separate_frames : {false,true}) {
+    for (bool release_inside : {false,true}) {
+        reset(); s.voice_key=SDL_SCANCODE_Q; prime();
+        send_key(SDL_SCANCODE_Q,true);
+        if (separate_frames) CHECK(!tick());
+        ui::MenuPage page{"Player name","",{}};
+        page.code=std::make_shared<ui::CodeInput>();
+        page.code->alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        menu.open(std::move(page));
+        CHECK(SDL_TextInputActive(w));
+        if (!release_inside) send_key(SDL_SCANCODE_ESCAPE,true);
+        send_key(SDL_SCANCODE_Q,false);
+        CHECK(!tick());
+        menu.close();
+        send_key(SDL_SCANCODE_Q,true); send_key(SDL_SCANCODE_Q,false); CHECK(tick());
+    }
+ }
+
+ // Real Menu plus the original fixed-shortcut predicate, with both press orders and both PTT modes.
+ for (std::size_t player=0;player<2;++player) {
+    const int back=pad_button(SDL_GAMEPAD_BUTTON_BACK), start=pad_button(SDL_GAMEPAD_BUTTON_START);
+    for (int first : {back,start}) for (int binding : {back,start}) {
+        for (bool split : {false,true}) for (bool mode : {false,true}) {
+            reset(); selected=player; s.voice_pad_player=static_cast<int>(player);
+            s.voice_button=binding; toggle=mode; prime();
+            const int second=first==back?start:back;
+            set(player,first,true);
+            if (split) {route_pending(); CHECK_EQ(tick(),!mode && first==binding);}
+            const int opens_before=chord_opens;
+            set(player,second,true); route_pending();
+            CHECK_EQ(chord_opens,opens_before+1); CHECK_EQ(menu.is_open(),split); CHECK(!tick());
+            set(player,first,false); set(player,second,false); route_pending(); CHECK(!tick());
+            menu.close();
+            set(player,binding,true); route_pending(); CHECK_EQ(tick(),!mode);
+            set(player,binding,false); route_pending(); CHECK_EQ(tick(),mode);
+        }
+    }
+ }
+ // A completed Toggle and an independent keyboard Hold are not cancelled by the chord.
+ for (bool mode : {false,true}) {
+    reset(); s.voice_key=SDL_SCANCODE_Q;
+    const int back=pad_button(SDL_GAMEPAD_BUTTON_BACK), start=pad_button(SDL_GAMEPAD_BUTTON_START);
+    s.voice_button=start; toggle=mode; prime();
+    send_key(SDL_SCANCODE_Q,true);
+    if (mode) send_key(SDL_SCANCODE_Q,false);
+    CHECK(tick());
+    const int opens_before=chord_opens;
+    set(0,back,true); set(0,start,true); route_pending(); CHECK_EQ(chord_opens,opens_before+1); CHECK(tick());
+    set(0,start,false); set(0,back,false); route_pending(); CHECK(tick());
+    if (!mode) {send_key(SDL_SCANCODE_Q,false); CHECK(!tick());}
+ }
  for (const auto button : {SDL_GAMEPAD_BUTTON_NORTH,SDL_GAMEPAD_BUTTON_DPAD_LEFT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT}) {
     for (const bool has_operation : {false,true}) {
         reset(); s.voice_button=pad_button(button); prime();

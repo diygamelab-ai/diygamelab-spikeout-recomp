@@ -9428,6 +9428,9 @@ int main(int argc, char** argv) {
             const bool diy_capture = menu_ready && menu.capturing();
             const bool diy_text = menu_ready && menu.entering_text();
             const bool diy_typing_code = diy_menu_open && !diy_text && SDL_TextInputActive(window);
+            if (diy_typing_code)
+                diy_input_events.enter_code_input(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+                    !voice_key_conflicts(settings, settings.voice_key));
             const bool diy_editing = diy_capture || diy_text || (diy_menu_open && menu.top_name() == "Controls");
             const bool diy_needs_menu_result = diy_menu_open && !diy_capture && menu.top_name() == "Bot settings" &&
                 tools::DiyMenuOperations::needs_result(e);
@@ -9484,6 +9487,9 @@ int main(int argc, char** argv) {
                                   SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD || both)
                     open_menu();
+                if (both && !diy_menu_open && menu.is_open())
+                    diy_input_events.opened_by_pad_chord(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+                        !voice_key_conflicts(settings, settings.voice_key), e.gbutton);
             }
 #endif
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
@@ -9816,6 +9822,10 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
         testing_voice = menu_ready && menu.is_open() && menu.top_name() == "Microphone test";
         const bool editing_controls = menu_ready && (menu.capturing() || (menu.is_open() && menu.top_name() == "Controls") || menu.entering_text());
+        // The page may have opened on the final event of the batch.
+        if (menu_ready && menu.is_open() && !menu.entering_text() && SDL_TextInputActive(window))
+            diy_input_events.enter_code_input(settings, player_pads()[static_cast<std::size_t>(settings.voice_pad_player)],
+                !voice_key_conflicts(settings, settings.voice_key));
 #else
         constexpr bool editing_controls = false;
 #endif

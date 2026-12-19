@@ -96,6 +96,15 @@ class DiyInputEvents {
             reset_levels_=levels(s,voice_pad,key_available);
         }
     }
+    void cancel_voice_press(bool controller) {
+        // Drop only the pending press. Earlier complete clicks and the other source keep their order.
+        const auto edge = std::find_if(voice_edges_.rbegin(), voice_edges_.rend(),
+            [controller](const Edge& event) { return event.controller == controller; });
+        if (edge != voice_edges_.rend() && edge->down)
+            voice_edges_.erase(std::next(edge).base());
+        voice_edges_.push_back({controller, false, true, true});
+    }
+
     static bool menu_key(int k) {
         return k==SDL_SCANCODE_UP || k==SDL_SCANCODE_DOWN || k==SDL_SCANCODE_LEFT || k==SDL_SCANCODE_RIGHT ||
             k==SDL_SCANCODE_RETURN || k==SDL_SCANCODE_KP_ENTER || k==SDL_SCANCODE_SPACE || k==SDL_SCANCODE_ESCAPE ||
@@ -179,6 +188,26 @@ public:
         if (before.key!=after.key) voice_edges_.push_back({false,after.key,safe,cancelled});
         if (before.pad!=after.pad) voice_edges_.push_back({true,after.pad,safe,cancelled});
     }
+    void enter_code_input(const Settings& settings, SDL_Gamepad* voice_pad, bool key_available) {
+        configure(settings, voice_pad, key_available);
+        if (!levels(settings, voice_pad, key_available).key) return;
+        blocked_keys_[static_cast<std::size_t>(settings.voice_key)] = true;
+        cancel_voice_press(false);
+    }
+
+    void opened_by_pad_chord(const Settings& settings, SDL_Gamepad* voice_pad,
+                            bool key_available, const SDL_GamepadButtonEvent& event) {
+        if (!voice_pad || SDL_GetGamepadID(voice_pad) != event.which) return;
+        const int binding = settings.voice_button;
+        if (binding != pad_button(SDL_GAMEPAD_BUTTON_BACK) &&
+            binding != pad_button(SDL_GAMEPAD_BUTTON_START) &&
+            binding != pad_button(static_cast<SDL_GamepadButton>(event.button))) return;
+        configure(settings, voice_pad, key_available);
+        if (!levels(settings, voice_pad, key_available).pad) return;
+        pads_.at(event.which).blocked[static_cast<std::size_t>(binding)] = true;
+        cancel_voice_press(true);
+    }
+
     bool voice_down(const Settings& s, SDL_Gamepad* pad,bool key_available=true) {
         configure(s,pad,key_available); return levels(s,pad,key_available).down();
     }
