@@ -228,7 +228,7 @@ uint32_t add_road_scenery(Bus& bus, uint32_t script) {
 
 uint64_t TestCourse::network_tag() {
     // Bump the rules revision when the course changes the guest simulation.
-    constexpr uint64_t rules_revision = 17;
+    constexpr uint64_t rules_revision = 18;
     uint64_t hash = 0xCBF29CE484222325ull ^ rules_revision;
     for (uint8_t byte : test_course_data::corridor_data)
         hash = (hash ^ byte) * 0x100000001B3ull;
@@ -255,10 +255,11 @@ void TestCourse::install(recomp::Context& context, bool report, bool linked) {
             if (c.bus.read8(kReceivedStage) != 7) return;
             // The arcade restores live actors from the received state before
             // it applies the Area script and the local Area number.
-            if (area == course.area_id(kBoss) && script == test_course_data::boss_script)
-                install_enemy_profile(c.bus, true);
-            else if (area == course.area_id(kCorridor) && script == test_course_data::corridor_script)
-                install_enemy_profile(c.bus);
+            const bool boss = area == course.area_id(kBoss) && script == test_course_data::boss_script;
+            const bool corridor = area == course.area_id(kCorridor) && script == test_course_data::corridor_script;
+            if (!boss && !corridor) return;
+            course.load_course_data(c.bus);
+            install_enemy_profile(c.bus, boss);
         }, this);
     }
     const auto allow_course_entry = [](recomp::Context& c, uint32_t pc, void* user) {
@@ -857,28 +858,27 @@ void TestCourse::update_side_gate(Bus& bus, uint64_t frame) const {
 void TestCourse::frame_end(Bus& bus, uint64_t frame) {
     if (!enabled_) return;
     read_progress(bus);
-    if (section_) load_course_data(bus);
     const uint8_t mode = bus.read8(kGameMode), area = bus.read8(kAreaId);
-    if (linked_) {
-        // The master sends script addresses and the Area number to cabinets
-        // that join in progress. Each cabinet needs the course bytes locally.
-        if (bus.read32(entry(kResume))) load_course_data(bus);
-        if (mode == 7 && bus.read8(kStageId) == 7) {
-            const uint32_t script = bus.read32(kAreaScript);
-            const uint8_t received = script == test_course_data::corridor_script && area == area_id(kCorridor) ? kCorridor :
-                script == test_course_data::boss_script && area == area_id(kBoss) ? kBoss : 0;
-            if (received && received != section_) {
-                if (!section_) prepare(bus, received);
-                set_side_gate_state(bus, SideGateState::used);
-                section_ = received;
-                gate_ready_ = leaving_ = false;
-                bus.write32(kScheduledExit, 0);
-                write_progress(bus);
-                if (report_) std::printf("spikeout: linked cabinet entered test course Area %d\n", section_ == kCorridor ? 1 : 2);
-            } else if (section_ && area == kResume) {
-                restore(bus);
-                restore_stage_one_scenery(bus);
-            }
+    const bool coastal_stage = mode == 7 && bus.read8(kStageId) == 7;
+    if (section_ && coastal_stage && area == area_id(section_)) load_course_data(bus);
+    if (linked_ && coastal_stage) {
+        // Native Areas share this table. A course join is identified by its
+        // active Area and script, since the linked corridor reuses a native Area ID.
+        const uint32_t script = bus.read32(kAreaScript);
+        const uint8_t received = script == test_course_data::corridor_script && area == area_id(kCorridor) ? kCorridor :
+            script == test_course_data::boss_script && area == area_id(kBoss) ? kBoss : 0;
+        if (received && received != section_) {
+            if (!section_) prepare(bus, received);
+            else load_course_data(bus);
+            set_side_gate_state(bus, SideGateState::used);
+            section_ = received;
+            gate_ready_ = leaving_ = false;
+            bus.write32(kScheduledExit, 0);
+            write_progress(bus);
+            if (report_) std::printf("spikeout: linked cabinet entered test course Area %d\n", section_ == kCorridor ? 1 : 2);
+        } else if (section_ && area == kResume) {
+            restore(bus);
+            restore_stage_one_scenery(bus);
         }
     }
     if (!section_) {
