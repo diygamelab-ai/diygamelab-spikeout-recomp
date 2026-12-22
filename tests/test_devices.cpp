@@ -1,7 +1,5 @@
 #include "test.hpp"
 
-#include "runtime/state.hpp"
-
 #include "runtime/bus.hpp"
 #include "runtime/commboard.hpp"
 #include "runtime/dsb2.hpp"
@@ -385,39 +383,6 @@ TEST_CASE("tilegen: 4- and 8-bit tiles, scroll, line mask, transparency, colour 
     CHECK_EQ(out[TilegenRenderer::kWidth], 0xFF000000u); // line 1 not drawn: black
 }
 
-TEST_CASE("tilegen: the broadcast can omit teammate HUD without hiding it in the game") {
-    TileRam ram;
-    std::array<uint32_t, 64> regs{};
-    regs[0x20 / 4] = 1u << 12 | 1u << 8; // Layer 0, 4-bit, above the 3D.
-    regs[0x60 / 4] = 0x80000000u;
-    ram.put(0xF8000, 0x00110011u); // The first two cells both draw a solid red tile.
-    ram.put(0x22 * 32, 0x11111111u);
-    ram.put(0x100000 + 0x11 * 4, 0x001fu);
-    ram.put(0xF7000, 0xffff0000u);
-
-    TileSides sides;
-    sides.hud_mark(0, 0, 0, 3, true);
-    sides.hud_mark(0, 0, 1, 3);
-    sides.copy(0);
-    CHECK(sides.hud_teammate(0, 0, 0));
-    CHECK(!sides.hud_teammate(0, 0, 1));
-    CHECK_EQ(sides.hud(0, 0, 0), sides.hud(0, 0, 1)); // The normal widescreen HUD moves both.
-
-    TilegenRenderer renderer;
-    renderer.begin_frame(true);
-    renderer.draw_line(ram.bytes, regs, 0, &sides);
-    CHECK_EQ(renderer.top()[0], 0xffff0000u);
-    CHECK_EQ(renderer.broadcast_top()[0], 0u);
-    CHECK_EQ(renderer.broadcast_top()[8], 0xffff0000u);
-
-    renderer.begin_frame();
-    renderer.draw_line(ram.bytes, regs, 0, &sides);
-    CHECK_EQ(renderer.broadcast_top()[0], renderer.top()[0]);
-    sides.hud_mark(0, 0, 0, 0);
-    sides.copy(0);
-    CHECK(!sides.hud_teammate(0, 0, 0)); // A different screen can reuse the tile.
-}
-
 TEST_CASE("widescreen: the 2D layers' sides") {
     constexpr int w = TilegenRenderer::kWidth, h = TilegenRenderer::kHeight, e = 50, wide = w + 2 * e;
     std::vector<uint32_t> layer(w * h, 0xFF808080u), out;
@@ -641,18 +606,6 @@ TEST_CASE("scsp: external inputs mix at slot 16/17's levels, silent until set") 
     CHECK(l > 0x3E0 && l < 0x420);
 }
 
-TEST_CASE("scsp: the DSP's delay table (MADRS) is 32 words, not mirrored at 0x7C0") {
-    std::vector<uint8_t> ram(Scsp::kRamSize, 0);
-    Scsp scsp(ram, true);
-    scsp.write16(0x786, 0x33C0);
-    scsp.write16(0x7BE, 0x1234);
-    for (uint32_t a = 0x7C0; a < 0x800; a += 2) scsp.write16(a, 0); // as Spikeout's sound program does after loading it
-    scsp.write8(0x7C6, 0xFF);
-    CHECK_EQ(scsp.read16(0x786), 0x33C0u);
-    CHECK_EQ(scsp.read16(0x7BE), 0x1234u);
-    CHECK_EQ(scsp.read16(0x7C6), 0u);
-}
-
 TEST_CASE("scsp: timer A overflow interrupts at its level until acknowledged") {
     std::vector<uint8_t> ram(Scsp::kRamSize, 0);
     Scsp scsp(ram, true);
@@ -809,61 +762,6 @@ void build_scene(Real3d& r) {
 }
 
 } // namespace
-
-TEST_CASE("real3d: the same Mikhail head gets a hat only with a player atlas") {
-    std::vector<uint8_t> vrom((0x323080 + 24) * 4);
-    for (const uint32_t head_model : {0x31F139u, 0x323080u}) {
-        Real3d mem(vrom);
-        build_scene(mem);
-        for (uint32_t word = 0; word < 23; ++word) {
-            const uint32_t value = mem.model(0x100 + word) | (word == 6 ? 0x400u : 0u);
-            for (uint32_t byte = 0; byte < 4; ++byte)
-                vrom[(head_model + word) * 4 + byte] = static_cast<uint8_t>(value >> (byte * 8));
-        }
-
-        mem.write_culling_high(2 * 4, bswap32(0x00000300));
-        auto put_node = [&](uint32_t node, uint32_t x_tile, float side, uint32_t sibling) {
-            auto write = [&](uint32_t word, uint32_t value) {
-                mem.write_culling_low((node + word) * 4, bswap32(value));
-            };
-            write(0, 0x11); // translation-only node
-            write(2, 0xC000 | (x_tile << 7)); // texture offset and page 1
-            write(3, 0x7F000); // no LOD table
-            write(4, fbits(3.0f)); // in front of the eye
-            write(5, fbits(side));
-            write(7, 0x01000000 | head_model);
-            write(8, sibling);
-        };
-        put_node(0x300, 4, -.5f, 0x310); // player atlas
-        put_node(0x310, 8,  .5f, 0);     // enemy atlas
-
-        Real3dSceneBuilder builder;
-        Real3dScene scene;
-        builder.set_santa_hats(true, {0, 0x00F4B044, 0, 0});
-        builder.build(mem, scene);
-        CHECK_EQ(scene.models.size(), 2u);
-        unsigned hats = 0;
-        for (const auto& model : scene.models) {
-            CHECK_EQ(model.address, head_model);
-            const auto& hair = scene.polygons.at(model.first_polygon);
-            if (hair.tx == 128) {
-                CHECK(model.polygon_count > 1);
-                ++hats;
-            }
-            else {
-                CHECK_EQ(hair.tx, 256u);
-                CHECK_EQ(model.polygon_count, 1u);
-            }
-        }
-
-        CHECK_EQ(hats, 1u);
-
-        builder.set_santa_hats(false);
-        builder.build(mem, scene);
-        CHECK_EQ(scene.models.size(), 2u);
-        for (const auto& model : scene.models) CHECK_EQ(model.polygon_count, 1u);
-    }
-}
 
 TEST_CASE("real3d: a viewport and a red quad, drawn the same with one thread or four") {
     Real3d mem;
@@ -1356,24 +1254,6 @@ TEST_CASE("input table: a held cabinet taken, its frames already run held are ch
     CHECK_EQ(t.wrong_from(), 111u);   // (gone back for: before, never)
 }
 
-TEST_CASE("input table: a cabinet handover keeps completed retirement inputs closed") {
-    tools::InputTable t(2);
-    using In = tools::InputTable::Inputs;
-    const In normal{}, retiring{0xFF, 0xDF, 0xFF, 0xFF};
-    t.set(1, 100, normal);
-    t.hold_from(1, 101, retiring);
-    t.hold_until(1, 103, true);
-    t.set(1, 101, retiring);
-    t.set(1, 102, retiring);
-    t.set(1, 103, normal);
-
-    t.hold_until(1, 120); // new player's scheduled takeover
-    t.hold_until(1, ~0ull); // takeover postponed again
-    CHECK_EQ(t.get(1, 102)->bank1, 0xDF);
-    CHECK_EQ(t.get(1, 103)->bank1, 0xFF);
-    CHECK(!t.get(1, 104));
-}
-
 TEST_CASE("arcade settings: the EEPROM checksum and both copies, as the game writes them") {
     // The game's EEPROM after its test menu: the defaults, then the
     // difficulty raised a step (the checksum and the count of saves change).
@@ -1415,38 +1295,4 @@ TEST_CASE("arcade settings: the EEPROM checksum and both copies, as the game wri
     std::array<uint16_t, 64> blank;
     blank.fill(0xFFFF);
     CHECK(!tools::ArcadeSettings{blank}.valid());
-}
-
-
-TEST_CASE("Mikhail thank-you audio is seat-specific, stoppable, volume-controlled and saved") {
-    std::vector<uint8_t> program(0x80000, 0), samples(0x1000000, 0);
-    const uint8_t vectors[] = {0, 0, 0x20, 0, 0, 0x60, 1, 0};
-    std::copy(std::begin(vectors), std::end(vectors), program.begin());
-    program[0x100] = 0x60; program[0x101] = 0xFE; // silent 68000 loop
-    m3::SoundBoard board(program, samples);
-    auto command = [&](uint32_t value) {
-        for (int shift : {16, 8, 0}) board.midi_in(static_cast<uint8_t>(value >> shift));
-    };
-    std::vector<int16_t> audio(16000);
-    command(m3::mikhail_thank_you_command(1));
-    board.render(audio.data(), audio.size() / 2);
-    CHECK(std::any_of(audio.begin(), audio.end(), [](int16_t s) { return s != 0; }));
-    command(m3::mikhail_thank_you_command(0, true));
-    m3::State saved;
-    board.state(saved);
-    std::vector<int16_t> expected(2048), resumed(2048);
-    board.render(expected.data(), expected.size() / 2);
-    CHECK(std::any_of(expected.begin(), expected.end(), [](int16_t s) { return s != 0; }));
-    m3::State load(saved.data());
-    board.state(load);
-    CHECK(load.done());
-    board.render(resumed.data(), resumed.size() / 2);
-    CHECK(expected == resumed);
-    board.set_volumes(0, 0);
-    board.render(audio.data(), audio.size() / 2);
-    CHECK(std::all_of(audio.begin(), audio.end(), [](int16_t s) { return s == 0; }));
-    board.set_volumes(100, 100);
-    command(m3::mikhail_thank_you_command(1, true));
-    board.render(audio.data(), audio.size() / 2);
-    CHECK(std::all_of(audio.begin(), audio.end(), [](int16_t s) { return s == 0; }));
 }

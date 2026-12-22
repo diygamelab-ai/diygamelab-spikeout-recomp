@@ -5,11 +5,7 @@
 // ~/.local/share). Options on the command line win over them for that run.
 #pragma once
 
-#include "ui/menu_language.hpp"
-
 #include <SDL3/SDL.h>
-
-#include "live_art_options.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +13,6 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -28,15 +23,12 @@
 namespace tools {
 
 // What a player's keys and pad buttons do, in the I/O board's terms.
-enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Sword, Lightning, ThankYou, Sorry, SPTaunt, Count };
+enum class Action { Coin, Start, Up, Down, Left, Right, Beat, Charge, Jump, Shift, Count };
 constexpr std::size_t kActions = static_cast<std::size_t>(Action::Count);
-constexpr std::size_t kFirstAppeal = static_cast<std::size_t>(Action::ThankYou);
 constexpr std::array<const char*, kActions> kActionNames = {"Coin", "Start", "Up", "Down", "Left",
-                                                            "Right", "Beat", "Charge", "Jump", "Shift", "Sheathe / Draw sword",
-                                                            "Lightning (B+C+J)", "Thank you", "Sorry", "SP taunt"};
+                                                            "Right", "Beat", "Charge", "Jump", "Shift"};
 constexpr std::array<const char*, kActions> kActionKeys = {"coin", "start", "up", "down", "left",
-                                                           "right", "beat", "charge", "jump", "shift", "sword", "lightning",
-                                                           "thank_you", "sorry", "sp_taunt"};
+                                                           "right", "beat", "charge", "jump", "shift"};
 
 // The window's own keys (not the arcade's), the same for every player: a key each and a pad button each (issue 44).
 // The menu's are Esc (always: never lost) and Settings::pad_menu_button.
@@ -44,6 +36,8 @@ enum class Hotkey { Save, Load, Screenshot, Count };
 constexpr std::size_t kHotkeys = static_cast<std::size_t>(Hotkey::Count);
 constexpr std::array<const char*, kHotkeys> kHotkeyNames = {"Save state", "Load state", "Screenshot"};
 constexpr std::array<const char*, kHotkeys> kHotkeyKeys = {"save", "load", "screenshot"};
+constexpr std::array<const char*, 5> kDiyPadActionNames = {"Thank you", "Sorry", "SP taunt", "Lightning (B+C+J)", "Sheathe / Draw sword"};
+constexpr std::array<const char*, 5> kDiyPadActionKeys = {"thank_you", "sorry", "sp_taunt", "lightning", "sword"};
 constexpr std::array<int, kHotkeys> kDefaultHotkeys = {SDL_SCANCODE_F9, SDL_SCANCODE_F10, SDL_SCANCODE_F12};
 // Keys the window keeps for itself: Esc (the menu), F1 / F2 (the arcade's service and test buttons), F5-F8 (the
 // board shown, several cabinets in one window)
@@ -62,16 +56,9 @@ constexpr std::array<int, kActions> kDefaultPad = {
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_UP),   pad_button(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
     pad_button(SDL_GAMEPAD_BUTTON_DPAD_LEFT), pad_button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
     pad_button(SDL_GAMEPAD_BUTTON_SOUTH),     pad_button(SDL_GAMEPAD_BUTTON_WEST),
-    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH),
-    0};
+    pad_button(SDL_GAMEPAD_BUTTON_EAST),      pad_button(SDL_GAMEPAD_BUTTON_NORTH)};
 constexpr bool valid_pad_input(int code) {
     return (code >= 0 && code <= SDL_GAMEPAD_BUTTON_COUNT) || (code >= kPadAxis && code < kPadAxis + SDL_GAMEPAD_AXIS_COUNT * 2);
-}
-
-// Only DIY consumers reject non-existent negative halves of SDL's unipolar triggers.
-constexpr bool valid_diy_pad_input(int code) {
-    return valid_pad_input(code) && code != pad_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, false) &&
-        code != pad_axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, false);
 }
 
 constexpr bool menu_navigation_button(SDL_GamepadButton button) {
@@ -92,8 +79,6 @@ constexpr bool menu_navigation_button(SDL_GamepadButton button) {
 }
 
 struct Settings {
-    ui::MenuLanguage menu_language = ui::MenuLanguage::english;
-    LiveArtProfiles live_art;
     // Display
     int render_scale = 0;  // the 3D's size: 0 Auto (fits the window), else 1-6 times the arcade's 384 lines
     // Picture shape: 0 the arcade's (496 x 384), 1 the window's, 2 16:10, 3 16:9,
@@ -106,15 +91,15 @@ struct Settings {
     bool hud_corners = false;
     bool gpu_3d = true;    // the 3D on the GPU (else in software)
     bool fullscreen = false;
-    bool christmas_decorations = true; // the seasonal character hats
     // The window as it was last left (not fullscreen): its size and place (0 x 0: the first start's, centred; the place
     // kNoPlace: the system's), and whether it was maximised (the size then the one to go back to)
     static constexpr int kNoPlace = -1000000;
     int window_w = 0, window_h = 0, window_x = kNoPlace, window_y = kNoPlace;
     bool window_maximized = false;
     bool show_fps = false; // the frames shown a second, in a corner
-    bool show_friendly_fire = true; // signed-in, in-game received damage totals
     bool show_net = true;  // a network game's seats (players, their connection) under it
+    bool traditional_chinese = false;
+    bool christmas_decorations = true;
     bool check_updates = true; // at each start, ask GitHub whether a newer version is out (src/net/update.hpp)
     bool detailed_log = false; // the network and timing lines in spikeout.log too (SPIKEOUT_NET_DEBUG), from the next start
     // Network play's numbers after each game and the problems the game noticed sent to the project by the game itself
@@ -122,8 +107,6 @@ struct Settings {
     // question; asked again, as the question grew), 2 yes to any problem too (a crash, the start or a game alone standing
     // still; asked at the first start since 2026-11-12)
     int send_reports = -1;
-    int train_bots = 1; // Existing key controls Network Play.
-    int single_train_bots = 0;
     // Smooth motion: a picture each refresh of the screen, the 3D placed
     // between the arcade's last two frames, a frame behind them
     // (m3::CameraBlend, docs/smooth-motion.md). Off (the default): the
@@ -142,18 +125,8 @@ struct Settings {
     std::array<int, 5> layers_softness{0, 25, 100, 100, 100};
     // Sound, in percent: overall (0-100), and the effects and music (0-200) under it
     int volume = 100, sound_volume = 100, music_volume = 100;
-    bool voice_chat = false;
-    int voice_volume = 250; // actual gain 0-500%; displayed 0-200% (100% = 2.5x)
-    bool voice_toggle = false; // mode only; the active microphone state is never saved
-    std::array<int, 9> bot_keys{};
-    std::array<int, 9> bot_buttons{};
-    std::array<bool, 9> invalid_bot_buttons{}; // Load diagnostics only; never serialized.
-    int voice_key = 0;
-    int voice_button = 0;
-    int voice_pad_player = 0; // Owner of the existing single controller binding; old files belong to P1.
     // Network play: the name the others see (clean_name's; empty: this computer's user name)
-    std::string player_name;
-    std::string player_display_name;
+    std::string player_name, display_name;
     // The ROM set: its zip (spikeofe.zip) or the folder of its files, in UTF-8 (empty: not chosen yet; chosen at the
     // first start and in the menu; a folder on the command line goes over it)
     std::string rom_path;
@@ -168,7 +141,9 @@ struct Settings {
     }};
     // Their pads' buttons (pad_input codes, 0: none; the left stick also moves unless an action has one of its axes)
     std::array<std::array<int, kActions>, 2> pad_buttons{{kDefaultPad, kDefaultPad}};
-    // Optional menu button, in addition to the original Esc, Guide, touchpad and Back + Start shortcuts.
+    std::array<std::array<int, kDiyPadActionKeys.size()>, 2> diy_pad_actions{};
+    // One more pad button that opens and closes the menu, on any player's pad (a pad_button code; 0: none, only the
+    // usual ways). Never a menu navigation button nor one of any player's actions.
     int pad_menu_button = 0;
     // The hotkeys (Hotkey): their keys (SDL scancodes) and pad buttons (pad_button codes, any player's pad); 0: none
     std::array<int, kHotkeys> hotkey_keys = kDefaultHotkeys;
@@ -178,57 +153,12 @@ struct Settings {
     static Settings defaults() { return {}; }
 };
 
-// Action bindings belong to one local controller. A shared shortcut is usable
-// on each connected controller where that code does not drive a gameplay action.
-inline std::size_t pad_game_action(const Settings& s, std::size_t player, int code) {
-    if (!code || player >= s.pad_buttons.size()) return kActions;
-    const auto& actions = s.pad_buttons[player];
-    return static_cast<std::size_t>(std::find(actions.begin(), actions.end(), code) - actions.begin());
-}
-inline bool pad_game_input_used(const Settings& s, std::size_t player, int code) {
-    return pad_game_action(s, player, code) != kActions;
-}
-
-inline std::string pad_guid(SDL_Gamepad* pad) {
-    char text[64] = {};
-    SDL_GUIDToString(SDL_GetJoystickGUID(SDL_GetGamepadJoystick(pad)), text, sizeof text);
-    return text;
-}
-
-inline std::array<SDL_Gamepad*, 2> assign_player_pads(const std::vector<SDL_Gamepad*>& connected,
-                                                    const std::array<std::string, 2>& saved_guids,
-                                                    const std::array<SDL_JoystickID, 2>& selected_ids) {
-    std::array<SDL_Gamepad*, 2> pads{};
-    const auto assign = [&](std::size_t player, auto matches) {
-        if (pads[player]) return;
-        for (auto* pad : connected)
-            if (pad != pads[0] && pad != pads[1] && matches(pad)) {
-                pads[player] = pad;
-                return;
-            }
-    };
-    for (std::size_t player = 0; player < pads.size(); ++player)
-        if (selected_ids[player])
-            assign(player, [&](auto* pad) { return SDL_GetGamepadID(pad) == selected_ids[player]; });
-    for (std::size_t player = 0; player < pads.size(); ++player)
-        if (!saved_guids[player].empty())
-            assign(player, [&](auto* pad) { return pad_guid(pad) == saved_guids[player]; });
-    for (std::size_t player = 0; player < pads.size(); ++player)
-        assign(player, [](auto*) { return true; });
-    return pads;
-}
-
-inline std::size_t pad_player(const std::array<SDL_Gamepad*, 2>& pads, SDL_JoystickID id) {
-    const auto it = std::find_if(pads.begin(), pads.end(), [id](SDL_Gamepad* pad) {
-        return pad && SDL_GetGamepadID(pad) == id;
-    });
-    return static_cast<std::size_t>(it - pads.begin());
-}
-
-inline bool pad_shortcut_available(const Settings& s, const std::array<SDL_Gamepad*, 2>& pads,
-                                   SDL_JoystickID id, int code) {
-    const auto player = pad_player(pads, id);
-    return code && player < pads.size() && !pad_game_input_used(s, player, code);
+// Whether a pad input is one of any player's actions (every player, so more players on one computer later are covered
+// by pad_buttons alone)
+inline bool pad_input_used(const Settings& s, int code) {
+    for (const auto& actions : s.pad_buttons)
+        if (std::find(actions.begin(), actions.end(), code) != actions.end()) return true;
+    return false;
 }
 
 // Whether a pad button is a hotkey's (`except`: that one's left out, the one being set)
@@ -238,18 +168,26 @@ inline bool pad_hotkey_used(const Settings& s, int code, std::size_t except = kH
     return false;
 }
 
-// Validate the saved shortcut independently of the controllers connected this launch.
+// Whether a pad button can open the menu: a button (not a stick), not used to move in the menu, nobody's action, no
+// hotkey's
 inline bool menu_button_allowed(const Settings& s, int code) {
     return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT &&
-           !menu_navigation_button(static_cast<SDL_GamepadButton>(code - 1)) &&
+           !menu_navigation_button(static_cast<SDL_GamepadButton>(code - 1)) && !pad_input_used(s, code) &&
            !pad_hotkey_used(s, code);
 }
 
+// The base game keeps precedence if its settings later claim a DIY shortcut button.
+inline bool diy_pad_input_allowed(const Settings& s, int code) {
+    if (code == pad_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, true) || code == pad_axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, true))
+        return !pad_input_used(s, code);
+    return code != s.pad_menu_button && menu_button_allowed(s, code);
+}
+
 // Whether a pad button can be hotkey `h`'s: a button, not one that opens the menu (Guide, the touchpad, the menu
-// button), no other hotkey's
+// button), nobody's action, no other hotkey's
 inline bool hotkey_pad_allowed(const Settings& s, std::size_t h, int code) {
     return code > 0 && code <= SDL_GAMEPAD_BUTTON_COUNT && code != pad_button(SDL_GAMEPAD_BUTTON_GUIDE) &&
-           code != pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD) && code != s.pad_menu_button &&
+           code != pad_button(SDL_GAMEPAD_BUTTON_TOUCHPAD) && code != s.pad_menu_button && !pad_input_used(s, code) &&
            !pad_hotkey_used(s, code, h);
 }
 
@@ -285,7 +223,12 @@ inline std::string clean_name(const std::string& name) {
     return out.substr(first, out.find_last_not_of(' ') - first + 1);
 }
 
-inline std::string user_data_folder() {
+// The data folder, ending in a separator.
+inline std::string data_folder() {
+    if (const char* base = SDL_GetBasePath()) {
+        const std::string here = base;
+        if (std::ifstream(here + "portable.txt")) return here;
+    }
     std::string path;
     if (char* pref = SDL_GetPrefPath("spikeout-recomp", "Spikeout")) {
         path = pref;
@@ -294,16 +237,7 @@ inline std::string user_data_folder() {
     return path;
 }
 
-// The data folder, ending in a separator.
-inline std::string data_folder() {
-    if (const char* base = SDL_GetBasePath()) {
-        const std::string here = base;
-        if (std::ifstream(std::filesystem::u8path(here + "portable.txt"))) return here;
-    }
-    return user_data_folder();
-}
-
-inline Settings load_settings(const std::filesystem::path& path) {
+inline Settings load_settings(const std::string& path) {
     Settings s;
     std::ifstream in(path);
     std::map<std::string, std::string> v;
@@ -324,20 +258,6 @@ inline Settings load_settings(const std::filesystem::path& path) {
     auto get_bool = [&](const char* key, bool& out) {
         if (auto it = v.find(key); it != v.end()) out = it->second == "1" || it->second == "on" || it->second == "true";
     };
-    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
-        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
-        auto& art = s.live_art[i];
-        int mode = 0;
-        if (i < kLiveFighterFolders.size()) {
-            get("live_art_mode", mode, 0, static_cast<int>(LiveArtMode::gif));
-            get("live_art_seconds", art.seconds, 1, 60);
-        }
-        get((prefix + "_mode").c_str(), mode, 0, static_cast<int>(LiveArtMode::gif));
-        get((prefix + "_seconds").c_str(), art.seconds, 1, 60);
-        art.mode = static_cast<LiveArtMode>(mode);
-    }
-    if (const auto it = v.find("menu_language"); it != v.end() && it->second == "zh-Hant")
-        s.menu_language = ui::MenuLanguage::traditional_chinese;
     get("render_scale", s.render_scale, 0, 6);
     get("picture_shape", s.picture_shape, 0, 4);
     get("antialiasing", s.antialiasing, 1, 4);
@@ -346,7 +266,6 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("smooth_motion", s.smooth_motion);
     get_bool("gpu_3d", s.gpu_3d);
     get_bool("fullscreen", s.fullscreen);
-    get_bool("christmas_decorations", s.christmas_decorations);
     get("window_w", s.window_w, 0, 16384);
     get("window_h", s.window_h, 0, 16384);
     get("window_x", s.window_x, Settings::kNoPlace, 65536);
@@ -354,19 +273,17 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get_bool("window_maximized", s.window_maximized);
     get_bool("show_fps", s.show_fps);
     get_bool("show_net", s.show_net);
-    get_bool("show_friendly_fire", s.show_friendly_fire);
     get_bool("check_updates", s.check_updates);
+    get_bool("traditional_chinese", s.traditional_chinese);
+    if (auto entry = v.find("display_name"); entry != v.end()) s.display_name = entry->second;
+    get_bool("christmas_decorations", s.christmas_decorations);
     get_bool("detailed_log", s.detailed_log);
     get("send_reports", s.send_reports, -1, 2);
-    get("train_bots", s.train_bots, 0, 1);
-    get("single_train_bots", s.single_train_bots, 0, 1);
     get("crt_colours", s.crt_colours, 0, 5);
     get("speakers", s.speakers, 0, 2);
     if (auto it = v.find("front_output"); it != v.end()) s.front_output = it->second;
     if (auto it = v.find("rear_output"); it != v.end()) s.rear_output = it->second;
     if (auto it = v.find("player_name"); it != v.end()) s.player_name = clean_name(it->second);
-    if (auto it = v.find("player_display_name"); it != v.end())
-        s.player_display_name = it->second;
     if (auto it = v.find("rom_path"); it != v.end()) s.rom_path = it->second;
     if (auto it = v.find("jit_cache"); it != v.end()) s.jit_cache = it->second;
     get("screen_filter", s.screen_filter, 0, 2);
@@ -376,51 +293,9 @@ inline Settings load_settings(const std::filesystem::path& path) {
     get("volume", s.volume, 0, 100);
     get("sound_volume", s.sound_volume, 0, 200);
     get("music_volume", s.music_volume, 0, 200);
-    get_bool("voice_chat", s.voice_chat);
-    get_bool("voice_toggle", s.voice_toggle);
-    get("voice_volume", s.voice_volume, 0, 500);
-    for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
-        get(("bot_key_" + std::to_string(i)).c_str(), s.bot_keys[i], 0, SDL_SCANCODE_COUNT - 1);
-        const std::string name = "bot_button_" + std::to_string(i);
-        if (const auto it = v.find(name); it != v.end()) {
-            const auto& text = it->second;
-            int code = 0;
-            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-            if (error == std::errc{} && end == text.data() + text.size() && valid_diy_pad_input(code)) s.bot_buttons[i] = code;
-            else {
-                s.invalid_bot_buttons[i] = true;
-                std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
-            }
-        }
-    }
-    get("voice_key", s.voice_key, 0, SDL_SCANCODE_COUNT - 1);
-    get("voice_pad_player", s.voice_pad_player, 0, 1);
-    if (auto it = v.find("voice_button"); it != v.end()) {
-        const auto& text = it->second;
-        int code = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-        if (error == std::errc{} && end == text.data() + text.size() && valid_diy_pad_input(code)) s.voice_button = code;
-        else std::fprintf(stderr, "settings: invalid voice_button; binding disabled\n");
-    }
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a)
             get(("p" + std::to_string(p + 1) + "_" + kActionKeys[a]).c_str(), s.keys[p][a], 0, SDL_SCANCODE_COUNT - 1);
-    // DIY-only preprocessing: keep the original shared parser below unchanged.
-    // Invalid DIY pad text must not reach atoi, including overflowing integers.
-    for (std::size_t p = 0; p < 2; ++p)
-        for (std::size_t a = static_cast<std::size_t>(Action::Sword); a < kActions; ++a) {
-            const std::string name = "p" + std::to_string(p + 1) + "_pad_" + kActionKeys[a];
-            if (auto it = v.find(name); it != v.end()) {
-                const auto& text = it->second;
-                int code = 0;
-                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-                if (error != std::errc{} || end != text.data() + text.size() || !valid_diy_pad_input(code)) {
-                    it->second = "0";
-                    std::fprintf(stderr, "settings: invalid %s; binding disabled\n", name.c_str());
-                }
-            }
-        }
-    // End DIY-only preprocessing.
     for (std::size_t p = 0; p < 2; ++p) {
         const std::string pre = "p" + std::to_string(p + 1) + "_pad";
         if (auto it = v.find(pre); it != v.end()) s.pads[p] = it->second;
@@ -447,24 +322,29 @@ inline Settings load_settings(const std::filesystem::path& path) {
     for (std::size_t h = 0; h < kHotkeys; ++h) {
         const int key = std::exchange(s.hotkey_keys[h], 0), pad = std::exchange(s.hotkey_pads[h], 0);
         if (hotkey_key_allowed(s, h, key)) s.hotkey_keys[h] = key;
-        else {
-            // Legacy DIY actions must not displace an original window hotkey.
-            auto original = s;
-            for (auto& keys : original.keys)
-                std::fill(keys.begin() + static_cast<std::size_t>(Action::Sword), keys.end(), 0);
-            if (hotkey_key_allowed(original, h, key)) s.hotkey_keys[h] = key;
-        }
         if (hotkey_pad_allowed(s, h, pad)) s.hotkey_pads[h] = pad;
     }
+    for (std::size_t p = 0; p < s.diy_pad_actions.size(); ++p)
+        for (std::size_t a = 0; a < kDiyPadActionKeys.size(); ++a) {
+            const std::string player = std::to_string(p + 1);
+            const std::string action = kDiyPadActionKeys[a];
+            const auto current = v.find("diy_pad_" + player + "_" + action);
+            const auto entry = current == v.end() ? v.find("p" + player + "_pad_" + action) : current;
+            if (entry == v.end()) continue;
+            const auto& text = entry->second;
+            int code = 0;
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
+            if (error == std::errc{} && end == text.data() + text.size() && diy_pad_input_allowed(s, code) &&
+                std::find(s.diy_pad_actions[p].begin(), s.diy_pad_actions[p].end(), code) == s.diy_pad_actions[p].end())
+                s.diy_pad_actions[p][a] = code;
+        }
     return s;
 }
 
 // The settings as settings.ini has them
 inline std::string settings_text(const Settings& s) {
-    const auto defaults = Settings::defaults();
     std::ostringstream o;
     o << "# Spikeout recomp settings (the in-game menu writes this file)\n";
-    o << "menu_language = " << (s.menu_language == ui::MenuLanguage::traditional_chinese ? "zh-Hant" : "en") << "\n";
     o << "render_scale = " << s.render_scale << "\n";
     o << "picture_shape = " << s.picture_shape << "\n";
     o << "antialiasing = " << s.antialiasing << "\n";
@@ -473,7 +353,6 @@ inline std::string settings_text(const Settings& s) {
     o << "smooth_motion = " << (s.smooth_motion ? 1 : 0) << "\n";
     o << "gpu_3d = " << (s.gpu_3d ? 1 : 0) << "\n";
     o << "fullscreen = " << (s.fullscreen ? 1 : 0) << "\n";
-    o << "christmas_decorations = " << (s.christmas_decorations ? 1 : 0) << "\n";
     o << "window_w = " << s.window_w << "\n";
     o << "window_h = " << s.window_h << "\n";
     o << "window_x = " << s.window_x << "\n";
@@ -481,23 +360,16 @@ inline std::string settings_text(const Settings& s) {
     o << "window_maximized = " << (s.window_maximized ? 1 : 0) << "\n";
     o << "show_fps = " << (s.show_fps ? 1 : 0) << "\n";
     o << "show_net = " << (s.show_net ? 1 : 0) << "\n";
-    o << "show_friendly_fire = " << (s.show_friendly_fire ? 1 : 0) << "\n";
+    o << "traditional_chinese = " << s.traditional_chinese << "\n";
+    if (!s.display_name.empty()) o << "display_name = " << s.display_name << "\n";
+    o << "christmas_decorations = " << s.christmas_decorations << "\n";
     o << "check_updates = " << (s.check_updates ? 1 : 0) << "\n";
-    for (std::size_t i = 0; i < s.live_art.size(); ++i) {
-        const auto& art = s.live_art[i];
-        const std::string prefix = std::string("live_art_") + kLiveArtFolders[i];
-        o << prefix << "_mode = " << static_cast<int>(art.mode) << "\n";
-        o << prefix << "_seconds = " << art.seconds << "\n";
-    }
     o << "detailed_log = " << (s.detailed_log ? 1 : 0) << "\n";
-    o << "train_bots = " << s.train_bots << "\n";
-    o << "single_train_bots = " << s.single_train_bots << "\n";
     o << "send_reports = " << s.send_reports << "\n";
     o << "speakers = " << s.speakers << "\n";
     o << "front_output = " << s.front_output << "\n";
     o << "rear_output = " << s.rear_output << "\n";
     o << "player_name = " << s.player_name << "\n";
-    o << "player_display_name = " << s.player_display_name << "\n";
     o << "rom_path = " << s.rom_path << "\n";
     o << "jit_cache = " << s.jit_cache << "\n";
     o << "crt_colours = " << s.crt_colours << "\n";
@@ -508,18 +380,6 @@ inline std::string settings_text(const Settings& s) {
     o << "volume = " << s.volume << "\n";
     o << "sound_volume = " << s.sound_volume << "\n";
     o << "music_volume = " << s.music_volume << "\n";
-    o << "voice_chat = " << (s.voice_chat ? 1 : 0) << "\n";
-    o << "voice_volume = " << s.voice_volume << "\n";
-    o << "voice_toggle = " << (s.voice_toggle ? 1 : 0) << "\n";
-    for (std::size_t i = 0; i < s.bot_keys.size(); ++i) {
-        if (s.bot_keys[i] != defaults.bot_keys[i]) o << "bot_key_" << i << " = " << s.bot_keys[i] << "\n";
-        if (s.bot_buttons[i]) o << "bot_button_" << i << " = " << s.bot_buttons[i] << "\n";
-    }
-    o << "voice_key = " << s.voice_key << "\n";
-    o << "voice_key_revision = 1\n";
-    o << "pad_defaults_revision = 1\n";
-    o << "voice_button = " << s.voice_button << "\n";
-    o << "voice_pad_player = " << s.voice_pad_player << "\n";
     for (std::size_t p = 0; p < 2; ++p)
         for (std::size_t a = 0; a < kActions; ++a) o << "p" << p + 1 << "_" << kActionKeys[a] << " = " << s.keys[p][a] << "\n";
     for (std::size_t p = 0; p < 2; ++p) {
@@ -527,6 +387,9 @@ inline std::string settings_text(const Settings& s) {
         for (std::size_t a = 0; a < kActions; ++a)
             o << "p" << p + 1 << "_pad_" << kActionKeys[a] << " = " << s.pad_buttons[p][a] << "\n";
     }
+    for (std::size_t p = 0; p < s.diy_pad_actions.size(); ++p)
+        for (std::size_t a = 0; a < kDiyPadActionKeys.size(); ++a)
+            o << "diy_pad_" << p + 1 << "_" << kDiyPadActionKeys[a] << " = " << s.diy_pad_actions[p][a] << "\n";
     if (s.pad_menu_button) o << "pad_menu_button = " << s.pad_menu_button << "\n";
     for (std::size_t h = 0; h < kHotkeys; ++h) {
         o << "hotkey_" << kHotkeyKeys[h] << " = " << s.hotkey_keys[h] << "\n";
@@ -535,7 +398,7 @@ inline std::string settings_text(const Settings& s) {
     return o.str();
 }
 
-inline bool save_settings(const std::filesystem::path& path, const Settings& s) {
+inline bool save_settings(const std::string& path, const Settings& s) {
     std::ofstream out(path, std::ios::trunc);
     out << settings_text(s);
     return static_cast<bool>(out);

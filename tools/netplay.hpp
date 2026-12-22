@@ -4,6 +4,7 @@
 // others' come in from the session; a player who drops stands idle.
 #pragma once
 
+#include "lobby_room_code.hpp"
 #include "arcade_settings.hpp"
 #include "board_backup.hpp"
 #include "input_table.hpp"
@@ -37,10 +38,8 @@
 
 namespace tools {
 
-// Rooms with extra fighters must agree on their character rules before joining.
-// Rule 0E keeps Mikhail's personal sword on the mirrored gesture hand.
-inline constexpr uint64_t mikhail_room_build(uint64_t normal_build) {
-    return normal_build ^ 0x4D696B6861696C0Eull;
+inline constexpr uint64_t mikhail_room_build(uint64_t normal) {
+    return normal ^ 0x4D696B6861696C0Eull;
 }
 
 // What two machines must share to play together: the ROMs (sampled) and
@@ -222,7 +221,7 @@ public:
         };
         // (a quiet player: guessed as far as the long window meanwhile, standing still: the game goes on)
         cb.quiet = [this](uint8_t seat, bool quiet) { table_.set_quiet(seat, quiet); };
-        cb.idle = [this](uint8_t seat, uint64_t frame, uint64_t retire_from) { // (its inputs none from there come as anyone's)
+        cb.idle = [this](uint8_t seat, uint64_t frame) { // (its inputs none from there come as anyone's)
             // (and are none here at once: they come as far as the authority's own, and one board a PC reads the other
             // cabinets' a frame or so ahead of its own: with no input delay, a wait for frames made only as ours are)
             // (a player vanished: its last input held net::kDropHeld frames first, as the session fills it and as every
@@ -232,22 +231,15 @@ public:
                 std::lock_guard guard(lock_);
                 ended = seat < inputs_ended_.size() && inputs_ended_[seat];
             }
-            const uint64_t last_frames = ended || retire_from ? 0 : ::net::kDropHeld;
-            InputTable::Inputs held{};
-            if (retire_from) held.bank1 = ::net::kRetireCabinetInput[1];
-            const uint64_t hold_from = retire_from ? retire_from : frame;
-            table_.hold_from(seat, hold_from, held, last_frames);
-            keeper_.hold_from(seat, hold_from, last_frames, held);
+            const uint64_t last_frames = ended ? 0 : ::net::kDropHeld;
+            table_.hold_from(seat, frame, {}, last_frames);
+            keeper_.hold_from(seat, frame, last_frames);
             {
                 std::lock_guard guard(lock_);
                 gone_.push_back({seat, frame});
                 if (seat < absent_.size()) absent_[seat] = true;
             }
             changed_.notify_all(); // (a wait for its board ends)
-        };
-        cb.vacated = [this](uint8_t seat, uint64_t frame) {
-            table_.hold_until(seat, frame, true);
-            keeper_.hold_until(seat, frame, true);
         };
         cb.taken = [this](uint8_t seat, uint64_t frame) { // (a player's again: its board asked of its machine as any)
             {
@@ -286,9 +278,6 @@ public:
         cb.log = [this](const std::string& s) {
             if (log_) log_(s);
         };
-        // (the log file's only: through log_ the window's room page showed it, "a send failed: system error 65" in place of
-        // "waiting for players" on an iPad whose room was open and fine, 2026-12-13)
-        cb.detail = [](const std::string& s) { std::printf("net: %s\n", s.c_str()); };
         cb.report_wanted = [this](uint8_t seat, uint64_t frame, std::string why) { // (the host: a joiner's error just after joining)
             const std::string who = seat >= ::net::kMaxSeats ? "a spectator" : "seat " + std::to_string(seat + 1);
             const std::string what = who + " saw the game's Communication error just after joining, at frame " + std::to_string(frame) +
@@ -1124,42 +1113,33 @@ inline void lobby_pump(net::LobbyClient& lobby, net::Session& session) {
         if ((*m)["t"].as_string() == "joiner") session.expect(parse_addresses((*m)["candidates"]), (*m)["country"].as_string());
 }
 
-// A headless host's current roster after its listing was restored. This is
-// sampled only on restoration; it adds no polling to the gameplay threads.
-inline void lobby_refresh_counts(net::LobbyClient& lobby, const net::Session& session) {
-    int taken = 0;
-    for (const auto& player : session.players()) taken += !player.empty();
-    net::Json state = net::Json::object();
-    state.set("t", "update");
-    state.set("taken", taken);
-    state.set("started", session.running());
-    state.set("watchers", static_cast<int>(session.watching()));
-    lobby.send(state);
-}
-
-// Introductions exchange addresses only. A game join is a subsequent Session operation.
-inline void lobby_introduce(net::LobbyClient& lobby, const net::Session& session, const std::string& code, bool watch) {
-    net::Json m = net::Json::object();
-    m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
-    if (watch) m.set("watch", true);
-    m.set("candidates", address_list(session.candidates()));
-    lobby.send(m);
-}
-
 // Joins the game with this code (the session listening, its addresses found).
 // (`watch`: as a spectator, Session::watch; the lobby lets one into a full game)
 inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t build, const std::string& code,
                        const std::string& name, std::string& error, bool watch = false,
-                       uint64_t expected_session = 0, net::Session::JoinMode mode = net::Session::JoinMode::any,
-                       const std::optional<net::Address>& local_host = {}, bool* other_build = nullptr) {
-    if (other_build) *other_build = false;
-    lobby_introduce(lobby, session, code, watch);
-    const auto joining = lobby.wait_for("joining", 10000);
+                       std::span<const uint64_t> profiles = {}, unsigned* profile = nullptr,
+                       const ListedRoom* listed_room = nullptr) {
+    net::Json m = net::Json::object();
+    m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(session.port()));
+    if (watch) m.set("watch", true);
+    m.set("candidates", address_list(session.candidates()));
+    unsigned selected = profile ? *profile : 0;
+    const auto joining = ask_room_by_code(lobby, m, name, "", profiles, selected);
     if (!joining || (*joining)["t"].as_string() != "joining") {
         error = joining ? (*joining)["why"].as_string() : "the lobby didn't answer";
-        if (other_build)
-            *other_build = error == "that game is on another version" || error.starts_with("that game is on version ");
         return false;
+    }
+    if (listed_room && !listed_room->matches(*joining)) {
+        error = kListedRoomGone;
+        return false;
+    }
+    if (profile && selected != *profile) {
+        build = profiles[selected];
+        if (!session.select_join_build(build, (selected & 1u) != 0)) {
+            error = "Can't select the room's game rules.";
+            return false;
+        }
+        *profile = selected;
     }
     net::GameInfo game;
     game.session = std::strtoull((*joining)["session"].as_string().c_str(), nullptr, 16);
@@ -1167,12 +1147,7 @@ inline bool lobby_join(net::LobbyClient& lobby, net::Session& session, uint64_t 
     game.name = (*joining)["name"].as_string();
     game.seats = static_cast<uint8_t>((*joining)["seats"].as_number(2));
     game.candidates = parse_addresses((*joining)["candidates"]);
-    if (local_host) game.host = *local_host;
-    if (expected_session && game.session != expected_session) {
-        error = "the room code now belongs to another game";
-        return false;
-    }
-    if (!(watch ? session.watch(game, name) : session.join(game, name, mode))) {
+    if (!(watch ? session.watch(game, name) : session.join(game, name))) {
         error = session.error();
         return false;
     }

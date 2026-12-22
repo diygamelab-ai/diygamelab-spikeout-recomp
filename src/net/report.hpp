@@ -5,16 +5,21 @@
 // Each call blocks (the window runs it on a thread of its own).
 #pragma once
 
-#include <functional>
-
-#include <atomic>
-#include <cstdint>
-#include <optional>
-#include <stop_token>
 #include <string>
 #include <vector>
 
 namespace net::report {
+
+#ifdef SPIKEOUT_GITHUB_CLIENT_ID
+constexpr const char* kClientId = SPIKEOUT_GITHUB_CLIENT_ID; // (the GitHub App's: public, no secret with the device flow)
+#else
+constexpr const char* kClientId = "";
+#endif
+#ifdef SPIKEOUT_REPORT_REPO
+constexpr const char* kRepo = SPIKEOUT_REPORT_REPO; // owner/name
+#else
+constexpr const char* kRepo = "tastyrepublic/spikeout-recomp";
+#endif
 
 struct Report {
     std::string title, body;           // the issue (Markdown)
@@ -30,7 +35,7 @@ struct Sent {
     std::string error; // why not, in plain words
 };
 
-bool available(); // automatic reports have an explicit upload endpoint
+bool available(); // built with libcurl (the internet)
 bool can_log_in(); // a GitHub App's client ID built in
 
 // GitHub's device flow: the code the player types on the page given, then asked for every `interval` seconds until
@@ -63,36 +68,11 @@ struct Issue {
 };
 Issue fetch_issue(int number, const std::string& token);
 
-// Sends diagnostics to the configured report endpoint when the player allows it.
+// Sent to the project's lobby by the game itself, when the player allows it (tools/problem_report.hpp, part 2): `what`
+// "stats" (a game's numbers, JSON) or "problem" (a problem bundle, locked to the owner's key). The lobby's address is the
+// build's (SPIKEOUT_LOBBY_URL, its https form; SPIKEOUT_UPLOAD_URL for tests). Blocks: a thread of its own.
 Sent upload(const std::string& what, const std::string& body, const std::string& type, const std::string& version);
 // Any upload going on stops at once (the window closing: it never waits for one), and none starts after.
 void cancel_uploads();
-
-inline constexpr std::size_t kSupportZipLimit = 32u * 1024 * 1024;
-inline constexpr std::size_t kReportPartLimit = 8u * 1024 * 1024;
-struct SupportReceipt {
-    uint64_t next = 0;
-    bool complete = false;
-    int number = 0;
-};
-std::optional<SupportReceipt> support_part(const std::string& match, const std::string& request,
-    const std::string& recording, const std::string& range, bool final, const std::string& version,
-    const std::string& game, const std::string& digest, uint64_t total, uint64_t offset,
-    const std::string* body = nullptr, const std::function<bool()>& idle = {});
-bool support_available();
-struct ReplayReceipt {
-    uint64_t next = 0;
-    bool complete = false;
-    bool identity = false;
-};
-std::optional<ReplayReceipt> training_progress(const std::string& id, const std::string& digest, uint64_t total,
-                                               std::stop_token stop, const std::atomic<bool>& enabled, const std::function<bool()>& idle = {});
-std::optional<ReplayReceipt> send_training_part(const std::string& id, const std::string& digest,
-                                               uint64_t total, uint64_t offset, const std::string& body,
-                                               const std::string& token, const std::string& network_name,
-                                               std::stop_token stop, const std::atomic<bool>& enabled, const std::function<bool()>& idle = {});
-Sent send_support(const std::string& body, const std::string& match, const std::string& request,
-                  const std::string& recording, const std::string& range, bool final,
-                  const std::string& version, const std::string& game);
 
 } // namespace net::report

@@ -115,7 +115,6 @@ div { display: block; }
 .row .thumb { flex: 0 0 auto; width: 72dp; height: 54dp; margin-right: 14dp; border: 1dp #000000; }
 .row .thumb.none { background-color: #1a1c22; }
 .row.tall .label { display: block; }
-.row .room-access { font-size: 17dp; }
 .row .line { display: block; }
 .row .detail { display: block; font-size: 17dp; line-height: 22dp; color: #b8a8a2; }
 .row.selected .detail { color: #3a1a10; }
@@ -137,7 +136,7 @@ div { display: block; }
 .row .value.pvalue { flex: 0 0 auto; width: 190dp; }
 /* A slider (the volumes): the same bar, taller to be pressed and dragged. Past 100% (the arcade's level) the fill
    turns orange (the owner's choice of the mockups, D: no mark), so that it's clear the level goes past it. */
-.row .pbar.slider { position: relative; flex: 0 1 auto; width: 220dp; min-width: 100dp; height: 16dp; margin-top: 7dp; border-radius: 8dp; }
+.row .pbar.slider { position: relative; flex: 0 0 auto; width: 220dp; height: 16dp; margin-top: 7dp; border-radius: 8dp; }
 .row .value.svalue { flex: 0 0 auto; width: 100dp; } /* (all the sliders the same length, lined up) */
 .row .slider .pfill { position: absolute; left: 0; top: 0; }
 .row .slider .pfill .gt { border-radius: 7dp 0dp 0dp 0dp; }
@@ -196,7 +195,7 @@ div { display: block; }
 .rs.me { border-color: #ff6a1f; }
 .rs.sel { background-color: #3a2a1e; border-color: #ffd0a0; }
 .rs.out { border-color: #3a3436; background-color: #1a1b1f; color: #55565c; }
-.rn { position: absolute; width: 90dp; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15dp; color: #e6d3cc; }
+.rn { position: absolute; width: 90dp; text-align: center; font-size: 15dp; color: #e6d3cc; }
 .rn.out { color: #55565c; }
 .rt { position: absolute; width: 56dp; height: 18dp; line-height: 18dp; text-align: center; font-size: 14dp; color: #ffffff;
 	background-color: #16171bdd; border-radius: 4dp; }
@@ -223,12 +222,6 @@ div { display: block; }
 	font-weight: 500;
 	color: #c99a8a;
 }
-
-/* Keep four player lines and the selected room's help below the scrollable list. */
-#rows.room-roster { max-height: 416dp; }
-#note.room-roster { height: 112dp; }
-#note .room-player { display: block; white-space: nowrap; }
-#note .room-status { display: block; margin-top: 4dp; }
 
 #hint {
 	margin-top: 8dp;

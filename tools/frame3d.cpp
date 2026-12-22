@@ -1,7 +1,7 @@
 // frame3d: draws a 3D frame dump (docs/frame-dump.md) with our renderers, as tools/supermodel's patched Supermodel
 // draws the same dump with its own, to compare the two (tools/compare-supermodel.ps1).
 //
-//   frame3d ROMS DUMP [--renderer gpu|software] [--scale N] [--png OUT.png] [--models OUT.txt] [--poses OUT.txt]
+//   frame3d ROMS DUMP [--renderer gpu|software] [--scale N] [--png OUT.png] [--models OUT.txt]
 //
 // ROMS: the ROM set (a folder or spikeofe.zip), for the models and textures in VROM. --png: the 3D alone, over black
 // (default DUMP with .png). --models: each model drawn, in drawing order (its address, viewport, polygons, where its
@@ -42,33 +42,15 @@ bool write_models(const std::string& path, const m3::Real3dScene& scene) {
     return true;
 }
 
-bool write_poses(const std::string& path, const m3::Real3dScene& scene) {
-    FILE* f = std::fopen(path.c_str(), "w");
-    if (!f) return false;
-    std::fprintf(f, "# address viewport path and sixteen column-major model-to-eye floats; no ROM polygons or textures\n");
-    for (size_t i = 0; i < scene.viewports.size(); ++i) {
-        const auto& v = scene.viewports[i];
-        std::fprintf(f, "# viewport %zu %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
-                     i, v.x, v.y, v.width, v.height, v.left, v.right, v.bottom, v.top);
-    }
-    for (const auto& m : scene.models) {
-        std::fprintf(f, "%06x %u %08x", m.address, static_cast<unsigned>(m.viewport), m.path);
-        for (float v : m.matrix.m) std::fprintf(f, " %.9g", v);
-        std::fputc('\n', f);
-    }
-    std::fclose(f);
-    return true;
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: frame3d ROMS DUMP [--renderer gpu|software] [--scale N] [--png OUT.png] [--models OUT.txt] [--poses OUT.txt]\n");
+        std::fprintf(stderr, "usage: frame3d ROMS DUMP [--renderer gpu|software] [--scale N] [--png OUT.png] [--models OUT.txt]\n");
         return 2;
     }
     const std::string roms_path = argv[1], dump_path = argv[2];
-    std::string renderer = "gpu", png, models, poses;
+    std::string renderer = "gpu", png, models;
     int scale = 1;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -76,7 +58,6 @@ int main(int argc, char** argv) {
         else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
         else if (a == "--png" && i + 1 < argc) png = argv[++i];
         else if (a == "--models" && i + 1 < argc) models = argv[++i];
-        else if (a == "--poses" && i + 1 < argc) poses = argv[++i];
         else {
             std::fprintf(stderr, "frame3d: unknown option %s\n", a.c_str());
             return 2;
@@ -150,10 +131,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("frame3d: the models drawn -> %s\n", models.c_str());
-    }
-    if (!poses.empty() && !write_poses(poses, scene)) {
-        std::fprintf(stderr, "frame3d: can't write %s\n", poses.c_str());
-        return 1;
     }
     return 0;
 }

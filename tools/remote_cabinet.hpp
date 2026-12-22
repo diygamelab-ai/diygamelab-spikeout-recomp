@@ -485,15 +485,6 @@ public:
         settle();
         if (Remote* r = find(seat); r && r->shadowed && !r->hand_back_asked) r->hand_back_asked = true, r->stop_after = 0;
     }
-    // A shadow can stay here if its hand-back has yet to choose a stop point.
-    bool keep_shadow(std::size_t seat) {
-        settle();
-        Remote* r = find(seat);
-        if (!r || !r->shadowed || r->stop_after) return false;
-        r->hand_back_asked = false;
-        r->speak_asked = false;
-        return true;
-    }
     uint32_t stop_after(std::size_t seat) {
         const Remote* r = find(seat);
         return r && r->shadowed ? r->stop_after : 0;

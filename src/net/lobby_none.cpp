@@ -7,13 +7,11 @@ bool LobbyClient::available() { return false; }
 LobbyClient::LobbyClient() = default;
 LobbyClient::~LobbyClient() = default;
 std::string LobbyClient::error() const { return "built without the internet lobby"; }
-std::optional<std::string> LobbyClient::take_relisted_code() { return std::nullopt; }
 void LobbyClient::connect(const std::string&, const std::string&, const std::string&, const std::string&) { failed_ = true; }
 void LobbyClient::send(const Json&) {}
 std::optional<Json> LobbyClient::next(int) { return std::nullopt; }
 std::optional<Json> LobbyClient::wait_for(const std::string&, int) { return std::nullopt; }
 void LobbyClient::run(std::string, std::string) {}
-bool LobbyClient::connection(const std::string&, const std::string&, bool) { return false; }
 
 } // namespace net
 

@@ -1,0 +1,377 @@
+name: DIY 0.2.159 four-platform artifacts
+
+# Build review artifacts from the 0.2.159 test branch, without creating a release.
+on:
+  push:
+    branches: [codex/test-build-0.2.159]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diy-0.2.159-four-platforms-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: '0.2.159'
+  UPSTREAM_BASE: '877a07fb4fd1be55830db2f4d6c634e2f6ca57eb'
+  OPENSSL_VERSION: 3.5.9
+  OPENSSL_SHA256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            ssl: darwin64-arm64-cc
+            cache: macos-arm64-13.3
+            llvm: macos-15-arm64-13.3
+            arch: arm64
+            encoder: .ffmpeg/ffmpeg
+          - runner: macos-15-intel
+            platform: macos-x64
+            ssl: darwin64-x86_64-cc
+            cache: macos-x64-13.3
+            llvm: macos-15-intel-x64-13.3
+            arch: x86_64
+            encoder: .ffmpeg/bin/ffmpeg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      LLVM_ROOT: ${{ github.workspace }}/.llvm
+      SSL_ROOT: ${{ github.workspace }}/.openssl
+      MACOSX_DEPLOYMENT_TARGET: '13.3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Ninja
+        run: brew install ninja
+      - name: OpenSSL from the cache
+        id: ssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SSL_ROOT }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ matrix.cache }}
+      # (built in: Homebrew's, which CMake would find, isn't on the players' Macs)
+      - name: OpenSSL
+        if: steps.ssl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o ssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  ssl.tar.gz" | shasum -a 256 -c
+          tar -xzf ssl.tar.gz && cd "openssl-$OPENSSL_VERSION"
+          ./Configure ${{ matrix.ssl }} no-shared no-tests no-docs "--prefix=$SSL_ROOT" --libdir=lib
+          make -j3 && make install_sw && cp LICENSE.txt "$SSL_ROOT/"
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-${{ matrix.llvm }}-${{ hashFiles('cmake/llvm.cmake') }}
+      - name: Configure (LLVM built here when not in the cache)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE
+          -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
+          -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
+          -DSPIKEOUT_LLVM_JOBS=3
+          "-DOPENSSL_ROOT_DIR=$SSL_ROOT" -DOPENSSL_USE_STATIC_LIBS=TRUE
+          -DSPIKEOUT_LLVM_JIT=ON "-DSPIKEOUT_LLVM_ROOT=$LLVM_ROOT" "-DSPIKEOUT_VERSION=$VERSION"
+      - name: LLVM's build logs (when it failed)
+        if: failure()
+        run: tail -n 80 "$LLVM_ROOT"/*.log || true
+      - name: LLVM into the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: rm -rf "$LLVM_ROOT"/*.tar.xz "$LLVM_ROOT"/work-* "$LLVM_ROOT"/*.log
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build build --parallel 3 --target spikeout-jit
+      - name: What it needs from the system
+        run: otool -L build/spikeout-jit
+      - name: Prepare the shipped Apple Silicon FFmpeg
+        if: matrix.platform == 'macos-arm64'
+        run: python3 tools/prepare-0.2.122-encoder.py macos-arm64 .ffmpeg
+      - name: Build standalone Intel FFmpeg
+        if: matrix.platform == 'macos-x64'
+        run: bash tools/build-intel-ffmpeg.sh
+      - name: Pack
+        run: FFMPEG_BINARY="$PWD/${{ matrix.encoder }}" FFMPEG_NOTICES="$PWD/.ffmpeg/FFMPEG-NOTICES.txt" OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-diy-test.sh "$VERSION" ${{ matrix.platform }} build/spikeout-jit build "out/diygamelab-$VERSION"
+      - name: Verify macOS archive and record build information
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          package="diygamelab-spikeout-recomp-$VERSION-$PLATFORM.zip"
+          release_dir="out/diygamelab-$VERSION"
+          unzip -t "$release_dir/$package"
+          mkdir verify
+          ditto -x -k "$release_dir/$package" verify
+          app="verify/${package%.zip}/Spikeout Local Multiplayer.app"
+          game="$app/Contents/MacOS/spikeout"
+          encoder="$app/Contents/MacOS/ffmpeg"
+          test "$(lipo -archs "$game")" = "$EXPECTED_ARCH"
+          test "$(lipo -archs "$encoder")" = "$EXPECTED_ARCH"
+          test -s "$app/Contents/Resources/FFMPEG-NOTICES.txt"
+          test -x "verify/${package%.zip}/Launch Multiplayer.command"
+          codesign --verify --deep --strict "$app"
+          python3 tools/verify-macos-dependencies.py "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          test "$("$game" --version)" = "spikeout $VERSION"
+          "$encoder" -hide_banner -encoders | grep h264_videotoolbox
+          "$encoder" -hide_banner -protocols | grep -Fx '  rtmps'
+          game_minos=$(vtool -show-build "$game" | awk '$1 == "minos" { print $2 }')
+          encoder_minos=$(otool -l "$encoder" | awk '
+            $1 == "cmd" { legacy = ($2 == "LC_VERSION_MIN_MACOSX") }
+            $1 == "minos" || (legacy && $1 == "version") { print $2 }
+          ')
+          test -n "$game_minos"
+          test -n "$encoder_minos"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = "$game_minos"
+          if [[ "$PLATFORM" == macos-x64 ]]; then
+            python3 - "$game_minos" "$encoder_minos" <<'PY'
+          import sys
+          for minimum in sys.argv[1:]:
+              parts = tuple(map(int, minimum.split('.')))
+              if (parts + (0, 0))[:3] > (13, 3, 0):
+                  sys.exit(f"Intel build requires macOS {minimum}, above the 13.3 target")
+          PY
+          fi
+          cd "$release_dir"
+          shasum -a 256 "$package" > SHA256SUMS.txt
+          {
+            printf 'Upstream baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: %s\n' "$UPSTREAM_BASE" "$GITHUB_SHA" "$VERSION" "$PLATFORM"
+            printf 'Runner: %s\nGame minimum macOS: %s\nFFmpeg minimum macOS: %s\n' '${{ matrix.runner }}' "$game_minos" "$encoder_minos"
+            if [[ "$PLATFORM" == macos-arm64 ]]; then
+              cat "$GITHUB_WORKSPACE/.ffmpeg/ENCODER-SOURCE.txt"
+            else
+              sed -n '1,4p' "$GITHUB_WORKSPACE/.ffmpeg/FFMPEG-NOTICES.txt"
+            fi
+          } > BUILD-INFO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diygamelab-${{ env.VERSION }}-${{ matrix.platform }}
+          path: |
+            out/diygamelab-${{ env.VERSION }}/diygamelab-spikeout-recomp-${{ env.VERSION }}-${{ matrix.platform }}.zip
+            out/diygamelab-${{ env.VERSION }}/SHA256SUMS.txt
+            out/diygamelab-${{ env.VERSION }}/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_ROOT: ${{ github.workspace }}/.llvm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # (the owner's compiler: WinLibs GCC 16.2.0 r2, POSIX threads, UCRT; its runtime linked in: SPIKEOUT_STATIC_RUNTIME)
+      - name: GCC (WinLibs) and Ninja
+        run: |
+          curl -fsSL -o winlibs.zip https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-14.0.0-ucrt-r2/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r2.zip
+          echo "d5dbafc4a170e762ca6143151ec918fb9e2c72736fb14cd704abebc6bdd5276a  winlibs.zip" | sha256sum -c
+          7z x -bso0 -oC:/winlibs winlibs.zip
+          # (WinLibs brings its own CMake, which can't check GitHub's certificates (LLVM's download): the runner's used)
+          rm -f C:/winlibs/mingw64/bin/cmake.exe C:/winlibs/mingw64/bin/ctest.exe C:/winlibs/mingw64/bin/cpack.exe
+          curl -fsSL -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
+          echo "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65  ninja.zip" | sha256sum -c
+          7z x -bso0 -oC:/ninja ninja.zip
+          echo "C:/winlibs/mingw64/bin" >> "$GITHUB_PATH"
+          echo "C:/ninja" >> "$GITHUB_PATH"
+          echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+      - name: Verify packaging tools
+        run: llvm-readobj --version && python --version
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-windows-winlibs-16.2.0-r2-${{ hashFiles('cmake/llvm.cmake') }}
+      - name: Configure (LLVM built here when not in the cache)
+        run: >
+          gcc --version && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
+          -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
+          -DSPIKEOUT_LLVM_JOBS=3
+          -DSPIKEOUT_LLVM_JIT=ON "-DSPIKEOUT_LLVM_ROOT=$LLVM_ROOT" "-DSPIKEOUT_VERSION=$VERSION"
+      - name: LLVM's build logs (when it failed)
+        if: failure()
+        run: tail -n 80 "$LLVM_ROOT"/*.log || true
+      - name: LLVM into the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: rm -rf "$LLVM_ROOT"/*.tar.xz "$LLVM_ROOT"/work-* "$LLVM_ROOT"/*.log
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build build --parallel 4 --target spikeout-jit
+      - name: Prepare the shipped Windows FFmpeg
+        run: python tools/prepare-0.2.122-encoder.py windows-x64 .ffmpeg
+      - name: Pack
+        run: FFMPEG_BINARY="$PWD/.ffmpeg/ffmpeg.exe" FFMPEG_NOTICES="$PWD/.ffmpeg/FFMPEG-NOTICES.txt" PYTHON=python tools/package-diy-test.sh "$VERSION" windows-x64 build/spikeout-jit.exe build "out/diygamelab-$VERSION"
+      - name: Verify Windows archive and record build information
+        run: |
+          archive="out/diygamelab-$VERSION/diygamelab-spikeout-recomp-$VERSION-windows-x64.zip"
+          python -m zipfile -t "$archive"
+          python -m zipfile -e "$archive" verify
+          python tools/verify-windows-dependencies.py llvm-readobj verify/spikeout.exe
+          python tools/verify-windows-dependencies.py llvm-readobj verify/ffmpeg.exe --encoder
+          test -s verify/FFMPEG-NOTICES.txt
+          test -f "verify/Launch Multiplayer.cmd"
+          test "$(verify/spikeout.exe --version | tr -d '\r')" = "spikeout $VERSION"
+          verify/ffmpeg.exe -hide_banner -encoders | grep libx264
+          verify/ffmpeg.exe -hide_banner -protocols | tr -d '\r' | grep -Fx '  rtmps'
+          cd "out/diygamelab-$VERSION"
+          sha256sum "${archive##*/}" > SHA256SUMS.txt
+          printf 'Upstream baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: windows-x64\nRunner: windows-2022 x64\n' "$UPSTREAM_BASE" "$GITHUB_SHA" "$VERSION" > BUILD-INFO.txt
+          cat "$GITHUB_WORKSPACE/.ffmpeg/ENCODER-SOURCE.txt" >> BUILD-INFO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diygamelab-${{ env.VERSION }}-windows-x64
+          path: |
+            out/diygamelab-${{ env.VERSION }}/diygamelab-spikeout-recomp-${{ env.VERSION }}-windows-x64.zip
+            out/diygamelab-${{ env.VERSION }}/SHA256SUMS.txt
+            out/diygamelab-${{ env.VERSION }}/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    runs-on: ubuntu-24.04
+    container: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_ROOT: ${{ github.workspace }}/.llvm
+      SSL_ROOT: ${{ github.workspace }}/.openssl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # (the SDK's CMake is older than LLVM 18 wants: Kitware's)
+      - name: CMake
+        run: |
+          curl -fsSL -o cmake.tar.gz https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-linux-x86_64.tar.gz
+          echo "ed85135c5a5135b45e50423cb406dea04ca3338da0b8ef3c9ede963559680be0  cmake.tar.gz" | sha256sum -c
+          mkdir -p /opt/cmake && tar -xzf cmake.tar.gz -C /opt/cmake --strip-components=1
+          echo "/opt/cmake/bin" >> "$GITHUB_PATH"
+          command -v ninja || { curl -fsSL -o ninja.zip https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip &&
+            echo "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6  ninja.zip" | sha256sum -c &&
+            python3 -c "import zipfile; zipfile.ZipFile('ninja.zip').extractall('/usr/local/bin')" && chmod +x /usr/local/bin/ninja; }
+      # (OpenSSL 3 built in: the SDK's is 1.1, which current Linux systems no longer have)
+      - name: OpenSSL from the cache
+        id: ssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SSL_ROOT }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-sniper-gcc14
+      - name: OpenSSL
+        if: steps.ssl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o ssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  ssl.tar.gz" | sha256sum -c
+          tar -xzf ssl.tar.gz && cd "openssl-$OPENSSL_VERSION"
+          CC=gcc-14 ./Configure linux-x86_64 no-shared no-tests no-docs "--prefix=$SSL_ROOT" --libdir=lib
+          make -j4 && make install_sw && cp LICENSE.txt "$SSL_ROOT/"
+      - name: Build standalone Linux FFmpeg
+        run: |
+          if ! command -v nasm >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends nasm
+          fi
+          bash tools/build-linux-ffmpeg.sh "$SSL_ROOT"
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-linux-sniper-gcc14-${{ hashFiles('cmake/llvm.cmake') }}
+      - name: Configure (LLVM built here when not in the cache)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release --toolchain /usr/share/steamrt/cmake/gcc-14.cmake -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=TRUE -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE
+          "-DCMAKE_EXE_LINKER_FLAGS=-static-libgcc -static-libstdc++"
+          -DSPIKEOUT_WARNINGS_AS_ERRORS=OFF -DSPIKEOUT_BUILD_TESTS=OFF
+          -DSPIKEOUT_TEST_COURSE=ON -DSPIKEOUT_FRONTEND=ON -DSPIKEOUT_GPU=ON -DSPIKEOUT_LOBBY=ON
+          -DSPIKEOUT_LLVM_JOBS=3
+          "-DOPENSSL_ROOT_DIR=$SSL_ROOT" -DOPENSSL_USE_STATIC_LIBS=TRUE
+          -DSPIKEOUT_LLVM_JIT=ON "-DSPIKEOUT_LLVM_ROOT=$LLVM_ROOT" "-DSPIKEOUT_VERSION=$VERSION"
+      - name: LLVM's build logs (when it failed)
+        if: failure()
+        run: tail -n 80 "$LLVM_ROOT"/*.log || true
+      - name: LLVM into the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: rm -rf "$LLVM_ROOT"/*.tar.xz "$LLVM_ROOT"/work-* "$LLVM_ROOT"/*.log
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build build --parallel 4 --target spikeout-jit
+      - name: What it needs from the system
+        run: objdump -p build/spikeout-jit | grep -E 'NEEDED|GLIBC_2\.[0-9]+' | sort -u | tail -n 40
+      - name: Pack
+        run: FFMPEG_BINARY="$PWD/.ffmpeg/bin/ffmpeg" FFMPEG_NOTICES="$PWD/.ffmpeg/FFMPEG-NOTICES.txt" OPENSSL_LICENSE="$SSL_ROOT/LICENSE.txt" tools/package-diy-test.sh "$VERSION" linux-x64 build/spikeout-jit build "out/diygamelab-$VERSION"
+      - name: Verify Linux archive and record build information
+        run: |
+          archive="out/diygamelab-$VERSION/diygamelab-spikeout-recomp-$VERSION-linux-x64.tar.gz"
+          tar -tzf "$archive" > /dev/null
+          mkdir verify
+          tar -xzf "$archive" -C verify
+          exe="verify/diygamelab-spikeout-recomp-$VERSION-linux-x64/spikeout"
+          encoder="$PWD/verify/diygamelab-spikeout-recomp-$VERSION-linux-x64/ffmpeg"
+          file "$exe" | grep 'ELF 64-bit.*x86-64'
+          test -s "$(dirname "$encoder")/FFMPEG-NOTICES.txt"
+          file "$encoder" | grep 'ELF 64-bit.*x86-64'
+          test "$("$exe" --version)" = "spikeout $VERSION"
+          ldd "$exe" "$encoder" > dependencies.txt
+          cat dependencies.txt
+          if grep -q 'not found' dependencies.txt; then exit 1; fi
+          objdump -p "$encoder" > encoder-dependencies.txt
+          if grep -Eq 'NEEDED[[:space:]]+lib(x264|ssl|crypto)[.]so' encoder-dependencies.txt; then
+            echo 'The bundled FFmpeg requires an external x264 or OpenSSL library.' >&2
+            exit 1
+          fi
+          PATH=/nonexistent "$encoder" -hide_banner -protocols | grep -Fx '  rtmps'
+          PATH=/nonexistent "$encoder" -v error -f lavfi -i testsrc2=size=128x96:rate=30 \
+            -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 \
+            -c:v ffv1 -pix_fmt bgra -c:a pcm_s16le -f matroska verify/input.mkv
+          PATH=/nonexistent "$encoder" -v error -i verify/input.mkv -vf setsar=1,fps=30 \
+            -pix_fmt yuv420p -c:v libx264 -preset veryfast -tune zerolatency \
+            -c:a aac -f flv verify/output.flv
+          PATH=/nonexistent "$encoder" -v error -i verify/output.flv -map 0:v -map 0:a -f null -
+          objdump -p "$exe" > executable.txt
+          if grep -Eq 'NEEDED[[:space:]]+lib(gcc_s|stdc[+][+])[.]so' executable.txt; then
+            echo 'The Linux executable requires a dynamically linked GCC runtime.' >&2
+            exit 1
+          fi
+          cd "out/diygamelab-$VERSION"
+          sha256sum "${archive##*/}" > SHA256SUMS.txt
+          {
+            printf 'Upstream baseline: %s\nBuild commit: %s\nVersion: %s\nPlatform: linux-x64\n' "$UPSTREAM_BASE" "$GITHUB_SHA" "$VERSION"
+            printf 'Runner: ubuntu-24.04 with the Steam Runtime sniper SDK (GCC 14)\n'
+            "$encoder" -version | sed -n '1p'
+            sed -n '1,6p' "$GITHUB_WORKSPACE/.ffmpeg/FFMPEG-NOTICES.txt"
+          } > BUILD-INFO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diygamelab-${{ env.VERSION }}-linux-x64
+          path: |
+            out/diygamelab-${{ env.VERSION }}/diygamelab-spikeout-recomp-${{ env.VERSION }}-linux-x64.tar.gz
+            out/diygamelab-${{ env.VERSION }}/SHA256SUMS.txt
+            out/diygamelab-${{ env.VERSION }}/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30

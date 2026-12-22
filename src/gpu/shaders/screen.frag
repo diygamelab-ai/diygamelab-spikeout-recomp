@@ -97,7 +97,7 @@ void main() {
         const vec4 b = texelFetch(bottom, below, 0), t = texelFetch(top, at, 0);
         p = b != vec4(0.0) ? b.rgb : vec3(0.0); // nothing drawn below: black
         p = q.rgb + p * (1.0 - q.a);            // over what is below
-        if (t != vec4(0.0)) p = t.rgb + p * (1.0 - t.a);
+        if (t != vec4(0.0)) p = t.rgb;
     } else {
         const vec4 b = layer(bottom, uv * vec2(size) + wide.zw, size, d), t = layer(top, uv * vec2(size), size, d);
         p = b.rgb;                   // over black where nothing was drawn

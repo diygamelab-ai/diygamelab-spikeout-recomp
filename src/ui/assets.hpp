@@ -15,14 +15,13 @@ struct Asset {
 
 namespace assets {
 extern const Asset menu_rml, menu_rcss;
-extern const Asset mic_speaking, mic_off, friendly_hit, friendly_ko;
 extern const Asset font_medium, font_semibold, font_bold_italic; // Barlow Condensed (SIL OFL)
 // Every country's flag (the network seat list) and its RmlUi sprite sheet ("flag-au" and so on), as vf3-recomp has
 // them (its tools/flags/make_flags.py: flag-icons by Panayiotis Lipiridis, MIT, assets/ui/flags-LICENSE.txt)
 extern const Asset flags_png, flags_rcss;
 // The players' platforms (the network seat list): "platform-windows", -macos, -linux, -android (tools/platform_icons.cpp)
 extern const Asset platforms_png, platforms_rcss;
-// DIY Game Lab window icon (title bar, taskbar and macOS Dock).
+// The DIY Game Lab PNG used by the app window, taskbar and Dock.
 extern const Asset app_icon_png;
 // SDL_GameControllerDB (assets/controllers, zlib licence): pads and sticks SDL has no layout of its own for
 extern const Asset controller_db;

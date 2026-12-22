@@ -55,6 +55,7 @@ constexpr const char* kKey = "";
 constexpr const char* kProgramInDownload = "spikeout.exe";
 #elif defined(__APPLE__)
 constexpr const char* kProgramInDownload = "Spikeout Local Multiplayer.app";
+constexpr const char* kUpstreamAppInDownload = "Spikeout.app";
 #else
 constexpr const char* kProgramInDownload = "spikeout";
 #endif
@@ -120,7 +121,7 @@ Place place_of(const fs::path& program) {
     p.program = program;
     p.unit = program;
 #ifdef __APPLE__
-    // .../<game>.app/Contents/MacOS/spikeout: the whole bundle is what's replaced
+    // .../Spikeout.app/Contents/MacOS/spikeout: the whole bundle is what's replaced
     const fs::path macos = program.parent_path(), contents = macos.parent_path(), bundle = contents.parent_path();
     if (macos.filename() == "MacOS" && contents.filename() == "Contents" && bundle.extension() == ".app") p.unit = bundle;
 #endif
@@ -391,11 +392,20 @@ void unpack(const fs::path& archive, const fs::path& into) {
     if (!fs::exists(staged_program(into))) throw std::runtime_error(std::string("the download holds no ") + kProgramInDownload);
 }
 
+static fs::path staged_unit(const fs::path& staged) {
+    auto unit = staged / kProgramInDownload;
+#ifdef __APPLE__
+    std::error_code error;
+    if (!fs::exists(unit, error)) unit = staged / kUpstreamAppInDownload;
+#endif
+    return unit;
+}
+
 fs::path staged_program(const fs::path& staged) {
 #ifdef __APPLE__
-    return staged / kProgramInDownload / "Contents" / "MacOS" / "spikeout";
+    return staged_unit(staged) / "Contents" / "MacOS" / "spikeout";
 #else
-    return staged / kProgramInDownload;
+    return staged_unit(staged);
 #endif
 }
 
@@ -590,20 +600,24 @@ std::string swap_in(const Place& place, const fs::path& staged, const std::strin
     State s;
     s.from = from, s.to = to;
     // each of the download's files, the program first (its name here may differ: the download's is renamed to it)
+    const auto program = staged_unit(staged);
     std::vector<std::pair<fs::path, std::string>> items; // (staged file, its name here)
     for (const fs::directory_entry& e : fs::directory_iterator(staged)) {
         const std::string name = utf8(e.path().filename());
-        if (name == kProgramInDownload) items.insert(items.begin(), {e.path(), utf8(place.unit.filename())});
+        if (e.path() == program) items.insert(items.begin(), {e.path(), utf8(place.unit.filename())});
+#ifdef __APPLE__
+        else if (name == kUpstreamAppInDownload || name == kProgramInDownload) return "the download holds two app bundles";
+#endif
         else items.emplace_back(e.path(), name);
     }
-    if (items.empty() || utf8(items[0].first.filename()) != kProgramInDownload) return "the download holds no program";
+    if (items.empty() || items[0].first != program) return "the download holds no program";
     std::string why;
     std::vector<std::pair<std::string, bool>> done; // (name here, whether one was there before)
     auto undo = [&] {
         for (auto it = done.rbegin(); it != done.rend(); ++it) {
             const fs::path here = place.folder / from_utf8(it->first);
             fs::path back_to = staged / from_utf8(it->first);
-            if (it->first == utf8(place.unit.filename())) back_to = staged / kProgramInDownload;
+            if (it->first == utf8(place.unit.filename())) back_to = program;
             move(here, back_to);
             if (it->second) move(previous / from_utf8(it->first), here);
         }

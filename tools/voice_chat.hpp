@@ -139,6 +139,7 @@ public:
     VoiceChat(const VoiceChat&) = delete;
     VoiceChat& operator=(const VoiceChat&) = delete;
     ~VoiceChat() { close(); }
+    void stop() { close(); }
 
     void update(net::Session& session, bool enabled, bool talk, SDL_AudioDeviceID output, int volume, const PcmSink& live = {}) {
         if (output != output_) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "games/spikeofe_hooks.hpp"
-#include "net/session.hpp"
 #include "recomp/context.hpp"
 #include "recomp/frame_timing.hpp"
 
@@ -12,10 +11,9 @@
 namespace tools {
 
 struct FriendlyFireHit {
-    uint64_t frame = 0, room = 0, account_generation = 0;
+    uint64_t frame = 0;
     int index = 0, attacker = 0, victim = 0, hp = 0;
     bool ko = false, dealt = false, thrown_weapon = false;
-    net::Session::DamagePlayer from, to;
 };
 
 struct FriendlyFireTotals {

@@ -7,47 +7,33 @@
 // Left / Right, Enter and Delete do; a capture mode for binding keys.
 #pragma once
 
+#include "test_hud.hpp"
+
 #include <SDL3/SDL.h>
-#include "ui/test_hud.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <utility>
 #include <memory>
-#include "ui/menu_language.hpp"
-
-#include <format>
-#include <optional>
 #include <string>
-#include <span>
+#include <string_view>
 #include <vector>
 
 namespace ui {
 
-// Literal labels are eligible for translation. Strings assembled at runtime
-// (including player names, room names and formatted labels) are shown as supplied.
-struct MenuText {
-    MenuText() = default;
-    MenuText(const char* text) : source(text), translatable(true) {}
-    MenuText(std::string text) : source(std::move(text)) {}
-
-    std::string source;
-    std::optional<std::string> localized;
-    bool translatable = false;
-};
-
 // One line of a page.
 struct MenuItem {
-    MenuItem(MenuText label_, MenuText help_ = {}, std::function<MenuText()> value_ = {},
+    MenuItem(std::string label_, std::string help_ = {}, std::function<std::string()> value_ = {},
              std::function<void(int)> change_ = {}, std::function<void()> activate_ = {}, bool info_ = false,
              std::function<void()> clear_ = {})
         : label(std::move(label_)), help(std::move(help_)), value(std::move(value_)), change(std::move(change_)),
           activate(std::move(activate_)), info(info_), clear(std::move(clear_)) {}
 
-    MenuText label;
-    MenuText help;                   // under the items while this one is selected
-    std::function<MenuText()> value; // shown on the right (choices); none for buttons
+    std::string label;
+    std::string selection_key; // optional identity for a row on a page rebuilt in place
+    std::string help;                   // under the items while this one is selected
+    std::function<std::string()> value; // shown on the right (choices); none for buttons
     std::function<void(int)> change;    // Left / Right: -1 / +1 (choices)
     std::function<void()> activate;     // Enter / A / a click (buttons)
     bool info = false;                  // a line of text: not selectable
@@ -60,14 +46,8 @@ struct MenuItem {
     // file still draws the box.
     bool tall = false;
     std::string image;
-    std::string detail; // optional second line under the label
-    std::string room_access_label; // same line as the room title
-    std::vector<std::string> room_players; // one line per listed seat in the selected row's help area
+    std::string detail;
     bool dim = false;
-    bool disabled = false;              // a greyed-out button with the usual row layout
-    std::function<bool()> disabled_when;
-    bool is_disabled() const { return disabled || (disabled_when && disabled_when()); }
-    bool selectable() const { return !info && !is_disabled(); }
     // A bar on the right, before the value: how far something has come, 0-100 (-1: none). The in-game update's
     // download; the page is made again as it moves.
     int progress = -1;
@@ -89,14 +69,10 @@ struct MenuItem {
 
 // A seat of a network game, in the list under the frame rate.
 struct NetRow {
-    enum class Voice : uint8_t { hidden, off, idle, listening, speaking };
-    Voice voice = Voice::hidden;
     enum class Look : uint8_t { you, player, fresh, dim }; // yellow, white, green (just joined), grey
     std::string seat;   // "2P"
     std::string country; // two letters: its flag between the seat and the name ("" or none for it: no flag)
     std::string name;
-    std::string edition;
-    std::string account_name; // server-filtered identity, independent of the game name
     std::string status; // in place of the bars and round trip (JOINED, LEFT, IDLE, ...); empty: them
     int bars = -1;      // 0-4 (-1: none)
     int ms = -1;        // the round trip (-1: none)
@@ -105,8 +81,6 @@ struct NetRow {
     std::string mode;     // a tag after the name: how its machine plays ("1 BOARD · RB"; "": none)
     int rollbacks = -1;   // a pill after it: times gone back for its inputs lately, coloured by how many (-1: none)
     int progress = -1;    // a small bar after the status (a player joining: RECEIVING, CATCHING UP), 0-100 (-1: none)
-    struct FriendlyFire { uint64_t hits, ko; };
-    std::optional<FriendlyFire> friendly_fire; // total dealt on our row, received from that player on other rows
 };
 
 // The pills above the seats: the input delay (frames; -1: not shown), chosen by Auto or set.
@@ -124,7 +98,7 @@ struct NetPills {
 
 // A page for typing a short code (a game's): a box of its letters and an
 // on-screen keyboard of the letters it may have, for pads and the mouse;
-// a keyboard types into it (and pastes, Ctrl+V or Cmd+V).
+// a keyboard types into it (and pastes, Ctrl+V).
 struct CodeInput {
     std::string alphabet; // the letters a code may have (typed lower case: upper)
     std::size_t length = 6;      // at most
@@ -139,10 +113,8 @@ struct CodeInput {
 // language, its input methods; the Steam Deck's on-screen keyboard), pasted with Ctrl+V. Enter / Start: done
 // (Shift+Enter: a new line, where it may have them); Backspace deletes; Esc / B: back without it.
 struct TextInput {
+    ~TextInput();
     std::string text;              // so far (UTF-8)
-    std::string composition;       // uncommitted text from the system input method
-    std::string invalid_note;
-    std::function<bool(std::string_view)> validate;
     std::size_t max_bytes = 2000;
     bool multiline = false;
     bool password = false;
@@ -151,13 +123,12 @@ struct TextInput {
 };
 
 struct MenuPage {
-    MenuPage(MenuText name_ = {}, MenuText note_ = {}, std::vector<MenuItem> items_ = {})
+    MenuPage(std::string name_ = {}, std::string note_ = {}, std::vector<MenuItem> items_ = {})
         : name(std::move(name_)), note(std::move(note_)), items(std::move(items_)) {}
 
-    MenuText name;
-    MenuText note; // under the items when the selected one has no help
+    std::string name;
+    std::string note; // under the items when the selected one has no help
     std::vector<MenuItem> items;
-    int initial_selection = -1; // May highlight an informational row without activating it.
     std::shared_ptr<CodeInput> code; // a code page instead of items
     std::shared_ptr<TextInput> text; // a text page instead of items
     std::string qr;                  // shown as a QR code under the items (an address for a phone; "": none)
@@ -173,20 +144,6 @@ struct MenuPage {
 class Menu {
 public:
     Menu();
-    void set_language(MenuLanguage language);
-    MenuLanguage language() const { return language_; }
-    std::string translate(std::string_view text) const;
-    template <typename... Args>
-    std::string format(std::string_view text, const Args&... args) const {
-        return std::vformat(translate(text), std::make_format_args(args...));
-    }
-    template <typename... Args>
-    MenuText format_title(std::string_view text, const Args&... args) const {
-        MenuText title(std::vformat(text, std::make_format_args(args...)));
-        if (language_ != MenuLanguage::english) title.localized = format(text, args...);
-        return title;
-    }
-    std::string status_text(std::string_view text) const;
     ~Menu();
     // On the window's GPU device; false (error() says why) if RmlUi or the
     // fonts can't start.
@@ -194,14 +151,16 @@ public:
     // Lets go of RmlUi and what it holds on the device (before the device goes).
     void shutdown();
     const std::string& error() const { return error_; }
-    void set_footer_version(std::string version); // the small line at the bottom (version)
+    void set_traditional_chinese(bool enabled);
+    std::string translate(std::string_view text) const;
+    void set_footer(const std::string& text); // the small line at the bottom (version)
     // The frame rate in the top right corner, shown with the menu closed
     // too (empty: none).
     void set_fps(const std::string& text);
     // A network game's seats, under the frame rate (empty: none), a line above
     // them (`header`: the game's name and room, or a room waiting to start;
     // empty: none), and pills under that (the input delay, the rollbacks).
-    void set_net_brand(std::string_view version);
+    void set_teammate_hud(const HudTeammateBars&, const HudTeammateNames&, int extend);
     void set_net(const std::vector<NetRow>& rows, const std::string& header = {}, const NetPills& pills = {});
     // A screen over the whole window, the game's picture hidden (a network game joined in progress, catching up with
     // the others): a title, a bar filled to `percent` (0-100; -1: no bar) and a line under it (an empty title: none).
@@ -217,7 +176,6 @@ public:
     // LB RB  another player"; the owner's choice of the mockups); empty: none.
     // (`note`: that message instead, plain: "switching needs a faster device")
     void set_watch_banner(const std::string& who, const std::string& note = {});
-    void set_report_sent(bool shown);
     // A spectator's switch taking a while: the game dimmed under it (still running), this in the middle; empty: none.
     void set_switch_cover(const std::string& text);
 
@@ -228,36 +186,22 @@ public:
     void push(MenuPage page); // a sub-page
     void pop();               // back a page; closes at the top
     void replace(MenuPage page); // the top page made again (its items changed), the same row selected where it can be
-    const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name.source; }
-    bool has_page(std::string_view name) const {
-        for (const auto& page : stack_) if (page.name.source == name) return true;
-        return false;
-    }
+    const std::string& top_name() const { static const std::string none; return stack_.empty() ? none : stack_.back().name; }
     std::size_t depth() const { return stack_.size(); } // pages open (0: closed)
     void refresh();           // the values again (changed from outside)
-    void reset_controller_navigation() { stick_x_ = stick_y_ = 0; }
     // Waits for a key or pad button: on_event sees each input event until it
     // returns true. Esc cancels. The prompt shows under the items meanwhile.
     void capture(std::string prompt, std::function<bool(const SDL_Event&)> on_event);
-    bool entering_text() const { return !stack_.empty() && static_cast<bool>(stack_.back().text); }
-    void set_capture_prompt(std::string prompt);
 
     // Takes the event when the menu is open; true when it used it.
     bool handle_event(const SDL_Event& e);
     // Draws the menu (when open) and the frame rate over the swapchain, in the command buffer
     // the window's picture was drawn in (gpu::Presenter's overlay).
     void render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t width, uint32_t height);
-    void set_play_hud(bool visible, int extend, int hud_shift, const HudPlayer& player,
-                      const HudTeammateNames& teammate_names);
-    void set_teammate_hud_bars(const HudTeammateBars& bars, int extend);
-    bool capture_play_hud(uint32_t width, uint32_t height, std::span<const HudViewport> views,
-                          std::string_view version, std::vector<HudPixel>& result);
 
     struct Impl;
 
 private:
-    void render_play_hud(SDL_GPUCommandBuffer*, SDL_GPUTexture*, uint32_t, uint32_t,
-                         std::span<const HudViewport>, std::string_view version = {}, bool in_window = false);
     friend struct MenuListener;
     void build();
     void show_help();
@@ -278,36 +222,24 @@ private:
     void build_text();
     bool text_event(const SDL_Event& e);
     void text_type(const std::string& typed);
-    void select_key(int k); // (a code page's on-screen key)
-    bool text_input_on_ = false;
+    bool text_input_on_ = false; // (SDL's text input started for a text page)
 
     std::unique_ptr<Impl> impl_;
     std::string error_;
     bool open_ = false;
+    bool traditional_chinese_ = false;
     bool fps_shown_ = false, net_shown_ = false, loading_shown_ = false, banner_shown_ = false, cover_shown_ = false;
-    bool report_sent_shown_ = false;
     std::string net_rml_; // (what the seat list shows: not set again unchanged)
     // A page's side picture (MenuPage::side) in its box, its moving layer only when it changes.
     void show_side();
     bool side_on_ = false;
     std::string side_fx_rml_;
     void show_corner();   // the corner page shown while either is
-    std::string display(const MenuText& text) const;
-    MenuLanguage language_ = MenuLanguage::english;
-    std::string footer_version_;
     std::vector<MenuPage> stack_;
     std::vector<int> selected_stack_;
     int selected_ = 0;
     int stick_x_ = 0, stick_y_ = 0; // the left stick's last direction, for its edges
     bool mouse_moved_ = false;      // the mouse moved since the last key or button (a code page: it selects)
-    // A press held (a finger or the left button): what would make the rows again waits until it's let go (released()).
-    bool pressing() const;
-    void released();
-    bool pressed_ = false, refresh_due_ = false;
-    uint64_t pressed_at_ = 0; // (SDL_GetTicks)
-    std::optional<MenuPage> held_page_; // (a replace() meanwhile, of the page then shown: its depth and name)
-    std::size_t held_depth_ = 0;
-    std::string held_name_;
     std::function<bool(const SDL_Event&)> capture_;
     std::string capture_prompt_;
 };

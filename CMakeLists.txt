@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(spikeout-recomp
-    VERSION 0.2.137
+    VERSION 0.2.159
     DESCRIPTION "Static recompilation of Sega Model 3 Spikeout"
     LANGUAGES CXX)
+
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +20,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SPIKEOUT_BUILD_TESTS "Build unit tests" ON)
-option(SPIKEOUT_TEST_COURSE "Include the experimental test course" OFF)
+option(SPIKEOUT_TEST_COURSE "Include the experimental test course" ON)
 option(SPIKEOUT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -103,9 +107,9 @@ target_link_libraries(m3runtime PUBLIC ppc PRIVATE moira minimp3 spikeout_warnin
 
 # Network play (docs/netplay.md): UDP sockets, LAN discovery, Mode B sessions.
 # The version (shown in the menu and checked for updates, src/net/update.hpp):
-# The default is the project version. Release automation can override it with
-# its tag without the "v", and local builds can use a "-dev" suffix to skip update checks.
-set(SPIKEOUT_VERSION "${PROJECT_VERSION}" CACHE STRING "This build's version (a release: its tag without the v)")
+# a release is built with its tag without the "v" (-DSPIKEOUT_VERSION=0.1.0-preview2,
+# tools/make-release.ps1 checks); any other build ends in -dev and never checks.
+set(SPIKEOUT_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "This build's version (a release: its tag without the v)")
 set(SPIKEOUT_RELEASES_URL "https://api.github.com/repos/diygamelab-ai/diygamelab-spikeout-recomp/releases?per_page=30" CACHE STRING "The releases checked for a newer version (GitHub's API)")
 add_library(m3net src/net/udp.cpp src/net/session.cpp src/net/direct.cpp src/net/stun.cpp src/net/digest.cpp src/net/compress.cpp src/net/update_versions.cpp)
 target_include_directories(m3net PUBLIC src)
@@ -124,9 +128,7 @@ include(FetchContent)
 set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(utf8proc
     GIT_REPOSITORY https://github.com/JuliaStrings/utf8proc.git
-    GIT_TAG v2.10.0
-    GIT_SHALLOW TRUE
-    SYSTEM)
+    GIT_TAG v2.10.0 GIT_SHALLOW TRUE SYSTEM)
 FetchContent_MakeAvailable(utf8proc)
 target_link_libraries(m3net PUBLIC utf8proc)
 
@@ -230,25 +232,19 @@ if(SPIKEOUT_LOBBY)
     endif()
 endif()
 if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
-    target_sources(m3net PRIVATE src/net/voice_service.cpp)
-    target_sources(m3net PRIVATE src/net/lobby.cpp src/net/update.cpp)
+    target_sources(m3net PRIVATE src/net/lobby.cpp src/net/update.cpp src/net/report.cpp src/net/diy_player_account.cpp src/net/voice_service.cpp)
     target_link_libraries(m3net PUBLIC CURL::libcurl)
     target_compile_definitions(m3net PUBLIC SPIKEOUT_LOBBY SPIKEOUT_LOBBY_URL="${SPIKEOUT_LOBBY_URL}"
                                SPIKEOUT_RELEASES_URL="${SPIKEOUT_RELEASES_URL}")
+    # Bug reports to GitHub (src/net/report.hpp): the repository's issues, opened by the player logged in to GitHub
+    # from the game: the project's GitHub App's client ID (public; empty: no login offered, a zip only).
+    set(SPIKEOUT_REPORT_REPO "tastyrepublic/spikeout-recomp" CACHE STRING "The GitHub repository the reports become issues on")
+    set(SPIKEOUT_GITHUB_CLIENT_ID "Iv23lix0ed2ATx6BOHJC" CACHE STRING "The project's GitHub App's client ID (public; the owner's app \"Spikeout reports\"; empty: no login)")
+    target_compile_definitions(m3net PUBLIC SPIKEOUT_REPORT_REPO="${SPIKEOUT_REPORT_REPO}"
+                               SPIKEOUT_GITHUB_CLIENT_ID="${SPIKEOUT_GITHUB_CLIENT_ID}")
 else()
-    target_sources(m3net PRIVATE src/net/voice_service_none.cpp src/net/lobby_none.cpp)
+    target_sources(m3net PRIVATE src/net/lobby_none.cpp src/net/report_none.cpp)
     message(STATUS "No libcurl: the internet lobby is left out (LAN play only)")
-endif()
-
-# Public client ID of the DIY Game Lab GitHub App installed on the fork.
-set(SPIKEOUT_DIY_REPORT_CLIENT_ID "Iv23liMiu6EutDaLdpA7" CACHE STRING "Client ID of the DIY Game Lab issue reporting GitHub App")
-set(SPIKEOUT_SUPPORT_URL "https://spikeout-support.diygamelab.com" CACHE STRING "HTTPS origin of the DIY problem report service")
-if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
-    target_sources(m3net PRIVATE src/net/report.cpp)
-    target_compile_definitions(m3net PRIVATE SPIKEOUT_DIY_REPORT_CLIENT_ID="${SPIKEOUT_DIY_REPORT_CLIENT_ID}"
-                               SPIKEOUT_SUPPORT_URL="${SPIKEOUT_SUPPORT_URL}")
-else()
-    target_sources(m3net PRIVATE src/net/report_none.cpp)
 endif()
 
 # The in-game update (src/net/install.hpp, docs/updating.md): a newer release downloaded, checked against the
@@ -381,14 +377,11 @@ target_link_libraries(ppcrecomp PRIVATE recomp_lifter spikeout_warnings)
 # it, otherwise downloaded and built with the project (zlib license).
 option(SPIKEOUT_FRONTEND "Build the spikeout window (SDL3)" ON)
 option(SPIKEOUT_GPU "Build the GPU renderer (SDL GPU: Vulkan, Metal)" ON)
-if(APPLE AND SPIKEOUT_FRONTEND)
-    enable_language(OBJCXX)
-endif()
 include(FetchContent)
 if(SPIKEOUT_FRONTEND OR SPIKEOUT_GPU)
-    # On macOS use the bundled SDL so controller pairing can identify IOKit devices.
+    # The macOS controller pairing needs SDL's IOKit device path.
     if(NOT APPLE)
-        find_package(SDL3 3.4.0 CONFIG QUIET)
+        find_package(SDL3 CONFIG QUIET)
     endif()
     if(APPLE OR NOT SDL3_FOUND)
         set(SDL_SHARED OFF CACHE BOOL "" FORCE)
@@ -402,22 +395,26 @@ if(SPIKEOUT_FRONTEND OR SPIKEOUT_GPU)
         FetchContent_MakeAvailable(SDL3)
         if(APPLE)
             find_package(Git REQUIRED)
-            set(sdl_controller_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl-macos-controller-path.patch")
-            execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${sdl_controller_patch}"
-                WORKING_DIRECTORY "${sdl3_SOURCE_DIR}" RESULT_VARIABLE sdl_controller_patch_applied)
-            if(NOT sdl_controller_patch_applied EQUAL 0)
-                execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${sdl_controller_patch}"
-                    WORKING_DIRECTORY "${sdl3_SOURCE_DIR}" RESULT_VARIABLE sdl_controller_patch_result)
-                if(NOT sdl_controller_patch_result EQUAL 0)
-                    message(FATAL_ERROR "Could not patch SDL's macOS controller path")
-                endif()
+            set(controller_path_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl-macos-controller-path.patch")
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${controller_path_patch}"
+                WORKING_DIRECTORY "${sdl3_SOURCE_DIR}"
+                RESULT_VARIABLE controller_path_already_applied
+                OUTPUT_QUIET ERROR_QUIET)
+            if(NOT controller_path_already_applied EQUAL 0)
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" apply "${controller_path_patch}"
+                    WORKING_DIRECTORY "${sdl3_SOURCE_DIR}"
+                    COMMAND_ERROR_IS_FATAL ANY)
             endif()
         endif()
     endif()
 endif()
 
-# All fork builds use the same DIY Game Lab logo. CMake embeds the PNG for
-# SDL and adds the generated Explorer resource to Windows executables.
+# The app's icon (assets/icon, made by tools/make-icons.ps1 from the owner's
+# picture): built into the window (SDL sets it: title bar, taskbar, macOS's
+# Dock) and, on Windows, the .exe's own (Explorer). spikeout_window_app(<target>)
+# gives a window program both, and no console window on Windows.
 if(SPIKEOUT_FRONTEND)
     # SDL handles PNG itself. Build just the GIF decoder from SDL_image.
     function(spikeout_fetch_gif_decoder)
@@ -438,17 +435,8 @@ if(SPIKEOUT_FRONTEND)
     endfunction()
     spikeout_fetch_gif_decoder()
 
-    set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(opus GIT_REPOSITORY https://github.com/xiph/opus.git GIT_TAG v1.5.2 GIT_SHALLOW TRUE)
-    FetchContent_MakeAvailable(opus)
     set(app_icon_cpp ${CMAKE_BINARY_DIR}/app_icon/app_icon_png.cpp)
     set(app_icon_png "${CMAKE_SOURCE_DIR}/assets/icon/diygamelab.png")
-    if(WIN32)
-        set(app_icon_ico "${CMAKE_SOURCE_DIR}/assets/icon/diygamelab.ico")
-        set(app_icon_rc "${CMAKE_BINARY_DIR}/app_icon/diygamelab.rc")
-        file(WRITE "${app_icon_rc}" "IDI_APP ICON \"${app_icon_ico}\"\n")
-        set_property(SOURCE "${app_icon_rc}" APPEND PROPERTY OBJECT_DEPENDS "${app_icon_ico}")
-    endif()
     add_custom_command(
         OUTPUT ${app_icon_cpp}
         COMMAND ${CMAKE_COMMAND} -DNAME=app_icon_png "-DIN=${app_icon_png}" -DOUT=${app_icon_cpp}
@@ -460,50 +448,35 @@ if(SPIKEOUT_FRONTEND)
     target_include_directories(app_icon PUBLIC src)
     if(WIN32)
         enable_language(RC)
+        set(app_icon_ico "${CMAKE_SOURCE_DIR}/assets/icon/diygamelab.ico")
+        set(app_icon_rc "${CMAKE_BINARY_DIR}/app_icon/diygamelab.rc")
+        file(WRITE "${app_icon_rc}" "IDI_APP ICON \"${app_icon_ico}\"\n")
+        set_property(SOURCE "${app_icon_rc}" APPEND PROPERTY OBJECT_DEPENDS "${app_icon_ico}")
     endif()
 endif()
-set(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY "" CACHE STRING "Public key for replay attachments in manually saved support ZIPs")
 if(SPIKEOUT_FRONTEND)
-    # Keep the original header on disk. The DIY frontend compiles a copy whose only
-    # difference is the recipient chosen for an existing Communication error snapshot.
-    set(original_problem_report "${CMAKE_CURRENT_SOURCE_DIR}/tools/problem_report.hpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original_problem_report}")
-    file(READ "${original_problem_report}" diy_problem_report)
-    set(native_recipient "        const auto owner = lock::owner_key();\n        const std::vector<uint8_t> locked")
-    string(FIND "${diy_problem_report}" "${native_recipient}" native_recipient_at)
-    if(native_recipient_at EQUAL -1)
-        message(FATAL_ERROR "Original problem report recipient selection has changed")
+    FetchContent_Declare(opus
+        GIT_REPOSITORY https://github.com/xiph/opus.git
+        GIT_TAG v1.5.2
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(opus)
+    if(APPLE)
+        find_library(SPIKEOUT_AVFOUNDATION AVFoundation REQUIRED)
     endif()
-    string(REPLACE "${native_recipient}" [=[
-        const bool communication_snapshot = n.kind == "comm-error" &&
-            std::any_of(n.files.begin(), n.files.end(), [](const auto& file) {
-                return file.first == "comm-error.state" && !file.second.empty();
-            });
-        auto owner = communication_snapshot ? lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY) : lock::owner_key();
-        if (communication_snapshot && !owner) owner = lock::owner_key();
-        const std::vector<uint8_t> locked]=] diy_problem_report "${diy_problem_report}")
-    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/diy_problem_report.hpp"
-        CONTENT "${diy_problem_report}")
-    set(original_window "${CMAKE_CURRENT_SOURCE_DIR}/tools/spikeout.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original_window}")
-    file(READ "${original_window}" diy_window)
-    string(REPLACE [=[#include "problem_report.hpp"]=] [=[#include "diy_problem_report.hpp"]=] diy_window "${diy_window}")
-    set(diy_window_source "${CMAKE_CURRENT_BINARY_DIR}/generated/diy_spikeout.cpp")
-    file(GENERATE OUTPUT "${diy_window_source}" CONTENT "${diy_window}")
 endif()
+
 function(spikeout_window_app target)
-    target_include_directories(${target} PRIVATE tools "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    target_compile_definitions(${target} PRIVATE SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY="${SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY}")
-    target_link_libraries(${target} PRIVATE app_icon Opus::opus)
+    target_link_libraries(${target} PRIVATE Opus::opus)
+    if(APPLE)
+        target_sources(${target} PRIVATE tools/microphone_permission.mm)
+        target_link_libraries(${target} PRIVATE "${SPIKEOUT_AVFOUNDATION}")
+    endif()
+    target_link_libraries(${target} PRIVATE app_icon)
     # (Windows: a program with no console window of its own; spikeout.cpp prints to the one it was started from)
     set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE ON)
     if(WIN32)
         target_sources(${target} PRIVATE "${app_icon_rc}")
         target_link_libraries(${target} PRIVATE dbghelp) # (tools/player_report.hpp: a crash's minidump)
-    elseif(APPLE)
-        find_library(avfoundation AVFoundation REQUIRED)
-        target_sources(${target} PRIVATE tools/microphone_permission.mm)
-        target_link_libraries(${target} PRIVATE "${avfoundation}")
     endif()
 endfunction()
 
@@ -534,21 +507,7 @@ if(SPIKEOUT_GPU)
         GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
         GIT_TAG vulkan-sdk-1.4.350.0
         GIT_SHALLOW TRUE)
-    if(CMAKE_CROSSCOMPILING)
-        set(SPIKEOUT_HOST_GLSLANG "" CACHE FILEPATH "Runnable host glslang")
-        set(SPIKEOUT_HOST_SPIRV_CROSS "" CACHE FILEPATH "Runnable host spirv-cross")
-        if(NOT EXISTS "${SPIKEOUT_HOST_GLSLANG}" OR NOT EXISTS "${SPIKEOUT_HOST_SPIRV_CROSS}")
-            message(FATAL_ERROR "Set SPIKEOUT_HOST_GLSLANG and SPIKEOUT_HOST_SPIRV_CROSS to native shader tools")
-        endif()
-        set(shader_glslang "${SPIKEOUT_HOST_GLSLANG}")
-        set(shader_spirv_cross "${SPIKEOUT_HOST_SPIRV_CROSS}")
-        set(shader_tools "${shader_glslang}" "${shader_spirv_cross}")
-    else()
-        FetchContent_MakeAvailable(glslang spirv_cross)
-        set(shader_glslang $<TARGET_FILE:glslang-standalone>)
-        set(shader_spirv_cross $<TARGET_FILE:spirv-cross>)
-        set(shader_tools glslang-standalone spirv-cross)
-    endif()
+    FetchContent_MakeAvailable(glslang spirv_cross)
 
     set(shader_dir ${CMAKE_SOURCE_DIR}/src/gpu/shaders)
     set(shader_out ${CMAKE_BINARY_DIR}/shaders)
@@ -585,15 +544,15 @@ if(SPIKEOUT_GPU)
         set(cpp ${shader_out}/${name}.cpp)
         add_custom_command(
             OUTPUT ${cpp}
-            COMMAND "${shader_glslang}" -V --target-env vulkan1.0 -I${shader_dir} ${defines}
+            COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0 -I${shader_dir} ${defines}
                     -o ${spv} ${shader_dir}/${shader}
-            COMMAND "${shader_glslang}" -V --target-env vulkan1.0 -I${shader_dir} ${defines} -DMETAL
+            COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0 -I${shader_dir} ${defines} -DMETAL
                     -o ${metal_spv} ${shader_dir}/${shader}
-            COMMAND "${shader_spirv_cross}" ${metal_spv} --msl --msl-version 20100 --msl-decoration-binding --output ${msl}
+            COMMAND $<TARGET_FILE:spirv-cross> ${metal_spv} --msl --msl-version 20100 --msl-decoration-binding --output ${msl}
             COMMAND ${CMAKE_COMMAND} -DNAME=${name} -DSPV=${spv} -DMSL=${msl} -DOUT=${cpp}
                     -P ${CMAKE_SOURCE_DIR}/cmake/embed_shader.cmake
             DEPENDS ${shader_dir}/${shader} ${shader_includes} ${CMAKE_SOURCE_DIR}/cmake/embed_shader.cmake
-                    ${shader_tools}
+                    glslang-standalone spirv-cross
             COMMENT "Compiling shader ${name}"
             VERBATIM)
         list(APPEND shader_sources ${cpp})
@@ -635,8 +594,7 @@ if(SPIKEOUT_GPU)
     foreach(entry menu_rml:ui/menu.rml menu_rcss:ui/menu.rcss font_medium:fonts/BarlowCondensed-Medium.ttf
                   font_semibold:fonts/BarlowCondensed-SemiBold.ttf font_bold_italic:fonts/BarlowCondensed-BoldItalic.ttf
                   flags_png:ui/flags.png flags_rcss:ui/flags.rcss platforms_png:ui/platforms.png platforms_rcss:ui/platforms.rcss
-                  controller_db:controllers/gamecontrollerdb.txt mic_speaking:ui/mic-speaking.png mic_off:ui/mic-off.png
-                  friendly_hit:ui/friendly-hit.png friendly_ko:ui/friendly-ko.png)
+                  controller_db:controllers/gamecontrollerdb.txt)
         string(REPLACE ":" ";" parts ${entry})
         list(GET parts 0 name)
         list(GET parts 1 file)
@@ -668,7 +626,7 @@ if(SPIKEOUT_GPU)
     endif()
     add_library(m3ui src/ui/menu.cpp ${ui_sources})
     target_include_directories(m3ui PUBLIC src)
-    target_link_libraries(m3ui PUBLIC SDL3::SDL3 PRIVATE rmlui_sdl_gpu RmlUi::RmlUi qrcodegen Freetype::Freetype spikeout_warnings)
+    target_link_libraries(m3ui PUBLIC SDL3::SDL3 PRIVATE rmlui_sdl_gpu RmlUi::RmlUi qrcodegen spikeout_warnings)
 
     add_library(m3gpu src/gpu/present.cpp src/gpu/real3d_gpu.cpp ${shader_sources})
     target_include_directories(m3gpu PUBLIC src)
@@ -736,7 +694,7 @@ if(SPIKEOUT_ROM_DIR)
     add_executable(spikebot tools/spikebot.cpp)
     target_link_libraries(spikebot PRIVATE game_ram boot_rom spikeout_warnings)
 
-    add_executable(gamerun tools/gamerun_main.cpp tools/gamerun.cpp)
+    add_executable(gamerun tools/gamerun.cpp)
     target_link_libraries(gamerun PRIVATE game_ram boot_rom m3net spikeout_warnings)
     if(WIN32)
         target_link_libraries(gamerun PRIVATE dbghelp) # (tools/player_report.hpp: GAMERUN_CRASH_DIR's minidump)
@@ -751,8 +709,8 @@ if(SPIKEOUT_ROM_DIR)
     # The game in a window (SDL3, see above); with SPIKEOUT_GPU it draws
     # through the GPU.
     if(SPIKEOUT_FRONTEND)
-        add_executable(spikeout "${diy_window_source}")
-        target_link_libraries(spikeout PRIVATE game_ram boot_rom m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static minimp3 spikeout_warnings)
+        add_executable(spikeout tools/spikeout.cpp)
+        target_link_libraries(spikeout PRIVATE SDL3_image::SDL3_image-static minimp3 game_ram boot_rom m3net m3install SDL3::SDL3 spikeout_warnings)
         spikeout_window_app(spikeout)
         if(SPIKEOUT_GPU)
             target_link_libraries(spikeout PRIVATE m3gpu m3ui)
@@ -768,7 +726,7 @@ option(SPIKEOUT_INTERP "Build gamerun-interp (pre-decoded interpreter prototype)
 if(SPIKEOUT_INTERP)
     add_library(spikeout_interp src/interp/interp.cpp)
     target_link_libraries(spikeout_interp PUBLIC recomp_runtime analysis PRIVATE spikeout_warnings)
-    add_executable(gamerun-interp tools/gamerun_main.cpp tools/gamerun.cpp)
+    add_executable(gamerun-interp tools/gamerun.cpp)
     target_link_libraries(gamerun-interp PRIVATE spikeout_interp m3net spikeout_warnings)
     if(WIN32)
         target_link_libraries(gamerun-interp PRIVATE dbghelp) # (tools/player_report.hpp: GAMERUN_CRASH_DIR's minidump)
@@ -815,17 +773,15 @@ if(SPIKEOUT_LLVM_JIT)
     endif()
 
     add_library(gamerun_jit_core OBJECT tools/gamerun.cpp)
-    target_link_libraries(gamerun_jit_core PRIVATE spikeout_jit m3net spikeout_warnings)
-    target_compile_definitions(gamerun_jit_core PRIVATE SPIKEOUT_JIT)
     add_executable(gamerun-jit tools/gamerun_main.cpp)
     target_link_libraries(gamerun-jit PRIVATE gamerun_jit_core)
-    target_link_libraries(gamerun-jit PRIVATE spikeout_jit m3net spikeout_warnings)
+    target_link_libraries(gamerun_jit_core PUBLIC spikeout_jit m3net spikeout_warnings)
     if(WIN32)
-        target_link_libraries(gamerun-jit PRIVATE dbghelp) # (tools/player_report.hpp: GAMERUN_CRASH_DIR's minidump)
+        target_link_libraries(gamerun_jit_core PUBLIC dbghelp) # (tools/player_report.hpp: GAMERUN_CRASH_DIR's minidump)
     endif()
+    target_compile_definitions(gamerun_jit_core PRIVATE SPIKEOUT_JIT SPIKEOUT_TEAMMATES)
     if(SPIKEOUT_GPU)
-        target_link_libraries(gamerun-jit PRIVATE m3gpu)
-        target_link_libraries(gamerun_jit_core PRIVATE m3gpu)
+        target_link_libraries(gamerun_jit_core PUBLIC m3gpu)
         target_compile_definitions(gamerun_jit_core PRIVATE SPIKEOUT_GPU)
     else()
         target_compile_definitions(gamerun_jit_core PRIVATE SPIKEOUT_NO_SDL) # (tools/player_report.hpp without SDL)
@@ -834,13 +790,12 @@ if(SPIKEOUT_LLVM_JIT)
     # The window with the JIT: the game translated behind a "preparing the
     # game" screen on its first start, from the ROM set chosen in the window.
     if(SPIKEOUT_FRONTEND)
-        add_executable(spikeout-jit "${diy_window_source}")
-        target_link_libraries(spikeout-jit PRIVATE spikeout_jit m3net m3install SDL3::SDL3 SDL3_image::SDL3_image-static minimp3 spikeout_warnings)
+        add_executable(spikeout-jit tools/spikeout.cpp)
+        target_link_libraries(spikeout-jit PRIVATE gamerun_jit_core SDL3_image::SDL3_image-static minimp3 spikeout_jit m3net m3install SDL3::SDL3 spikeout_warnings)
         spikeout_window_app(spikeout-jit)
-        target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_JIT)
+        target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_JIT SPIKEOUT_TEAMMATES)
         if(SPIKEOUT_GPU)
-            target_link_libraries(spikeout-jit PRIVATE m3gpu m3ui gamerun_jit_core)
-            target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_TEAMMATES)
+            target_link_libraries(spikeout-jit PRIVATE m3gpu m3ui)
             target_compile_definitions(spikeout-jit PRIVATE SPIKEOUT_GPU)
         endif()
     endif()
@@ -848,139 +803,24 @@ endif()
 
 if(SPIKEOUT_BUILD_TESTS)
     enable_testing()
-    if(SPIKEOUT_TEST_COURSE)
-        add_executable(spikeout_christmas_entry_tests tests/test_main.cpp tests/test_christmas_entry_restore.cpp)
-        target_include_directories(spikeout_christmas_entry_tests PRIVATE tools)
-        target_link_libraries(spikeout_christmas_entry_tests PRIVATE recomp_runtime m3net spikeout_warnings)
-        add_test(NAME christmas_entry_restore COMMAND spikeout_christmas_entry_tests)
-    endif()
-    add_executable(spikeout_diy_room_tests tests/test_diy_room.cpp)
-    target_link_libraries(spikeout_diy_room_tests PRIVATE m3net spikeout_warnings)
-    add_test(NAME diy_room COMMAND spikeout_diy_room_tests)
-    add_executable(spikeout_diy_removal_tests tests/test_main.cpp tests/test_diy_player_removal.cpp)
-    target_include_directories(spikeout_diy_removal_tests PRIVATE tools)
-    target_link_libraries(spikeout_diy_removal_tests PRIVATE spikeout_warnings)
-    add_test(NAME diy_removal COMMAND spikeout_diy_removal_tests)
-    add_executable(spikeout_live_controller_tests tests/test_live_controller.cpp)
-    target_include_directories(spikeout_live_controller_tests PRIVATE tools)
-    target_link_libraries(spikeout_live_controller_tests PRIVATE spikeout_warnings)
-    add_test(NAME live_controller COMMAND spikeout_live_controller_tests)
-    add_executable(spikeout_live_settings_tests tests/test_live_settings.cpp)
-    target_include_directories(spikeout_live_settings_tests PRIVATE tools)
-    target_link_libraries(spikeout_live_settings_tests PRIVATE spikeout_warnings)
-    add_test(NAME live_settings COMMAND spikeout_live_settings_tests)
-    if(TARGET SDL3::SDL3)
-        add_executable(spikeout_controller_bindings_tests tests/test_controller_bindings.cpp)
-        target_include_directories(spikeout_controller_bindings_tests PRIVATE tools src)
-        target_link_libraries(spikeout_controller_bindings_tests PRIVATE SDL3::SDL3 spikeout_warnings)
-        add_test(NAME controller_bindings COMMAND spikeout_controller_bindings_tests)
-        add_executable(spikeout_diy_pad_load_tests tests/test_diy_pad_load.cpp)
-        target_include_directories(spikeout_diy_pad_load_tests PRIVATE tools src)
-        target_link_libraries(spikeout_diy_pad_load_tests PRIVATE SDL3::SDL3 spikeout_warnings)
-        add_test(NAME diy_pad_load COMMAND spikeout_diy_pad_load_tests)
-        if(TARGET m3ui)
-            add_executable(spikeout_diy_pad_tests tests/test_diy_pad_bindings.cpp)
-            target_include_directories(spikeout_diy_pad_tests PRIVATE tools src)
-            target_link_libraries(spikeout_diy_pad_tests PRIVATE m3ui spikeout_warnings)
-            add_test(NAME diy_pad_bindings COMMAND spikeout_diy_pad_tests)
-            if(TARGET spikeout-jit)
-                add_executable(spikeout_diy_pad_game_tests tests/test_diy_pad_game.cpp)
-                target_compile_definitions(spikeout_diy_pad_game_tests PRIVATE
-                    SPIKEOUT_JIT SPIKEOUT_GPU SPIKEOUT_TEAMMATES SPIKEOUT_DIY_GAME_SOURCE="${diy_window_source}")
-                get_target_property(diy_pad_game_libraries spikeout-jit LINK_LIBRARIES)
-                target_link_libraries(spikeout_diy_pad_game_tests PRIVATE ${diy_pad_game_libraries})
-                spikeout_window_app(spikeout_diy_pad_game_tests)
-                add_test(NAME diy_pad_game_input COMMAND spikeout_diy_pad_game_tests)
-            endif()
-        endif()
-    endif()
-    if(TARGET SDL3_image::SDL3_image-static)
-        add_executable(spikeout_live_art_tests tests/test_live_art.cpp)
-        target_include_directories(spikeout_live_art_tests PRIVATE tools)
-        target_link_libraries(spikeout_live_art_tests PRIVATE SDL3::SDL3 SDL3_image::SDL3_image-static spikeout_warnings)
-        add_test(NAME live_art COMMAND spikeout_live_art_tests)
-    endif()
     add_executable(spikeout_tests
         tests/test_main.cpp
-        tests/test_appeal_input.cpp
         tests/test_ppc.cpp
         tests/test_runtime.cpp
         tests/test_analysis.cpp
         tests/test_devices.cpp
-        tests/test_bot_teammate.cpp
         tests/test_net.cpp
         tests/test_snapshots.cpp
         tests/test_state_load.cpp
         tests/test_delay.cpp
-        tests/test_rollback_end.cpp
         tests/test_install.cpp
-        tests/test_reports.cpp
-        tests/test_network_training.cpp)
+        tests/test_reports.cpp)
     target_link_libraries(spikeout_tests PRIVATE analysis m3runtime m3net m3install spikeout_warnings)
     if(SPIKEOUT_GPU)
         target_sources(spikeout_tests PRIVATE tests/test_gpu.cpp)
         target_link_libraries(spikeout_tests PRIVATE m3gpu)
     endif()
     add_test(NAME spikeout_tests COMMAND spikeout_tests)
-    add_executable(spikeout_mikhail_sword_tests tests/test_main.cpp tests/test_mikhail_sword.cpp)
-    target_link_libraries(spikeout_mikhail_sword_tests PRIVATE recomp_runtime spikeout_warnings)
-    add_test(NAME mikhail_sword COMMAND spikeout_mikhail_sword_tests)
-    add_executable(spikeout_diy_entry_art_tests tests/test_main.cpp tests/test_diy_entry_art.cpp)
-    target_link_libraries(spikeout_diy_entry_art_tests PRIVATE recomp_runtime spikeout_warnings)
-    add_test(NAME diy_entry_art COMMAND spikeout_diy_entry_art_tests)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND AND SPIKEOUT_LOBBY)
-        add_executable(spikeout_lobby_recovery_tests tests/test_lobby_recovery.cpp)
-        target_link_libraries(spikeout_lobby_recovery_tests PRIVATE m3net spikeout_warnings)
-        add_test(NAME lobby_recovery COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lobby_recovery_fixture.py" $<TARGET_FILE:spikeout_lobby_recovery_tests>)
-        set_tests_properties(lobby_recovery PROPERTIES TIMEOUT 90)
-    endif()
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME original_recording_boundary COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify-original-recording.py")
-        add_executable(spikeout_training_delivery_tests tests/test_training_delivery.cpp)
-        target_link_libraries(spikeout_training_delivery_tests PRIVATE m3runtime m3net spikeout_warnings)
-        add_test(NAME training_restart_delivery COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/training_delivery_fixture.py" $<TARGET_FILE:spikeout_training_delivery_tests>)
-    endif()
-
-    if(TARGET m3ui)
-        add_executable(spikeout_voice_menu_tests tests/test_voice_menu.cpp)
-        target_include_directories(spikeout_voice_menu_tests PRIVATE tools)
-        target_link_libraries(spikeout_voice_menu_tests PRIVATE m3ui RmlUi::RmlUi spikeout_warnings)
-        add_test(NAME voice_menu COMMAND spikeout_voice_menu_tests)
-        set_tests_properties(voice_menu PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
-    if(TARGET Opus::opus)
-        add_executable(spikeout_voice_transmit_tests tests/test_voice_transmit.cpp)
-        target_include_directories(spikeout_voice_transmit_tests PRIVATE tools)
-        target_link_libraries(spikeout_voice_transmit_tests PRIVATE Opus::opus spikeout_warnings)
-        add_test(NAME voice_transmit COMMAND spikeout_voice_transmit_tests)
-        add_executable(spikeout_voice_playback_tests tests/test_voice_playback.cpp)
-        target_include_directories(spikeout_voice_playback_tests PRIVATE tools)
-        target_link_libraries(spikeout_voice_playback_tests PRIVATE spikeout_warnings)
-        add_test(NAME voice_playback COMMAND spikeout_voice_playback_tests)
-    endif()
-
-    if(SPIKEOUT_LOBBY AND TARGET CURL::libcurl)
-        find_package(Python3 COMPONENTS Interpreter QUIET)
-        if(Python3_Interpreter_FOUND)
-            add_executable(spikeout_voice_service_tests tests/test_voice_service.cpp src/net/voice_service.cpp)
-            target_compile_definitions(spikeout_voice_service_tests PRIVATE SPIKEOUT_VOICE_SERVICE_TESTING)
-            target_link_libraries(spikeout_voice_service_tests PRIVATE m3net spikeout_warnings)
-            add_test(NAME voice_service_requests COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_service_fixture.py" $<TARGET_FILE:spikeout_voice_service_tests>)
-            add_executable(spikeout_voice_account_tests tests/test_voice_account.cpp src/net/voice_service.cpp)
-            target_compile_definitions(spikeout_voice_account_tests PRIVATE SPIKEOUT_VOICE_SERVICE_TESTING)
-            target_link_libraries(spikeout_voice_account_tests PRIVATE m3net spikeout_warnings)
-            add_test(NAME voice_account_persistence COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_service_fixture.py" $<TARGET_FILE:spikeout_voice_account_tests> account)
-            add_executable(spikeout_player_social_tests tests/test_player_social.cpp src/net/voice_service.cpp)
-            target_compile_definitions(spikeout_player_social_tests PRIVATE SPIKEOUT_VOICE_SERVICE_TESTING)
-            target_link_libraries(spikeout_player_social_tests PRIVATE m3net spikeout_warnings)
-            add_test(NAME player_social_background COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_service_fixture.py" $<TARGET_FILE:spikeout_player_social_tests> social)
-        endif()
-    endif()
 
     # Lifter tests: a small test program is lifted at build time and run.
     add_library(lifter_test_program STATIC tests/lifter/program.cpp)

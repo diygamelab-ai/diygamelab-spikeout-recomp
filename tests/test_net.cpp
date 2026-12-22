@@ -1,8 +1,6 @@
 #include "test.hpp"
 
-#include "net/direct.hpp"
 #include "net/digest.hpp"
-#include "net/room_access.hpp"
 #include "net/session.hpp"
 #include "net/stun.hpp"
 #include "net/update.hpp"
@@ -40,7 +38,7 @@ struct Seen {
             inputs[seat].push_back({frame, in});
             changed.notify_all();
         };
-        cb.idle = [this](uint8_t seat, uint64_t frame, uint64_t) {
+        cb.idle = [this](uint8_t seat, uint64_t frame) {
             std::lock_guard g(lock);
             idle[seat] = frame;
             changed.notify_all();
@@ -58,99 +56,7 @@ struct Seen {
     }
 };
 
-// A small local TURN relay for the voice test. Its advertised addresses are
-// public test addresses; only this test socket actually carries the media.
-struct VoiceRelay {
-    UdpSocket socket;
-    std::jthread thread;
-    struct Allocation { Address client, relay; };
-    std::vector<Allocation> allocations;
-    VoiceRelay() {
-        socket.open(0);
-        thread = std::jthread([this](std::stop_token stop) {
-            while (!stop.stop_requested()) {
-                socket.wait(1);
-                while (auto d = socket.receive()) handle(*d);
-            }
-        });
-    }
-    ~VoiceRelay() { thread.request_stop(); thread.join(); }
-    Address server() const { return {0x7F000001u, socket.port()}; }
-    static void be16(std::vector<uint8_t>& out, uint16_t n) {
-        out.push_back(static_cast<uint8_t>(n >> 8)); out.push_back(static_cast<uint8_t>(n));
-    }
-    static void be32(std::vector<uint8_t>& out, uint32_t n) {
-        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(n >> (8 * k)));
-    }
-    static void attr(std::vector<uint8_t>& out, uint16_t type, const std::vector<uint8_t>& value) {
-        be16(out, type); be16(out, static_cast<uint16_t>(value.size()));
-        out.insert(out.end(), value.begin(), value.end());
-        while (out.size() % 4) out.push_back(0);
-    }
-    static std::vector<uint8_t> xor_address(const Address& address) {
-        std::vector<uint8_t> value{0, 1};
-        be16(value, static_cast<uint16_t>(address.port ^ 0x2112));
-        be32(value, address.ip ^ 0x2112A442u);
-        return value;
-    }
-    static std::vector<uint8_t> response(uint16_t type, const std::array<uint8_t, 12>& id) {
-        std::vector<uint8_t> out;
-        be16(out, type); be16(out, 0); be32(out, 0x2112A442u);
-        out.insert(out.end(), id.begin(), id.end());
-        return out;
-    }
-    static void length(std::vector<uint8_t>& out) {
-        const auto size = static_cast<uint16_t>(out.size() - 20);
-        out[2] = static_cast<uint8_t>(size >> 8); out[3] = static_cast<uint8_t>(size);
-    }
-    void handle(const UdpSocket::Datagram& d) {
-        const auto m = stun::parse(d.data);
-        if (!m) return;
-        if (m->type == 0x0016) { // Send indication from one allocated client.
-            const auto peer = m->xor_address(0x0012);
-            const auto* data = m->find(0x0013);
-            if (!peer || !data) return;
-            const auto from = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
-                return a.client.same_place(d.from);
-            });
-            const auto to = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
-                return a.relay.same_place(*peer);
-            });
-            if (from == allocations.end() || to == allocations.end()) return;
-            auto out = response(0x0017, m->id); // Data indication to the other client.
-            attr(out, 0x0012, xor_address(from->relay));
-            attr(out, 0x0013, *data);
-            length(out);
-            socket.send_to(to->client, out);
-            return;
-        }
-        if (m->type == 0x0003) { // Allocate success.
-            auto found = std::find_if(allocations.begin(), allocations.end(), [&](const auto& a) {
-                return a.client.same_place(d.from);
-            });
-            if (found == allocations.end()) {
-                const uint16_t port = static_cast<uint16_t>(50000 + allocations.size());
-                allocations.push_back({d.from, {0xC6336401u, port}}); // 198.51.100.1
-                found = allocations.end() - 1;
-            }
-            auto out = response(0x0103, m->id);
-            attr(out, 0x0016, xor_address(found->relay));
-            length(out);
-            socket.send_to(d.from, out);
-            return;
-        }
-        if (m->type == 0x0008 || m->type == 0x0004) {
-            auto out = response(static_cast<uint16_t>(m->type | 0x0100), m->id);
-            socket.send_to(d.from, out);
-        }
-    }
-};
-
 } // namespace
-
-TEST_CASE("net protocol matches published DIY 0.2.52 and upstream 0.2.1") {
-    CHECK_EQ(kProtocol, uint8_t{16});
-}
 
 TEST_CASE("net digests: SHA-1, HMAC-SHA1 and MD5 as their RFCs' examples") {
     auto hex = [](std::span<const uint8_t> d) {
@@ -195,13 +101,7 @@ TEST_CASE("net stun: a binding request, and an answer's address read back") {
 TEST_CASE("net session: a host alone, a player joining the game in progress and taking the empty cabinet") {
     Seen host_seen, guest_seen;
     std::atomic<bool> wanted{false};
-    std::vector<std::pair<uint64_t, bool>> board_requests;
     auto host_cb = host_seen.callbacks();
-    host_cb.board_wanted = [&](uint8_t seat, uint64_t frame, bool whole) {
-        std::lock_guard g(host_seen.lock);
-        if (seat == 1) board_requests.emplace_back(frame, whole);
-        host_seen.changed.notify_all();
-    };
     host_cb.state_wanted = [&] { wanted = true; };
     uint64_t taken_at = 0;
     auto guest_cb = guest_seen.callbacks();
@@ -227,15 +127,6 @@ TEST_CASE("net session: a host alone, a player joining the game in progress and 
     host.send_state(60, std::vector<uint8_t>(5000, 0x77));
     CHECK(guest_seen.wait([&] { return guest_seen.started; }));
     CHECK_EQ(guest_seen.start.my_seat, 1);
-    // A late joiner can ask for a full cabinet before it has a base for backups.
-    guest.want_board(0, 61, true);
-    CHECK(host_seen.wait([&] { return board_requests.size() == 1; }));
-    guest.want_board(0, 62);
-    CHECK(host_seen.wait([&] { return board_requests.size() == 2; }));
-    {
-        std::lock_guard g(host_seen.lock);
-        CHECK(board_requests == (std::vector<std::pair<uint64_t, bool>>{{61, true}, {62, false}}));
-    }
     CHECK(guest_seen.start.state_frame.has_value() && *guest_seen.start.state_frame == 60u);
     CHECK(guest_seen.start.state == std::vector<uint8_t>(5000, 0x77));
     // Every input from the state's frame on comes to it (issue 22: never the game's whole history, frame 1 on): the
@@ -258,25 +149,6 @@ TEST_CASE("net session: a host alone, a player joining the game in progress and 
     for (const auto& [f, in] : host_seen.inputs[1])
         right = right && (f < taken_at ? in == InputBytes{0xFF, 0xFF, 0xFF, 0xFF} : in == InputBytes{0x10, 0xFF, 0xFE, 0xFF});
     CHECK(right); // none up to the hand-over, the player's from it
-}
-
-TEST_CASE("net session: Bot joins only the requested room stage") {
-    Seen seen;
-    Session host(seen.callbacks(), 42);
-    CHECK(host.host("host", 2));
-    const GameInfo game{host.session_id(), 42, "host", 2, 1, false, Address{0x7F000001u, host.port()}, {}};
-    const auto refused = [&](Session::JoinMode mode, const std::string& why) {
-        Session bot({}, 42);
-        CHECK(bot.join(game, "bot", mode));
-        for (int i = 0; i < 100 && bot.join_refusal().empty(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        CHECK_EQ(bot.join_refusal(), why);
-    };
-    refused(Session::JoinMode::fresh_cabinet, "the game has not started");
-    host.start(StartInfo{});
-    CHECK(seen.wait([&] { return seen.started; }));
-    refused(Session::JoinMode::waiting_room, "the game has already started");
-    CHECK(host.fresh_cabinet(1));
 }
 
 // A joiner still catching up asks for its cabinet from where it will meet the others (0.1.0-preview5.1): the host hands
@@ -550,136 +422,6 @@ TEST_CASE("net session: the host leaving a game in progress, the room goes on: a
     CHECK(right);
 }
 
-TEST_CASE("net session: a failed send is for the log file only, not the room page") {
-    std::mutex lock;
-    std::string shown, detail;
-    Session::Callbacks cb;
-    cb.log = [&](const std::string& s) { std::lock_guard g(lock); shown += s + "\n"; };
-    cb.detail = [&](const std::string& s) { std::lock_guard g(lock); detail += s + "\n"; };
-    Session s(std::move(cb), 42);
-    CHECK(s.join(GameInfo{1, 42, "host", 2, 1, false, Address{0, 0}, {}}, "a")); // (0.0.0.0:0: no system sends to it)
-    bool told = false;
-    for (int i = 0; i < 300 && !told; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        std::lock_guard g(lock);
-        told = detail.find("a send failed") != std::string::npos;
-    }
-    CHECK(told);
-    std::lock_guard g(lock);
-    CHECK(shown.find("a send failed") == std::string::npos);
-}
-
-TEST_CASE("net lists: a room's beacons getting out to no one is told, one address failing isn't") {
-    const Address here{0x7FFFFFFFu, 1}, lan{0xC0A801FFu, 1}, all{0xFFFFFFFFu, 1};
-    Announcing a;
-    auto round = [&](bool lan_ok, bool all_ok) { a.sent(here, true), a.sent(lan, lan_ok), a.sent(all, all_ok), a.round(true); };
-    for (int i = 0; i < 5; ++i) round(true, false); // (an iPad's 255.255.255.255)
-    CHECK(!a.failing());
-    round(false, false), round(false, false);
-    CHECK(!a.failing()); // (a moment's trouble)
-    round(false, false);
-    CHECK(a.failing());
-    round(true, false);
-    CHECK(!a.failing());
-    for (int i = 0; i < 3; ++i) a.sent(here, true), a.round(false); // (no network but this machine)
-    CHECK(a.failing());
-}
-
-// The lists of games on this network (Discovery, DirectDiscovery), on real broadcasts. Rooms looked for by their id:
-// others on the network, or other tests, may be announcing theirs.
-namespace {
-template <class List> const typename List::value_type* listed(const List& list, uint64_t session) {
-    for (const auto& g : list)
-        if (g.session == session) return &g;
-    return nullptr;
-}
-// Whether the room is listed (or not, `there` false) within `ms`, the list read all the time.
-template <class D> bool becomes(D& discovery, uint64_t session, bool there, int ms) {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    do {
-        if ((listed(discovery.poll(), session) != nullptr) == there) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    } while (std::chrono::steady_clock::now() < until);
-    return false;
-}
-} // namespace
-
-TEST_CASE("net lists: a closed game leaves the list at once and stays away, another's stays") {
-    Discovery list;
-    CHECK(list.open());
-    auto host = std::make_unique<Session>(Seen{}.callbacks(), 42);
-    Session other(Seen{}.callbacks(), 42);
-    CHECK(host->host("host", 2));
-    CHECK(other.host("other", 2));
-    const uint64_t id = host->session_id(), other_id = other.session_id();
-    CHECK(becomes(list, id, true, 3000));
-    CHECK(becomes(list, other_id, true, 3000));
-    list.closed(other_id, static_cast<uint16_t>(other.port() ^ 1)); // (another port's: not this one)
-    CHECK(listed(list.poll(), other_id) != nullptr);
-    host->leave(); // (the list hears it: nothing told it here)
-    CHECK(becomes(list, id, false, 100));
-    CHECK(listed(list.poll(), other_id) != nullptr);
-    host.reset();
-    CHECK(!becomes(list, id, true, 1500));
-    CHECK(listed(list.poll(), other_id) != nullptr);
-}
-
-TEST_CASE("net lists: a game whose host left is listed again from its next host") {
-    Discovery list;
-    CHECK(list.open());
-    Seen host_seen, a_seen;
-    auto host = std::make_unique<Session>(host_seen.callbacks(), 42);
-    CHECK(host->host("host", 2));
-    const uint64_t id = host->session_id();
-    const uint16_t old_port = host->port();
-    Session a(a_seen.callbacks(), 42);
-    CHECK(a.join(GameInfo{id, 42, "host", 2, 1, false, Address{0x7F000001u, old_port}, {}}, "a"));
-    for (int i = 0; i < 300 && host->ready_players() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    host->start(StartInfo{});
-    CHECK(a_seen.wait([&] { return a_seen.started; }));
-    for (uint64_t f = 1; f <= 50; ++f) host->local_input(f, {0x11, 0xFF, 0xFF, 0xFF}), a.local_input(f, {0x22, 0xFF, 0xFF, 0xFF});
-    CHECK(becomes(list, id, true, 3000));
-    host->leave();
-    list.closed(id, old_port); // (as the window's own list is told)
-    host.reset();
-    CHECK(becomes(list, id, true, 5000));
-    const auto games = list.poll();
-    const GameInfo* g = listed(games, id);
-    CHECK(g && g->host.port == a.port());
-}
-
-TEST_CASE("net lists: an arcade link room closed leaves the list at once, another's stays") {
-    DirectDiscovery list(42);
-    CHECK(list.open());
-    auto room = std::make_unique<DirectRoom>(42);
-    DirectRoom other(42);
-    CHECK(room->host("host", 2));
-    CHECK(other.host("other", 2));
-    const uint64_t id = room->session();
-    CHECK(becomes(list, id, true, 3000));
-    CHECK(becomes(list, other.session(), true, 3000));
-    room->leave();
-    CHECK(becomes(list, id, false, 100));
-    room.reset();
-    CHECK(!becomes(list, id, true, 1500));
-    CHECK(listed(list.poll(), other.session()) != nullptr);
-}
-
-// The owner's report (2026-12-13): the list not read while in the room, its own beacons kept until it was, and the room
-// just closed shown for 3 s.
-TEST_CASE("net lists: an arcade link room closed before the list is read isn't shown") {
-    DirectDiscovery list(42);
-    CHECK(list.open());
-    auto room = std::make_unique<DirectRoom>(42);
-    CHECK(room->host("host", 2));
-    const uint64_t id = room->session();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    room->leave();
-    room.reset();
-    CHECK(listed(list.poll(), id) == nullptr);
-    CHECK(!becomes(list, id, true, 500));
-}
-
 TEST_CASE("net update: versions compared as the releases' tags, the newest newer release found in GitHub's list") {
     CHECK(compare_versions("0.1.0", "0.1.0") == 0);
     CHECK(compare_versions("v0.1.0", "0.1.0") == 0);
@@ -707,190 +449,4 @@ TEST_CASE("net update: versions compared as the releases' tags, the newest newer
     CHECK(b.has_value() && b->version == "0.1.0" && b->page == "r010");
     CHECK(!newer_release(*list, "0.1.0").has_value());
     CHECK(!newer_release(*list, "0.1.1-preview1").has_value());
-}
-
-TEST_CASE("net session: room voice needs opt-in at both ends and leaves gameplay inputs intact") {
-    VoiceRelay relay;
-    Seen host_seen, guest_seen;
-    Session host(host_seen.callbacks(), 42), guest(guest_seen.callbacks(), 42);
-    CHECK(host.host("host", 2));
-    GameInfo game{host.session_id(), 42, "host", 2, 1, false, Address{0x7F000001u, host.port()}, {}};
-    CHECK(guest.join(game, "guest"));
-    auto wait = [](auto done) {
-        for (int i = 0; i < 300; ++i) {
-            if (done()) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        return false;
-    };
-    CHECK(wait([&] { return guest.greeted() && host.ready_players() == 2; }));
-    const std::vector<uint8_t> audio{1, 2, 3}, reply{4, 5};
-    CHECK(!host.set_voice_enabled(true)); // no approved relay, no voice on the game's socket
-    CHECK(!host.send_voice(audio));
-    CHECK(host.configure_voice_relay({relay.server()}, "host", "test"));
-    CHECK(guest.configure_voice_relay({relay.server()}, "guest", "test"));
-    // Account identity is an optional extension, independent of voice permission.
-    host.set_player_ticket(std::string(43,'A'));guest.set_player_ticket(std::string(43,'B'));
-    CHECK(wait([&] { return guest.player_tickets()[0]==std::string(43,'A') && host.player_tickets()[1]==std::string(43,'B'); }));
-    host.set_player_ticket("invalid");CHECK_EQ(host.player_tickets()[0],std::string(43,'A'));
-    guest.set_player_ticket("");CHECK(wait([&] { return host.player_tickets()[1].empty(); }));
-    CHECK(wait([&] { return host.voice_relay_ready() && guest.voice_relay_ready(); }));
-    CHECK(host.set_voice_enabled(true));
-    CHECK(wait([&] { return guest.voice_peers()[0]; }));
-    CHECK(!host.voice_peers()[1]);
-    CHECK(!host.send_voice(audio));
-    CHECK(!guest.send_voice(audio));
-    CHECK(guest.set_voice_enabled(true));
-    CHECK(wait([&] { return host.voice_peers()[1]; }));
-    CHECK(!host.send_voice({}));
-    CHECK(!host.send_voice(std::vector<uint8_t>(Session::kVoiceBytes + 1)));
-    host.start(StartInfo{});
-    CHECK(guest_seen.wait([&] { return guest_seen.started; }));
-    const InputBytes input{0xBE, 0xFF, 0xFF, 0xFF};
-    host.local_input(1, input);
-    CHECK(host.send_voice(audio));
-    CHECK(guest.send_voice(reply));
-    auto hears = [&](Session& session, uint8_t seat, const auto& data) {
-        return wait([&] {
-            const auto packets = session.receive_voice();
-            for (const auto& packet : packets)
-                if (packet.seat == seat && packet.data == data) return true;
-            return false;
-        });
-    };
-    CHECK(hears(guest, 0, audio));
-    CHECK(hears(host, 1, reply));
-    // Speech pre-roll plus a queued capture batch must survive existing receiver rate limits.
-    std::this_thread::sleep_for(std::chrono::milliseconds(140));
-    for (uint8_t frame = 0; frame < 12; ++frame) CHECK(host.send_voice(std::vector<uint8_t>{0x7E, frame}));
-    std::vector<uint8_t> burst;
-    CHECK(wait([&] {
-        for (const auto& packet : guest.receive_voice())
-            if (packet.data.size() == 2 && packet.data[0] == 0x7E) burst.push_back(packet.data[1]);
-        return burst.size() == 12;
-    }));
-    for (std::size_t frame = 0; frame < burst.size(); ++frame) CHECK_EQ(burst[frame], frame);
-    host.set_voice_room_secret(std::string(43, 'A'));
-    CHECK(wait([&] { return guest.voice_room_secret() == std::string(43, 'A'); }));
-    CHECK(guest_seen.wait([&] {
-        for (const auto& [frame, bytes] : guest_seen.inputs[0])
-            if (frame == 1 && bytes == input) return true;
-        return false;
-    }));
-    guest.set_voice_enabled(false);
-    CHECK(wait([&] { return !host.voice_peers()[1]; }));
-    CHECK(!host.send_voice(audio));
-    CHECK(!guest.send_voice(reply));
-    CHECK(guest.receive_voice().empty());
-    // Turning voice off does not stop the game's inputs.
-    host.local_input(2, input);
-    CHECK(guest_seen.wait([&] {
-        for (const auto& [frame, bytes] : guest_seen.inputs[0])
-            if (frame == 2 && bytes == input) return true;
-        return false;
-    }));
-    guest.set_voice_enabled(true);
-    CHECK(wait([&] { return host.voice_peers()[1]; }));
-    CHECK(guest.receive_voice().empty()); // old voice is discarded across Off / On
-    CHECK(host.send_voice(audio));
-    CHECK(guest.send_voice(reply));
-    CHECK(hears(guest, 0, audio));
-    CHECK(hears(host, 1, reply));
-}
-
-TEST_CASE("Arcade Link: independent room voice shares credentials and carries audio in both directions") {
-    VoiceRelay relay;
-    DirectRoom host(42, {}, true), guest(42, {}, true);
-    Session host_voice({}, 0), guest_voice({}, 0);
-    CHECK(host.host("arcade voice", 2));
-    CHECK(guest.join({0x7F000001u, host.port()}, "guest"));
-    const auto pump = [](DirectRoom& room, Session& voice) {
-        voice.update_voice_link(room.voice_link(), [&](uint8_t seat, std::span<const uint8_t> data) {
-            room.send_voice_control(seat, data);
-        });
-    };
-    const auto wait = [&](auto done) {
-        for (int i = 0; i < 400; ++i) {
-            pump(host, host_voice);
-            pump(guest, guest_voice);
-            if (done()) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        return false;
-    };
-    CHECK(wait([&] { return host_voice.session_id() != 0 && host_voice.session_id() == guest_voice.session_id(); }));
-    CHECK(!host_voice.set_voice_enabled(true));
-    const std::string secret(43, 'A');
-    host_voice.set_voice_room_secret(secret);
-    CHECK(wait([&] { return guest_voice.voice_room_secret() == secret; }));
-    CHECK(host_voice.configure_voice_relay({relay.server()}, "host", "test"));
-    CHECK(guest_voice.configure_voice_relay({relay.server()}, "guest", "test"));
-    CHECK(wait([&] { return host_voice.voice_relay_ready() && guest_voice.voice_relay_ready(); }));
-    CHECK(host_voice.set_voice_enabled(true));
-    CHECK(guest_voice.set_voice_enabled(true));
-    CHECK(wait([&] { return host_voice.voice_peers()[1] && guest_voice.voice_peers()[0]; }));
-
-    guest.set_ready(true);
-    host.set_ready(true);
-    CHECK(wait([&] { return host.can_start(); }));
-    CHECK(host.start());
-    CHECK(wait([&] { return guest.started(); }));
-    const std::vector<uint8_t> audio{1, 2}, reply{3, 4};
-    CHECK(host_voice.send_voice(audio));
-    CHECK(guest_voice.send_voice(reply));
-    bool host_heard = false, guest_heard = false;
-    CHECK(wait([&] {
-        for (const auto& packet : host_voice.receive_voice())
-            host_heard |= packet.seat == 1 && packet.data == reply;
-        for (const auto& packet : guest_voice.receive_voice())
-            guest_heard |= packet.seat == 0 && packet.data == audio;
-        return host_heard && guest_heard;
-    }));
-    guest_voice.clear_voice_relay();
-    CHECK(wait([&] { return !host_voice.voice_peers()[1]; }));
-    CHECK(!host_voice.send_voice(audio));
-    CHECK(host.started() && guest.started());
-    std::vector<uint8_t> cabinet_packet;
-    host.ring_send(reply.data(), reply.size());
-    CHECK(guest.ring_receive(cabinet_packet));
-    CHECK(cabinet_packet == reply);
-    guest.leave();
-    CHECK(wait([&] { return !host.view().ended.empty(); }));
-}
-
-TEST_CASE("net rooms: DIY editions must match fighter rules before joining") {
-    const auto wait_for = [](auto ready) {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-        while (std::chrono::steady_clock::now() < until) {
-            if (ready()) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        return false;
-    };
-    constexpr uint64_t arcade_rules = 42, extra_fighter_rules = 43;
-    Session host({}, extra_fighter_rules), old_guest({}, arcade_rules), guest({}, arcade_rules);
-    host.set_diy_version("0.1.58");
-    old_guest.set_diy_version("0.2.43");
-    guest.set_diy_version("0.1.58");
-    CHECK(host.host("Host", 2, true));
-    CHECK(!host.set_build_before_join(arcade_rules));
-
-    GameInfo room;
-    room.session = host.session_id();
-    room.host = {0x7F000001u, host.port()};
-    room.seats = 2;
-    room.build = extra_fighter_rules;
-    CHECK(!old_guest.join(room, "Older DIY"));
-    room.build = arcade_rules; // An older client's own build sent directly to the host.
-    CHECK(old_guest.join(room, "Older DIY"));
-    CHECK(wait_for([&] { return old_guest.join_refusal() == kDiyRulesUpdate; }));
-    CHECK(!old_guest.greeted());
-
-    CHECK(guest.listen());
-    CHECK(guest.set_build_before_join(extra_fighter_rules));
-    room.build = extra_fighter_rules;
-    CHECK(guest.join(room, "Compatible DIY"));
-    CHECK(wait_for([&] { return guest.greeted(); }));
-    CHECK(host.voice_only());
-    CHECK(!guest.set_build_before_join(arcade_rules));
 }

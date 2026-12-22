@@ -1,6 +1,11 @@
 #pragma once
 #include "net/json.hpp"
-#include "voice_account.hpp"
+#include "net/diy_player_account.hpp"
+#include "net/voice_service.hpp"
+#include <array>
+#include <condition_variable>
+#include <cstdio>
+#include <utility>
 #include <deque>
 #include <functional>
 #include <algorithm>
@@ -10,7 +15,7 @@ namespace tools {
 class PlayerSocial {
 public:
   std::atomic<bool> changed{false};
-  explicit PlayerSocial(VoiceAccount &account, std::function<bool()> postgame_idle = {})
+  explicit PlayerSocial(net::diy_player_account::Client &account, std::function<bool()> postgame_idle = {})
       : account_(account), postgame_idle_(std::move(postgame_idle)),
         worker_([this](std::stop_token stop) { run(stop); }) {}
   ~PlayerSocial() {
@@ -29,21 +34,6 @@ public:
     std::lock_guard g(lock_);
     if (commands_.size() < 16)
       commands_.push_back({std::move(action), std::move(body)});
-    cv_.notify_all();
-  }
-  net::Json damage_history() const {
-    std::lock_guard g(lock_);
-    return damage_history_;
-  }
-  std::string damage_history_error() const {
-    std::lock_guard g(lock_);
-    return damage_history_error_;
-  }
-  void request_damage_history() {
-    std::lock_guard g(lock_);
-    damage_history_ = {};
-    damage_history_error_.clear();
-    history_wanted_ = true;
     cv_.notify_all();
   }
   void set_match_active(bool active) {
@@ -90,7 +80,7 @@ public:
   }
 
 private:
-  VoiceAccount &account_;
+  net::diy_player_account::Client &account_;
   std::function<bool()> postgame_idle_;
   mutable std::mutex lock_;
   std::condition_variable cv_;
@@ -109,9 +99,6 @@ private:
   std::deque<Room> completed_;
   std::array<std::string, 4> tickets_{}, names_{};
   std::deque<std::pair<std::string, net::Json>> commands_;
-  net::Json damage_history_;
-  std::string damage_history_error_;
-  bool history_wanted_ = false;
   std::jthread worker_;
   static std::string hex(uint64_t s) {
     char out[17];
@@ -150,8 +137,6 @@ private:
         ticket_.clear();
         commands_.clear();
         std::erase_if(completed_, [&](const Room& room) { return room.token != token; });
-        damage_history_ = {};
-        damage_history_error_.clear();
         error_.clear();
         mint_ = resolve_ = true;
         changed = true;
@@ -166,8 +151,6 @@ private:
         action = commands_.front().first;
         body = commands_.front().second;
         commands_.pop_front();
-      } else if (!token.empty() && std::exchange(history_wanted_, false)) {
-        action = "friendly-fire-history";
       } else if (can_finish() && !completed_.empty()) {
         const auto& room = completed_.front();
         action = "resolve";
@@ -198,17 +181,9 @@ private:
       const auto result = net::voice_service::player_request(action, body.dump(), token, permitted);
       g.lock();
       if (postgame) {
-        if (can_finish()) completed_.pop_front();
+        if (can_finish() && !completed_.empty()) completed_.pop_front();
         cv_.notify_all();
         continue; // A completed game's response must not change the room's names.
-      }
-      if (action == "friendly-fire-history") {
-        if (account_.access_token() == token) {
-          damage_history_ = net::Json::parse(result.social_json).value_or(net::Json());
-          damage_history_error_ = result.ok() ? "" : result.error;
-          changed = true;
-        }
-        continue;
       }
       if (account_.access_token() != token || session_ != session || seat_ != seat ||
           (action == "resolve" && tickets_ != tickets))

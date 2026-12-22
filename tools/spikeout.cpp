@@ -85,8 +85,6 @@
 //
 // Built only when CMake's SPIKEOUT_ROM_DIR is set (it links the recompiled
 // game).
-#include "appeal_input.hpp"
-#include "input_binding.hpp"
 #include "games/games.hpp"
 #include "games/spikeofe_camera.hpp"
 #include "games/spikeofe_hooks.hpp"
@@ -104,21 +102,16 @@
 #include "runtime/widescreen.hpp"
 #include "runtime/real3d_interp.hpp"
 #include "game_setup.hpp"
-#include "friendly_fire.hpp"
-#include "friendly_fire_history.hpp"
 #include "game_thread.hpp"
 #include "game_history.hpp" // (a network game's timeline and changes, for the reports)
 #include "recording.hpp"
 #include "png_write.hpp"
 #include "arcade_settings.hpp"
 #include "net_frame.hpp"
-#include "net/display_name.hpp"
 #include "netplay.hpp"
-#include "host_version_previews.hpp"
-#include "diy_player_removal.hpp"
 #include "direct_link.hpp"
-#include "net/room_access.hpp"
 #include "net/compress.hpp"
+#include "net/display_name.hpp"
 #include "net/install.hpp"
 #include "net/update.hpp"
 #include "one_board.hpp"
@@ -128,25 +121,21 @@
 #include "bot_presses.hpp" // (tests: SPIKEOUT_TEST_BOT)
 #include "speed_report.hpp"
 #include "settings.hpp"
-#include "live_stream.hpp"
-#include <tuple>
-#include <future>
 #include "controller_pairing.hpp"
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-#include "bot_processes.hpp"
+#include "appeal_input.hpp"
+#include "live_stream.hpp"
+#include "friendly_fire.hpp"
+#include "ui/test_hud.hpp"
+#ifdef SPIKEOUT_LOBBY
+#include "net/voice_service.hpp"
+#include "voice_chat.hpp"
+#include "player_social.hpp"
 #endif
 #ifdef SPIKEOUT_TEAMMATES
-int gamerun_main(int argc, char** argv);
+#include "bot_processes.hpp"
 #endif
-#include "voice_chat.hpp"
-#include "voice_volume_menu.hpp"
-#include "voice_account.hpp"
-#include "player_social.hpp"
-#include "net/voice_service.hpp"
-#include "support_report.hpp"
 #include "player_report.hpp" // (spikeout.log, crash reports, Report a problem)
 #include "pad_layouts.hpp"   // (layouts for pads and sticks SDL has none for: the community database, a generic one)
-#include "training_replay.hpp"
 #include "net_record.hpp"    // (a network game recorded: its state and every seat's inputs, gamerun --net-replay)
 #include "pc_condition.hpp"   // (how busy this PC is, for the reports)
 #include "problem_report.hpp" // (problems noticed in network play: a locked bundle each, a hang watchdog)
@@ -158,8 +147,10 @@ int gamerun_main(int argc, char** argv);
 #include "gpu/present.hpp"
 #include "gpu/real3d_gpu.hpp"
 #include "ui/menu.hpp"
-#include "ui/test_hud.hpp"
-#include "live_menu.hpp"
+#include "diy_manual_report.hpp"
+#ifdef SPIKEOUT_LOBBY
+#include "net/diy_player_account.hpp"
+#endif
 #endif
 
 #include <SDL3/SDL.h>
@@ -176,16 +167,19 @@ int gamerun_main(int argc, char** argv);
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -195,7 +189,6 @@ int gamerun_main(int argc, char** argv);
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <set>
 #include <thread>
 #include <vector>
@@ -328,29 +321,22 @@ class Sound;
 struct Screen {
     std::vector<uint32_t> frame = std::vector<uint32_t>(kWidth * kHeight, 0xFF000000u); // last finished frame
     uint64_t frame_number = 0;
-#ifdef SPIKEOUT_GPU
-    ui::HudTeammateBars teammate_bars;
-#endif
+    ui::HudTeammateBars teammate_bars{}, wide_teammate_bars{};
     std::string stopped; // why the game stopped, once it has
-    // Cabinet inputs and local appeal buttons in one word, written and read whole (the window's
+    // Inputs, active low, as the I/O board shows them: the three bytes in one word, written and read whole (the window's
     // thread reads the keys and pads, the game's thread takes them at its frame's start: one moment's buttons, never
     // half of one read and half of the next; issue 7).
     struct InputBytes {
-        uint8_t bank0 = 0xFF, bank1 = 0xFF, controls = 0xFF, controls2 = 0xFF;
-        uint8_t appeals = 0;
-        bool accepts_appeals = false;
+        uint8_t bank0 = 0xFF, bank1 = 0xFF, controls = 0xFF, diy_shortcuts = 0;
     };
-    std::atomic<uint64_t> input_word{0xFFFFFFFFu};
-    std::atomic<bool> cancel_appeal{false};
+    std::atomic<uint32_t> input_word{0xFFFFFFu};
     void set_input(const InputBytes& b) {
-        input_word.store(uint64_t{b.bank0} | uint64_t{b.bank1} << 8 | uint64_t{b.controls} << 16 |
-                             uint64_t{b.controls2} << 24 | uint64_t{b.appeals} << 32 | uint64_t{b.accepts_appeals} << 40,
+        input_word.store(uint32_t{b.bank0} | uint32_t{b.bank1} << 8 | uint32_t{b.controls} << 16 | uint32_t{b.diy_shortcuts} << 24,
                          std::memory_order_release);
     }
     InputBytes input() const {
-        const uint64_t w = input_word.load(std::memory_order_acquire);
-        return {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16),
-                static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 32), (w >> 40) != 0};
+        const uint32_t w = input_word.load(std::memory_order_acquire);
+        return {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 24)};
     }
     // The board's memory that a cabinet keeps switched off: the settings
     // EEPROM (64 words) and the backup RAM (rankings). The game takes them as
@@ -363,18 +349,17 @@ struct Screen {
 
 // What the window and the game threads share.
 struct Shared {
-    tools::LiveStream live;
-    std::atomic<bool> live_single_ready{false};
-    std::atomic<unsigned> live_ready_boards{0};
-    std::atomic<std::size_t> live_direct_views{0};
-    std::atomic<uint64_t> friendly_fire_account{0};
-    std::mutex friendly_fire_lock;
-    std::vector<tools::FriendlyFireHit> friendly_fire_hits;
-
     std::mutex lock;
     std::array<Screen, kMaxBoards> screens;
+    tools::LiveStream live;
+    std::mutex damage_lock;
+    std::vector<tools::FriendlyFireHit> damage_events;
+    std::array<uint8_t, 2> diy_pad_release_required{}; // window thread only
     std::size_t boards = 1;
     std::atomic<bool> quit{false}, fast{false}, paused{false};
+    std::atomic<bool> christmas_decorations{true};
+    std::atomic<bool> mikhail_account{false};
+    bool room_mikhail = false, room_christmas = false, solo_christmas = true;
     // When the shown board's next frame starts (steady clock, ns; 0: not known): the window reads the keys and pads
     // just before it, so the frame runs with them fresh
     std::atomic<int64_t> next_due{0};
@@ -416,21 +401,12 @@ struct Shared {
     std::jthread save_writer;
     bool net_save_key = false; // --net-save-key: F9 in network play saves every cabinet (spikeout-net-<frame>.state), for gamerun
     bool real_netboard = true;
-    bool room_mikhail = false;
-#ifdef SPIKEOUT_TEST_COURSE
-    bool test_course = false;
-#endif
-    std::atomic<bool> mikhail_account{false};
     bool old_link = false; // --net-old-link: the link before the ring model (docs/fidelity.md)
     bool fog_over_nothing = false; // --fog-over-nothing: scroll fog with no 3D too, as Supermodel (docs/fidelity.md)
     std::atomic<bool> quads{false}; // draw quads whole
-    std::atomic<bool> christmas_decorations{true};
     bool midi_burst = false;        // Supermodel's MIDI timing
     bool dma_instant = false;       // Real3D DMA done at once (Supermodel, MAME)
     bool sleep_pacing = false;      // board 0 sleeps between frames, not waits busy
-#ifdef SPIKEOUT_GPU
-    std::array<std::atomic<bool>, net::kMaxSeats> hud_playing{};
-#endif
     Sound* sound = nullptr;         // nullptr: muted
 
     // The 3D drawn by the GPU (one board): the game thread leaves each
@@ -457,9 +433,6 @@ struct Shared {
         uint64_t number = 0;
         uint64_t version = 0; // the same frame made again (paused, for a new picture shape): drawn again
         int extend = 0; // the widescreen extension the scene was built with
-#ifdef SPIKEOUT_GPU
-        ui::HudTeammateBars teammate_bars, wide_teammate_bars;
-#endif
     } gpu_frame;
     // Texture RAM rows the game wrote, copied for the window (its copy kept
     // up to date with them; the GPU given only them).
@@ -502,18 +475,6 @@ struct Shared {
     tools::net_record::Writer net_rec;
     tools::net_record::HashTable net_hashes; // (the machines' settled RAM hashes, into it: net_record.hpp version 2)
     std::mutex recordings_lock;
-    struct CommunicationReport {
-        std::string game, detail;
-        std::optional<tools::report::ReportReplay> replay;
-    };
-    // Guard the preference and report queue with recordings_lock.
-    bool allow_automatic_support = false;
-    std::shared_ptr<std::atomic<bool>> automatic_idle = std::make_shared<std::atomic<bool>>(true);
-    std::atomic<bool> solo_in_play{false};
-    std::deque<CommunicationReport> communication_reports;
-    std::string support_match; // guarded by recordings_lock
-    std::unique_ptr<tools::training::NetworkCopies> network_copies;
-    std::unique_ptr<tools::training::Queue> training;
     std::vector<std::string> game_recordings; // (this network game's NAME.inputs files: sent when it ends, if allowed)
     std::vector<uint8_t> net_state;
     // (SPIKEOUT_FRAME_SPLIT: the window thread's share, the 3D drawn and the picture shown (with its wait for the
@@ -529,7 +490,6 @@ struct Shared {
         return b;
     }
     std::atomic<bool> catching_up{false};
-    tools::DiyPlayerRemoval diy_removal; // DIY kick preparation, serviced by the shown board
     // (and too slow to meet the room yet: watching it, its game shown, the seat kept until this PC keeps up
     // (tools::net_frame::CatchUp::watching; docs/slow-players.md, step 4))
     std::atomic<bool> watching{false};
@@ -588,7 +548,6 @@ struct Shared {
     std::atomic<uint32_t> stage_ids_seen{0};
     std::atomic<uint64_t> net_frames{0}, net_stutters{0};
     std::atomic<int64_t> net_worst_ms{0};
-    tools::RollbackEnd rollback_end; // (and ending, before watching again: every guess settled first)
     std::atomic<uint64_t> rollback_from{0}; // (rollback's snapshots and guesses from this frame on: a joiner's, once caught up)
     std::unique_ptr<tools::one_board::Game> one_board_game; // (this run's, else none)
     std::array<tools::one_board::Board*, kMaxBoards> one_board_parts{};
@@ -629,7 +588,7 @@ struct InputBit {
     bool bank0;
     int bit;
 };
-constexpr std::array<InputBit, static_cast<std::size_t>(tools::Action::Sword)> kActionBits = {{
+constexpr std::array<InputBit, tools::kActions> kActionBits = {{
     {true, 0}, {true, 4}, {false, 5}, {false, 4}, {false, 7}, {false, 6}, {false, 0}, {false, 1}, {false, 3}, {false, 2},
 }};
 
@@ -656,14 +615,6 @@ StickDirections stick_directions(int x, int y) {
     return d;
 }
 
-bool pad_input_held(SDL_Gamepad* pad, int code) {
-    if (!pad || !code) return false;
-    if (code < tools::kPadAxis) return SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(code - 1));
-    const auto axis = static_cast<SDL_GamepadAxis>((code - tools::kPadAxis) / 2);
-    const int value = SDL_GetGamepadAxis(pad, axis);
-    return (code - tools::kPadAxis) % 2 ? value > kAxisPressed : value < -kAxisPressed;
-}
-
 // A player's pad: which of the actions it holds, by their buttons (tools::Settings::pad_buttons).
 // The left stick moves too, unless one of the actions is set to one of its axes.
 std::array<bool, tools::kActions> pad_actions(SDL_Gamepad* pad, const std::array<int, tools::kActions>& buttons) {
@@ -676,8 +627,7 @@ std::array<bool, tools::kActions> pad_actions(SDL_Gamepad* pad, const std::array
             const auto axis = static_cast<SDL_GamepadAxis>((code - tools::kPadAxis) / 2);
             const int v = SDL_GetGamepadAxis(pad, axis);
             held[a] = (code - tools::kPadAxis) % 2 ? v > kAxisPressed : v < -kAxisPressed;
-            stick_used = stick_used || (a < tools::kFirstAppeal &&
-                                        (axis == SDL_GAMEPAD_AXIS_LEFTX || axis == SDL_GAMEPAD_AXIS_LEFTY));
+            stick_used = stick_used || axis == SDL_GAMEPAD_AXIS_LEFTX || axis == SDL_GAMEPAD_AXIS_LEFTY;
         } else if (code > 0) {
             held[a] = SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(code - 1));
         }
@@ -825,47 +775,40 @@ std::string pad_input_name(int code, SDL_Gamepad* pad) {
 // no lock (issue 7, 2026-11-18: they were set to 0xFF, nothing held, and then to the buttons held; a frame starting in
 // between saw every button let go for that frame, a charge fired early a level lower: c2 as c1, c4 as c3).
 void read_inputs(Shared& shared, std::size_t focus, const tools::Settings& settings, const std::array<SDL_Gamepad*, 2>& pads,
-                 bool test, bool service, bool pairing_pending = false) {
+                 bool test, bool service) {
     const bool* k = SDL_GetKeyboardState(nullptr);
     using Bytes = Screen::InputBytes;
     std::array<Bytes, kMaxBoards> bytes{};
     auto apply = [&](Bytes& s, std::size_t player) {
-        s.accepts_appeals = true;
-        const auto held = pad_actions(pads[player], tools::gameplay_buttons_with_diy(settings, player));
-        auto pressed = [&](std::size_t a) {
+        const auto held = pad_actions(pads[player], settings.pad_buttons[player]);
+        for (std::size_t a = 0; a < tools::kActions; ++a) {
             const int key = settings.keys[player][a];
-            return held[a] || (key > 0 && k[key]);
-        };
-        auto press_arcade = [&](std::size_t a) {
+            if (!(held[a] || (key > 0 && k[key]))) continue;
             if (kActionBits[a].bank0) s.bank0 = static_cast<uint8_t>(s.bank0 & ~(1u << kActionBits[a].bit));
             else s.controls = static_cast<uint8_t>(s.controls & ~(1u << kActionBits[a].bit));
-        };
-        for (std::size_t a = 0; a < kActionBits.size(); ++a) {
-            if (pressed(a)) press_arcade(a);
         }
-        const auto diy_pressed = [&](std::size_t a) {
-            const int key = settings.keys[player][a];
-            const tools::Binding keyboard{tools::BindingKind::action, false, player, a};
-            return held[a] || (key > 0 && k[key] && tools::diy_binding_problem(settings, keyboard, key).empty());
-        };
-        constexpr auto sword = static_cast<std::size_t>(tools::Action::Sword);
-        if (diy_pressed(sword)) s.controls2 &= static_cast<uint8_t>(~m3::games::kSwordControl);
-        if (diy_pressed(static_cast<std::size_t>(tools::Action::Lightning))) {
-            press_arcade(static_cast<std::size_t>(tools::Action::Beat));
-            press_arcade(static_cast<std::size_t>(tools::Action::Charge));
-            press_arcade(static_cast<std::size_t>(tools::Action::Jump));
+        const auto& shortcuts = settings.diy_pad_actions[player];
+        uint8_t pressed = 0;
+        if (auto* pad = pads[player]) {
+            for (std::size_t a = 0; a < shortcuts.size(); ++a) {
+                const int code = shortcuts[a];
+                if (!tools::diy_pad_input_allowed(settings, code)) continue;
+                const bool shortcut_held = code >= tools::kPadAxis
+                    ? SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>((code - tools::kPadAxis) / 2)) > kAxisPressed
+                    : SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(code - 1));
+                if (shortcut_held) pressed |= static_cast<uint8_t>(1u << a);
+            }
         }
-        for (std::size_t a = tools::kFirstAppeal; a < tools::kActions; ++a) {
-            if (diy_pressed(a)) s.appeals |= static_cast<uint8_t>(1u << (a - tools::kFirstAppeal));
-        }
+        auto& release_required = shared.diy_pad_release_required[player];
+        release_required &= pressed;
+        if (shared.paused) release_required |= pressed;
+        s.diy_shortcuts = static_cast<uint8_t>(pressed & ~release_required);
     };
-    if (!pairing_pending && shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
+    if (shared.boards > 1 && focus != 1 && bytes.size() > 1) apply(bytes[1], 1);
     Bytes& p1 = bytes[focus];
-    if (!pairing_pending) {
-        apply(p1, 0);
-        if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
-        if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
-    }
+    apply(p1, 0);
+    if (k[SDL_SCANCODE_F2] || test) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 2));
+    if (k[SDL_SCANCODE_F1] || service) p1.bank0 = static_cast<uint8_t>(p1.bank0 & ~(1u << 3));
     for (std::size_t i = 0; i < bytes.size(); ++i) shared.screens[i].set_input(bytes[i]);
     shared.fast = k[SDL_SCANCODE_TAB];
 }
@@ -903,7 +846,7 @@ SDL_AudioDeviceID audio_device(const std::string& name) {
 class Sound {
 public:
     Sound(const m3::RomSet& roms, int sound_volume, int music_volume, const SpeakerSetup& speakers, tools::LiveStream& live)
-        : live_(live), roms_(roms), sound_volume_(sound_volume), music_volume_(music_volume), board_(fresh_board()) {
+        : roms_(roms), sound_volume_(sound_volume), music_volume_(music_volume), board_(fresh_board()), live_(live) {
         open(speakers);
     }
 
@@ -1077,7 +1020,6 @@ private:
         return board;
     }
 
-    tools::LiveStream& live_;
     const m3::RomSet& roms_;
     int sound_volume_, music_volume_;
     std::unique_ptr<m3::SoundBoard> board_;
@@ -1087,6 +1029,7 @@ private:
     double offset_ = 0;   // device samples minus emulated samples
     bool anchored_ = false;
     std::vector<int16_t> buffer_, front_, rear_buffer_;
+    tools::LiveStream& live_;
     std::vector<int32_t> live_effects_, live_music_;
     SDL_AudioStream* stream_ = nullptr; // (with the callback)
     SDL_AudioStream* rear_ = nullptr;   // two outputs: the rear pair's
@@ -1101,7 +1044,6 @@ struct TestPress {
     bool bank0 = false; // (else the controls byte)
     int bit = 0;
     uint64_t frame = 0, frames = 6;
-    bool sword = false;
 };
 std::vector<TestPress> parse_test_presses(const char* list) {
     static const struct {
@@ -1110,7 +1052,7 @@ std::vector<TestPress> parse_test_presses(const char* list) {
         int bit;
     } kButtons[] = {{"coin", true, 0},   {"start", true, 4},  {"beat", false, 0}, {"charge", false, 1},
                     {"shift", false, 2}, {"jump", false, 3},  {"down", false, 4}, {"up", false, 5},
-                    {"right", false, 6}, {"left", false, 7}, {"sword", false, 0}};
+                    {"right", false, 6}, {"left", false, 7}};
     std::vector<TestPress> out;
     if (!list) return out;
     const std::string text = list;
@@ -1125,25 +1067,12 @@ std::vector<TestPress> parse_test_presses(const char* list) {
         const auto button = std::find_if(std::begin(kButtons), std::end(kButtons), [&](const auto& b) { return name == b.name; });
         if (button == std::end(kButtons)) continue;
         p.bank0 = button->bank0, p.bit = button->bit;
-        p.sword = name == "sword";
         char* end = nullptr;
         p.frame = std::strtoull(one.c_str() + sign + 1, &end, 0);
         if (end && *end == ':') p.frames = std::strtoull(end + 1, nullptr, 0);
         out.push_back(p);
     }
     return out;
-}
-
-tools::LiveFighter live_fighter(m3::Bus& bus) {
-    // The local character pointer is at r13 - 16348. The link copies the
-    // confirmed selection to the player's object at +0x3f00 (guest 0x7338c).
-    if (!bus.read32(0x110000)) return tools::LiveFighter::none;
-    const uint32_t player = bus.read32(0x104024);
-    if (player < 0x1a0000 || player >= 0x1b0000 || (player & 0x3fff) || !bus.read16(player + 0x3f02))
-        return tools::LiveFighter::none;
-    const uint8_t fighter = bus.read8(player + 0x3f00);
-    return fighter < tools::kLiveFighterFolders.size() ? static_cast<tools::LiveFighter>(fighter)
-                                                     : tools::LiveFighter::none;
 }
 
 void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, tools::Turns& turns, Shared& shared) {
@@ -1156,11 +1085,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     bus.set_security_key(game.security_key);
     const int64_t clock_start = tools::set_rtc_to_host(bus);
     tools::RecordingWriter recording;
-    tools::training::SoloWriter solo_training;
-    tools::net_record::HashTable solo_training_hashes;
-    std::vector<tools::net_record::Inputs> solo_inputs(1);
-    tools::training::Replay solo_replay;
-    bool solo_played = false, solo_start_held = false;
     // Network play: every machine's boards the same from power-on (the
     // host's clock, settings and backup RAM); only this player's board drawn and heard.
     const bool networked = shared.netplay != nullptr;
@@ -1214,28 +1138,24 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     const std::vector<recomp::FunctionEntry> blocks = tools::game_blocks();
     c.set_blocks(blocks);
     m3::games::install_spikeout_hooks(c);
-    c.mikhail_enabled = (!networked && !shared.direct) || shared.room_mikhail;
+    const bool solo_rules = !networked && !shared.direct;
+    c.mikhail_enabled = solo_rules || shared.room_mikhail;
     c.mikhail_linked = linked;
 #ifdef SPIKEOUT_TEST_COURSE
     m3::games::TestCourse test_course;
-    if (shared.test_course) test_course.install(c, true, linked);
+    if (solo_rules ? shared.solo_christmas : shared.room_christmas)
+        test_course.install(c, true, linked);
 #endif
     recomp::FrameTiming timing;
     c.set_scheduler(&timing);
-    const bool track_damage = networked && !shared.spectating && index == shown;
     tools::FriendlyFireCapture damage;
-    if (track_damage)
-        damage.observe(c, timing, static_cast<int>(index), static_cast<int>(shared.boards), [&](auto& hit) {
-            hit.account_generation = shared.friendly_fire_account.load();
-            if (!hit.account_generation || shared.catching_up || shared.to_seat || shared.watching) return false;
-            const auto& session = shared.netplay->session();
-            if (!session.seated() || session.stepped_aside()) return false;
-            const auto players = session.damage_players();
-            hit.room = session.session_id();
-            hit.from = players[hit.attacker];
-            hit.to = players[hit.victim];
-            return true;
+    const bool track_damage = (networked && index == shown && !shared.spectating) || shared.direct;
+    if (track_damage) {
+        const int seats = shared.direct ? shared.direct->view().seats : static_cast<int>(shared.boards);
+        damage.observe(c, timing, static_cast<int>(ring_place), seats, [&](tools::FriendlyFireHit&) {
+            return !shared.catching_up && !shared.watching && !shared.to_seat && !shared.spectating;
         });
+    }
     const std::function<void(m3::State&)> sound_state =
         shared.sound && index == shown ? std::function<void(m3::State&)>([&](m3::State& s) { shared.sound->state(s, c.cycles()); })
                                    : std::function<void(m3::State&)>();
@@ -1333,16 +1253,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     tools::net_frame::SlowPlay slow_play; // (step 7: too slow for the room in play: stepping aside)
     bool paced_known = false, skip_this = false;
     double draw_ms = 0; // (frame skip: this frame's drawing, the wall clock: the 2D lines, the GPU frame built)
-    tools::LiveControlHistory live_input;
-    tools::LiveControls live_controls;
-    bool live_picture = false, preview_picture = false;
-    std::vector<uint32_t> live_pixels;
-    const auto live_views = [&] {
-        return (networked || ring != nullptr) && shared.one_board_frame == ~0ull ? shared.boards : std::size_t{1};
-    };
-#ifdef SPIKEOUT_GPU
     ui::HudTeammateBars teammate_bars{}, wide_teammate_bars{};
-#endif
     timing.on_display_line = [&](uint32_t line) {
         if (line == 0 && shared.spectating && shared.watched != shown) { // (a spectator's view changed: from this frame)
             shown = shared.watched;
@@ -1350,43 +1261,27 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             came_into_view = now && !pictured;
             pictured = now;
         }
-        if (line == 0) {
-            const uint64_t frame = timing.frames() + 1;
-            const bool capturing = shared.live.running() && (live_views() > 1 || index == shown);
-            live_picture = capturing && tools::LiveStream::sample(frame);
-            const bool sharing = shared.direct && shared.direct->live_preview_wanted();
-            preview_picture = sharing && frame % 8 == 0;
-            if (capturing || sharing) live_controls = live_input.sample(frame, bus.inputs.controls);
-        }
-        if (((pictured && !skip_this) || live_picture || preview_picture) && !(shared.catching_up && !shared.watching) &&
-            !shared.to_seat && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
+        if (pictured && !(shared.catching_up && !shared.watching) && !shared.to_seat && !skip_this && !(shared.rollback && shared.rollback->quiet(index, timing.frames() + 1))) { // (a board not shown needn't draw its 2D: the game never reads it back)
             const auto drawing = clock::now();
             if (line == 0) {
-                tilegen.begin_frame(preview_picture || (live_picture && (live_views() > 1 || shared.live_direct_views > 1)));
-                tilegen.set_native_art(m3::games::native_character_art(c, shared.christmas_decorations));
-#ifdef SPIKEOUT_GPU
-                teammate_bars = {};
-                wide_teammate_bars = {};
-                if (networked && c.read16(0x10400A) == 0x0709) {
-                    constexpr int fighter_name_width = 9 * 8, bar_width = 8 * 8, bar_height = 2 * 8;
+                tilegen.begin_frame();
+                teammate_bars = {}, wide_teammate_bars = {};
+                if ((networked || shared.direct) && c.read16(0x10400A) == 0x0709) {
                     const auto& sides = bus.tile_sides();
                     for (std::size_t seat = 0; seat < teammate_bars.size(); ++seat) {
                         const auto position = c.teammate_bar_tiles[seat];
                         if (!position) continue;
-                        const int x = (position & 127) * 4;
-                        const int y = (position >> 7) * 8;
-                        const int fighter_left = x - fighter_name_width;
-                        const int right = x + bar_width;
-                        if (fighter_left < 0 || right > kWidth || y + bar_height > kHeight ||
-                            !sides.hud_teammate(0, y / 8, x / 8)) continue;
-                        teammate_bars[seat] = {fighter_left, right, y};
+                        const int x = (position & 127) * 4, y = (position >> 7) * 8;
+                        const int left = x - 72, right = x + 64;
+                        if (left < 0 || right > kWidth || y + 16 > kHeight || !sides.hud_teammate(0, y / 8, x / 8)) continue;
+                        teammate_bars[seat] = {left, right, y};
                         const auto side = sides.hud(0, y / 8, (right - 1) / 8);
                         const int shift = side == m3::TileSides::kHudLeft ? -tilegen.hud_shift() :
                                           side == m3::TileSides::kHudRight ? tilegen.hud_shift() : 0;
-                        wide_teammate_bars[seat] = {fighter_left + shift, right + shift, y};
+                        wide_teammate_bars[seat] = {left + shift, right + shift, y};
                     }
                 }
-#endif
+                if (c.mikhail_enabled) tilegen.set_native_art(m3::games::native_character_art(c, shared.christmas_decorations));
             }
             tilegen.draw_line(bus, static_cast<int>(line));
             const double drawn = std::chrono::duration<double, std::milli>(clock::now() - drawing).count();
@@ -1570,50 +1465,31 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     std::vector<uint32_t> no_hud; // (Widescreen HUD: the picture above the 3D without it)
     Shared::GpuFrame gpu_frame;
     int built_extend = 0;  // the widescreen extension the last frame was made with (asked for)
-    bool built_christmas_decorations = false;
-    const m3::Real3d* selection_textures = nullptr;
     uint64_t rebuilt = 0;  // frames made again, paused (GpuFrame::version)
-#ifdef SPIKEOUT_GPU
-    const auto window_hud_bars = [&](ui::HudTeammateBars bars, int map_shift) {
-        if (networked && m3::games::native_map_open(tilegen))
-            for (auto& bar : bars) bar.name_right_limit = m3::games::kNativeMapLeft + map_shift;
-        return bars;
-    };
-#endif
     // The frame for the window: its scene and 2D layers (widescreen: made as wide).
     auto build_gpu_frame = [&] {
         built_extend = shared.extend;
         builder.set_extend(built_extend);
-        built_christmas_decorations = shared.christmas_decorations;
-        builder.set_santa_hats(built_christmas_decorations,
-                              built_christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
         // (the HUD as the 2D was drawn: the tile generator's shift was set with its extension, a frame ago)
         builder.set_hud_viewport(m3::games::kRadarViewport, m3::games::kRadarPriority,
                                  tilegen.extend() == built_extend ? tilegen.hud_shift() : 0);
         model_names.refresh(bus.ram());
+        const bool hats = shared.christmas_decorations;
+        builder.set_santa_hats(hats, hats ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
 #ifdef SPIKEOUT_TEST_COURSE
         const auto room = test_course.render_room(bus, tilegen);
         builder.set_test_room(room);
 #endif
-        gpu_frame.selection_preview = m3::games::mikhail_selection_scene(c, builder, gpu_frame.scene,
-                                                                          timing.frames(), built_christmas_decorations);
+        gpu_frame.selection_preview = m3::games::mikhail_selection_scene(c, builder, gpu_frame.scene, timing.frames(), hats);
         if (!gpu_frame.selection_preview) {
             builder.build(bus.real3d(), gpu_frame.scene);
             model_names.tag(gpu_frame.scene);
         }
 #ifdef SPIKEOUT_TEST_COURSE
-        if (!room || !room->photo_transform) {
+        if (!room || !room->photo_transform)
+#endif
             game_camera.read(bus.ram(), gpu_frame.scene);
-        }
-#else
-        game_camera.read(bus.ram(), gpu_frame.scene);
-#endif
         gpu_frame.extend = builder.extend();
-#ifdef SPIKEOUT_GPU
-        gpu_frame.teammate_bars = window_hud_bars(teammate_bars, 0);
-        gpu_frame.wide_teammate_bars = tilegen.extend() == gpu_frame.extend
-            ? window_hud_bars(wide_teammate_bars, tilegen.hud_shift()) : gpu_frame.teammate_bars;
-#endif
         gpu_frame.bottom.assign(tilegen.bottom().begin(), tilegen.bottom().end());
         gpu_frame.top.assign(tilegen.top().begin(), tilegen.top().end());
         if (gpu_frame.extend > 0) {
@@ -1648,11 +1524,41 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         for (uint32_t n = 0; n < 4; ++n) gpu_frame.tile_scroll[n] = bus.tile_reg(0x60 + 4 * n);
     };
     bool textures_whole = true; // the next frame sends all of texture RAM
-    tools::AppealInput appeal_input;
-    const auto local_controls = [&](const Screen::InputBytes& input) {
-        const bool enabled = input.accepts_appeals && !shared.paused && !shared.catching_up &&
-                             !shared.spectating && !shared.to_seat && bus.read8(0x10400A) == 7;
-        return appeal_input.sample(input.controls, input.appeals, enabled, out.cancel_appeal.exchange(false));
+    std::shared_ptr<const m3::Real3d> selection_textures;
+    const auto extra_controls = [&](const Screen::InputBytes& input) -> uint8_t {
+        if (!c.mikhail_enabled) return 0xFF;
+        uint8_t bits = 0;
+        if (shared.mikhail_account) bits |= m3::games::kMikhailAccountControl;
+        if (input.diy_shortcuts & 16) bits |= m3::games::kSwordControl;
+        return static_cast<uint8_t>(~bits);
+    };
+    tools::AppealInput appeal;
+    tools::LiveControlHistory broadcast_controls;
+    std::vector<uint32_t> broadcast_pixels;
+    const auto deliver_broadcast = [&] {
+        const auto frame = timing.frames();
+        if (!shared.live.running() || index != shown || shared.catching_up || !tools::LiveStream::sample(frame)) return;
+        const bool hats = shared.christmas_decorations;
+        real3d.set_quads(shared.quads);
+        real3d.set_santa_hats(hats, hats ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
+#ifdef SPIKEOUT_TEST_COURSE
+        real3d.set_test_room(test_course.render_room(bus, tilegen));
+#endif
+        if (!m3::games::render_mikhail_selection(c, real3d, frame, hats)) real3d.render(bus.real3d());
+        broadcast_pixels.resize(kWidth * kHeight);
+        m3::TilegenRenderer::composite(broadcast_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
+#ifdef SPIKEOUT_TEST_COURSE
+        test_course.paint_native_map(bus, tilegen, broadcast_pixels, kWidth, 0, true);
+#endif
+        const auto controls = broadcast_controls.sample(frame, bus.inputs.controls);
+        shared.live.picture(0, frame, broadcast_pixels, 1, controls);
+    };
+    const auto diy_controls = [&](const Screen::InputBytes& input) {
+        if (!input.diy_shortcuts && !appeal.in_progress()) return appeal.sample(input.controls, 0, false, true);
+        const bool can_act = !shared.paused && !shared.catching_up && !shared.spectating && !shared.to_seat;
+        const uint8_t basic = can_act && (input.diy_shortcuts & 8)
+            ? static_cast<uint8_t>(input.controls & ~0x0bu) : input.controls;
+        return appeal.sample(basic, input.diy_shortcuts & 7u, can_act && bus.read8(0x10400A) == 7, false);
     };
     bool inputs_started = false; // (network play: the frames before the first, with an input delay, set to none)
     // Tests: SPIKEOUT_NET_DEBUG=1 prints, every 300 frames, how long the
@@ -1662,29 +1568,25 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
     auto run_started = clock::now(), frame_ended = clock::now();
     double run_ms = 0, input_ms = 0, frame_ms = 0, end_ms = 0;
     timing.on_frame_end = [&] {
-#ifdef SPIKEOUT_TEST_COURSE
-        test_course.frame_end(bus, timing.frames());
-#endif
-        if (track_damage)
+        if (track_damage) {
             damage.publish_before(timing.frames(), [&](uint64_t frame) {
                 return !shared.rollback || shared.rollback->settled(frame);
             }, [&](tools::FriendlyFireHit hit) {
-                std::lock_guard guard(shared.friendly_fire_lock);
-                shared.friendly_fire_hits.push_back(std::move(hit));
+                std::lock_guard guard(shared.damage_lock);
+                shared.damage_events.push_back(hit);
             });
-#ifdef SPIKEOUT_GPU
-        if (index == 0) shared.live_single_ready = live_fighter(bus) != tools::LiveFighter::none;
-        if (networked) shared.hud_playing[index] = bus.read32(0x110000) != 0;
+        }
+#ifdef SPIKEOUT_TEST_COURSE
+        test_course.frame_end(bus, timing.frames());
+        if (pictured && !shared.catching_up && !shared.to_seat)
+            test_course.update_photo_camera(bus, timing.frames(), ring_place);
+        test_course.clear_photo_banner(tilegen);
 #endif
         // (rollback: a frame run again after going back, drawn and heard nothing: shown and heard the first time)
         const bool quiet = shared.rollback && shared.rollback->quiet(index, timing.frames());
-        if (!quiet && !shared.catching_up && !shared.to_seat) shared.live_ready_boards.fetch_or(1u << index);
         // (and catching up with the others, run on from a state: nobody looks; the sound still plays, so the music goes on)
         // (watching: shown, catching up unpaced all the same, so its seat comes as soon as this PC is fast enough)
         const bool unseen = quiet || (shared.catching_up && !shared.watching) || shared.to_seat; // (and on to our cabinet's frame: still the loading screen)
-#ifdef SPIKEOUT_TEST_COURSE
-        if (!unseen) test_course.update_photo_camera(bus, timing.frames(), ring_place);
-#endif
         bool paced_after = false; // (a picture: held after it is shown, below)
         // (tests: SPIKEOUT_EARLY_INPUTS=1, the old order: the picture held before it is shown, the inputs read after it)
         static const bool early_inputs = std::getenv("SPIKEOUT_EARLY_INPUTS") != nullptr;
@@ -1782,41 +1684,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 run_ms = input_ms = frame_ms = end_ms = 0;
             }
         }
-        const bool christmas_decorations = shared.christmas_decorations;
-        real3d.set_santa_hats(christmas_decorations,
-                             christmas_decorations ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
-#ifdef SPIKEOUT_TEST_COURSE
-        real3d.set_test_room(test_course.render_room(bus, tilegen));
-        if (!unseen) {
-            test_course.clear_photo_banner(tilegen);
-        }
-#endif
-        const bool live_drawn = !unseen && (preview_picture || (live_picture && shared.live.running()));
-        if (live_drawn) {
-            real3d.set_quads(shared.quads);
-            if (!m3::games::render_mikhail_selection(c, real3d, timing.frames(), christmas_decorations)) real3d.render(bus.real3d());
-            live_pixels.resize(kWidth * kHeight);
-            m3::TilegenRenderer::composite(live_pixels, tilegen.bottom(), tilegen.broadcast_top(), real3d.image());
-#ifdef SPIKEOUT_TEST_COURSE
-            test_course.paint_native_map(bus, tilegen, live_pixels, kWidth, 0, true);
-#endif
-            const auto fighter = live_fighter(bus);
-            if (preview_picture && fighter != tools::LiveFighter::none) {
-                std::vector<uint8_t> preview{static_cast<uint8_t>(fighter), live_controls.bits, live_controls.released};
-                preview.reserve(net::DirectRoom::kLivePreviewBytes);
-                for (int y = 0; y < kHeight; y += 2) for (int x = 0; x < kWidth; x += 2) {
-                    const auto pixel = live_pixels[y * kWidth + x];
-                    preview.push_back(static_cast<uint8_t>(((pixel >> 16) & 0xe0) | ((pixel >> 11) & 0x1c) | ((pixel >> 6) & 3)));
-                }
-                shared.direct->submit_live_preview(std::move(preview));
-            }
-            if (live_picture) {
-                if (const auto views = shared.live_direct_views.load(); views > 1)
-                    shared.live.direct_picture(ring_place, timing.frames(), live_pixels, views, live_controls, fighter);
-                else shared.live.picture(ring_place, timing.frames(), live_pixels, live_views(), live_controls, fighter,
-                                         !networked && !shared.direct && live_views() == 1);
-            }
-        }
         if (came_into_view) textures_whole = true, came_into_view = false; // (a spectator's: another board's textures before)
         if (unseen) {
             textures_whole = true; // (texture RAM put back as it was: the GPU takes it afresh)
@@ -1828,6 +1695,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         } else if (skip_this) {
             pace(); // (frame skip: this frame left undrawn, its texture rows kept for the next one drawn)
         } else if (shared.gpu_3d && index == shown) { // the scene and layers for the window to draw
+            deliver_broadcast();
             const m3::Real3d& mem = bus.real3d();
             const auto building = clock::now();
             build_gpu_frame();
@@ -1847,16 +1715,16 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             {
                 auto runs = bus.real3d().take_written_rows();
                 if (gpu_frame.selection_preview && gpu_frame.selection_preview.get() != &mem) {
-                    if (selection_textures != gpu_frame.selection_preview.get() || textures_whole) {
+                    if (selection_textures != gpu_frame.selection_preview || textures_whole) {
                         const auto texels = gpu_frame.selection_preview->texture_ram();
                         rows.push_back({0u, m3::Real3d::kTextureHeight,
                                         std::vector<uint16_t>(texels.begin(), texels.end())});
                     }
-                    selection_textures = gpu_frame.selection_preview.get();
+                    selection_textures = gpu_frame.selection_preview;
                     runs.clear();
                 } else {
                     if (selection_textures) textures_whole = true;
-                    selection_textures = nullptr;
+                    selection_textures.reset();
                     if (textures_whole) runs.assign(1, {0u, m3::Real3d::kTextureHeight});
                 }
                 textures_whole = false;
@@ -1871,13 +1739,22 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             std::swap(shared.gpu_frame, gpu_frame);
             for (auto& r : rows) shared.texture_rows.push_back(std::move(r));
             out.frame_number = timing.frames();
+            out.teammate_bars = teammate_bars;
+            out.wide_teammate_bars = wide_teammate_bars;
         } else {
             const auto drawing = clock::now();
-            if (!live_drawn) {
-                real3d.set_quads(shared.quads);
-                if (!m3::games::render_mikhail_selection(c, real3d, timing.frames(), christmas_decorations)) real3d.render(bus.real3d());
-            }
+            real3d.set_quads(shared.quads);
+            const bool hats = shared.christmas_decorations;
+            real3d.set_santa_hats(hats, hats ? m3::games::mikhail_hair_atlases(c) : std::array<uint32_t, 4>{});
+#ifdef SPIKEOUT_TEST_COURSE
+            real3d.set_test_room(test_course.render_room(bus, tilegen));
+#endif
+            if (!m3::games::render_mikhail_selection(c, real3d, timing.frames(), hats)) real3d.render(bus.real3d());
             tilegen.composite(screen, real3d.image());
+            if (shared.live.running() && index == shown && tools::LiveStream::sample(timing.frames())) {
+                const auto controls = broadcast_controls.sample(timing.frames(), bus.inputs.controls);
+                shared.live.picture(0, timing.frames(), screen, 1, controls);
+            }
 #ifdef SPIKEOUT_TEST_COURSE
             test_course.paint_native_map(bus, tilegen, screen, m3::TilegenRenderer::kWidth, 0, true);
 #endif
@@ -1886,10 +1763,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             if (early_inputs) pace(); else paced_after = true;
             std::lock_guard<std::mutex> guard(shared.lock);
             out.frame.swap(screen);
-#ifdef SPIKEOUT_GPU
-            out.teammate_bars = window_hud_bars(teammate_bars, 0);
-#endif
             out.frame_number = timing.frames();
+            out.teammate_bars = teammate_bars;
+            out.wide_teammate_bars = wide_teammate_bars;
         }
         if (pictured && !unseen && !skip_this) { // (network play: only the shown board; another's frame would wake the window for nothing to show)
             {
@@ -1999,7 +1875,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         else bus.midi_out().clear();
         if (linked && timing.frames() < tools::kLinkSettingFrames) bus.write8(tools::kLinkSettingAddr, link_setting);
         // The menu: held here, between frames, until it closes. The picture
-        // shape or decorations changed meanwhile: this frame is made again (its 3D from
+        // shape changed meanwhile: this frame made again for it (its 3D from
         // the Real3D's memory as it is, its 2D drawn again from the layers as
         // they are).
         while (shared.paused && !networked && !shared.direct && !shared.quit) { // (network play goes on: the others play)
@@ -2007,8 +1883,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const int extend_wanted = shared.extend;
             const int hud_wanted = std::min(shared.hud_by.load(), extend_wanted);
             if (shared.gpu_3d && index == shown &&
-                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift() ||
-                 shared.christmas_decorations != built_christmas_decorations)) {
+                (extend_wanted != built_extend || extend_wanted != tilegen.extend() || hud_wanted != tilegen.hud_shift())) {
                 // (the 2D drawn again for it too, its sides and the HUD (Widescreen HUD turned on or off) where they
                 // now go: the layers as the frame left them)
                 tilegen.set_extend(extend_wanted);
@@ -2023,7 +1898,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         }
         if (networked) { // this player's inputs in (and out), then every board's for the next frame from the table
             const uint64_t frame = timing.frames();
-            tools::net_frame::retire_cabinets(shared.netplay, *shared.inputs, shared.rollback.get(), bus, index, frame);
             // Every board's state, asked for: saved at the end of a frame
             // every board is yet to finish (the last to save sends it: start_games).
             // One board a PC: another machine's shadow of this player's board wants its state at the end of this frame
@@ -2061,7 +1935,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             // seat (catching up, shown), until this PC keeps up (CatchUp: the seat asked for again).
             if (index == shown && !shared.aside_frame) {
                 auto& session = shared.netplay->session();
-                const bool playing = !shared.spectating && !shared.catching_up && !shared.rollback_end.ending() && !shared.to_seat && session.seated() && !session.stepped_aside();
+                const bool playing = !shared.spectating && !shared.catching_up && !shared.to_seat && session.seated() && !session.stepped_aside();
                 const bool alone_now = one_board && shared.one_board_frame != ~0ull;
                 const bool board_left = shared.one_board == Shared::OneBoard::automatic && !alone_now && !shared.one_board_wanted &&
                                         auto_board.may_switch();
@@ -2134,9 +2008,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     });
                 if (aside_now) { // (stepped aside: watching from here, a joiner of our own seat; CatchUp asks for it again)
                     shared.aside_frame = 0;
-                    // (rollback: no guesses or snapshots until caught up again, as a joiner's: g22je -Players 4, 2026-12-03;
-                    // off, and the watching begun, once the guesses made are settled: below)
-                    shared.rollback_end.begin(frame);
+                    shared.catching_up = true, shared.watching = true;
+                    shared.rollback_from = ~0ull; // (rollback: no guesses or snapshots until caught up again, as a joiner's: g22je -Players 4, 2026-12-03)
                     std::printf("spikeout: stepped aside at frame %llu: watching, the seat kept\n", static_cast<unsigned long long>(frame));
                 }
             }
@@ -2150,11 +2023,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 tools::net_frame::Capture{shared.capture_armed, shared.capture_armed_at, shared.state_pending, shared.whole_until}
                     .frame_end(*shared.netplay, shared.rollback != nullptr, shown, frame, shared.linked.capture_frame,
                                alone ? one_board : nullptr, "spikeout");
-            // DIY kick: keep the existing whole-board hold until SeatNews has
-            // processed the removal. Do not release a hold owned by Capture.
-            if (index == shown)
-                shared.diy_removal.frame(shared.netplay->session(), one_board, alone,
-                    shared.state_pending || shared.capture_armed || shared.linked.capture_frame != 0 || shared.whole_until != 0);
             // F9: every board's state in a file, the same way (gamerun --boards N
             // --parallel --load-state runs on from it).
             if (index == shown && shared.linked.capture_frame == 0 && shared.net_save_request.exchange(false)) {
@@ -2220,7 +2088,7 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             // step, so the emulated cabinets disagreeing; never made here yet): looked for every 30 frames on the shown
             // board's screen (a 16 KB read), and once a game a problem bundle saved with every board's state of that
             // moment beside the recording from the game's start (its replay run to here should show it; if not, the
-            // state tells where it parted). The same signal also queues the private support report.
+            // state tells where it parted). Costs nothing more till it shows; nothing sent, nothing in the build id.
             // (tests: SPIKEOUT_TEST_PROBLEM_AT=FRAME:KIND, a problem of that kind noted at that frame of a network game: its
             // bundle, the join state in it, its save again kAfter later)
             if (static const char* at = std::getenv("SPIKEOUT_TEST_PROBLEM_AT"); at && *at && index == shown && shared.problems) {
@@ -2233,63 +2101,36 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                 const char* t = std::getenv("SPIKEOUT_TEST_COMM_TEXT");
                 return std::string(t && *t ? t : "Communication error");
             }();
-            static const uint64_t test_comm_frame = [] {
-                const char* at = std::getenv("SPIKEOUT_TEST_COMM_AT");
-                const char* destination = std::getenv("SPIKEOUT_TEST_SUPPORT_URL");
-                return at && destination && std::string_view(destination).starts_with("http://127.0.0.1:")
-                    ? static_cast<uint64_t>(std::strtoull(at, nullptr, 10)) : uint64_t{0};
-            }();
-            if (index == shown && frame % 30 == 0 && !shared.comm_error_noted && shared.problems) {
-                const bool inject = test_comm_frame && frame == test_comm_frame;
-                const std::string row = inject ? "Communication error (local QA injection)" : tools::tile_text_row(bus.tile_ram(), comm_text);
-                if (!row.empty()) {
-                    shared.comm_error_noted = true;
-                    std::string what = "the game's Communication error on the screen at frame " + std::to_string(frame) + ": ";
-                    for (std::size_t i = 0, n = 0; i < row.size(); ++i) // (its row, spaces run together)
-                        if (row[i] != ' ' || (n && what.back() != ' ')) what += row[i], ++n;
-                    auto& session = shared.netplay->session();
-                    const uint32_t round = session.report_round(frame);
-                    const std::string game = tools::hex64(session.session_id()) + "/" +
-                        std::to_string(round) + "/" +
-                        std::to_string(shared.net_start.my_seat < shared.net_start.seats ? shared.net_start.my_seat + 1 : 0);
-                    std::printf("spikeout: %s [room/round/seat %s]\n", what.c_str(), game.c_str());
-                    if (shared.net_start.my_seat < shared.net_start.seats) {
-                        std::lock_guard guard(shared.recordings_lock);
-                        if (shared.allow_automatic_support) {
-                            Shared::CommunicationReport report{game, what, {}};
-                            if (!shared.game_recordings.empty()) {
-                                report.replay.emplace();
-                                report.replay->inputs = tools::net_record::u8path(shared.game_recordings.back());
-#ifdef SPIKEOUT_TEST_COURSE
-                                report.replay->christmas = shared.test_course;
-#endif
-                            }
-                            shared.communication_reports.push_back(std::move(report));
-                        }
-                    }
-                    net::events::add(net::events::Kind::note, 0xFF, 0xFF, frame, 0, "communication error on the screen at frame " + std::to_string(frame));
-                    // (just after our join (600 frames, 10 s, from the state's): the error came with the room's state, its cause
-                    // before our join: the host asked for a report of its own, with the room's history (Session::ask_report))
-                    if (shared.net_start.state_frame && frame <= *shared.net_start.state_frame + 600)
-                        shared.netplay->session().ask_report(frame, what);
-                    if (shared.linked.capture_frame == 0 && !(alone && !one_board->all_whole())) {
-                        // (every board's state, as F9 saves it, two frames on; packed off the game thread, then the bundle)
-                        shared.linked.to_file = true;
-                        shared.linked.path = "comm-error.state";
-                        shared.linked.write_elsewhere = [problems = shared.problems, what, frame](std::string path, std::vector<uint8_t> bytes) {
-                            std::thread([problems, what, frame, path = std::move(path), bytes = std::move(bytes)] {
-                                const std::vector<uint8_t> packed = net::compress(bytes);
-                                tools::problems::Note n{"comm-error", what, frame, {}, {}, {}};
-                                n.files.push_back({path, std::string(packed.begin(), packed.end())});
-                                problems->note(std::move(n));
-                            }).detach();
-                        };
-                        shared.linked.capture_frame = frame + 2;
-                    } else {
-                        shared.problems->note("comm-error", what + " (no boards' state: " +
-                                                                (shared.linked.capture_frame ? "a save under way)" : "not every board whole here)"),
-                                              frame);
-                    }
+            if (index == shown && frame % 30 == 0 && !shared.comm_error_noted && shared.problems &&
+                !tools::tile_text_row(bus.tile_ram(), comm_text).empty()) {
+                shared.comm_error_noted = true;
+                const std::string row = tools::tile_text_row(bus.tile_ram(), comm_text);
+                std::string what = "the game's Communication error on the screen at frame " + std::to_string(frame) + ": ";
+                for (std::size_t i = 0, n = 0; i < row.size(); ++i) // (its row, spaces run together)
+                    if (row[i] != ' ' || (n && what.back() != ' ')) what += row[i], ++n;
+                std::printf("spikeout: %s\n", what.c_str());
+                net::events::add(net::events::Kind::note, 0xFF, 0xFF, frame, 0, "communication error on the screen at frame " + std::to_string(frame));
+                // (just after our join (600 frames, 10 s, from the state's): the error came with the room's state, its cause
+                // before our join: the host asked for a report of its own, with the room's history (Session::ask_report))
+                if (shared.net_start.state_frame && frame <= *shared.net_start.state_frame + 600)
+                    shared.netplay->session().ask_report(frame, what);
+                if (shared.linked.capture_frame == 0 && !(alone && !one_board->all_whole())) {
+                    // (every board's state, as F9 saves it, two frames on; packed off the game thread, then the bundle)
+                    shared.linked.to_file = true;
+                    shared.linked.path = "comm-error.state";
+                    shared.linked.write_elsewhere = [problems = shared.problems, what, frame](std::string path, std::vector<uint8_t> bytes) {
+                        std::thread([problems, what, frame, path = std::move(path), bytes = std::move(bytes)] {
+                            const std::vector<uint8_t> packed = net::compress(bytes);
+                            tools::problems::Note n{"comm-error", what, frame, {}, {}, {}};
+                            n.files.push_back({path, std::string(packed.begin(), packed.end())});
+                            problems->note(std::move(n));
+                        }).detach();
+                    };
+                    shared.linked.capture_frame = frame + 2;
+                } else {
+                    shared.problems->note("comm-error", what + " (no boards' state: " +
+                                                            (shared.linked.capture_frame ? "a save under way)" : "not every board whole here)"),
+                                          frame);
                 }
             }
             if (shared.netplay->resync_pending()) throw Stop{}; // (out of step: again from the host's state)
@@ -2309,10 +2150,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             // furthest of their inputs: one seat alone may be a cabinet whose
             // player left, its inputs stopped where they did), our cabinet then.
             // (tools/net_frame.hpp; Auto may go to one board for a machine that isn't gaining)
-            // (stepped aside, or our cabinet not taken after all: rollback off once every guess made is settled, then
-            // watching: tools::RollbackEnd, as gamerun)
-            if (index == shown && tools::net_frame::rollback_ended(shared.rollback_end, shared.rollback.get(), frame, "spikeout"))
-                shared.catching_up = true, shared.watching = true, shared.rollback_from = ~0ull;
             if (index == shown && shared.catching_up) {
                 // (a catch-up going on past 20 s: a "join" problem report, its timeline and recording, as a stall's)
                 if (!catch_up.on_stuck && shared.problems)
@@ -2337,17 +2174,16 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     }
                     shared.netplay->session().take_seat(catch_up.take_at, catch_up.take_frame, catch_up.take_rate); // (a cabinet joined in progress; else nothing)
                 }
-            } else if (index == shown && shared.netplay && !shared.spectating && !shared.rollback_end.ending()) {
+            } else if (index == shown && shared.netplay && !shared.spectating) {
                 // (our cabinet's frame still ahead: reached before the room gets there, else moved or not taken after
                 // all: tools::net_frame::SeatPromise; cancelled, watching again as a step aside's)
                 static tools::net_frame::SeatPromise promise;
-                if (promise.frame_end(*shared.netplay, shown, frame, "spikeout")) shared.rollback_end.begin(frame); // (as a step aside's)
+                if (promise.frame_end(*shared.netplay, shown, frame, "spikeout"))
+                    shared.catching_up = true, shared.watching = true, shared.rollback_from = ~0ull; // (as a step aside's)
             }
             if (index == shown) {
                 const Screen::InputBytes now = out.input();
-                // A rollback re-run consumes the inputs already in the table.
-                tools::InputTable::Inputs in{now.bank0, now.bank1, quiet ? now.controls : local_controls(now),
-                                             c.mikhail_enabled ? now.controls2 : uint8_t{0xFF}};
+                tools::InputTable::Inputs in{now.bank0, now.bank1, diy_controls(now), extra_controls(now)};
                 // Tests: SPIKEOUT_TEST_PRESS=NAME@FRAME[:N],... (gamerun --press's names) holds this player's
                 // NAME for N frames (6) from FRAME instead of the keys and pads: a run gamerun can repeat.
                 // (tests: SPIKEOUT_TEST_BOT=SEED[@FROM], this window played by a bot instead: tools/bot_presses.hpp)
@@ -2366,13 +2202,11 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
                     return presses;
                 }();
                 if (!test_presses.empty()) {
-                    in.bank0 = in.controls = in.controls2 = 0xFF;
+                    in.bank0 = in.controls = 0xFF;
                     for (const TestPress& p : test_presses)
                         if (frame >= p.frame && frame < p.frame + p.frames)
-                            (p.sword ? in.controls2 : p.bank0 ? in.bank0 : in.controls) &= static_cast<uint8_t>(~(1u << p.bit));
+                            (p.bank0 ? in.bank0 : in.controls) &= static_cast<uint8_t>(~(1u << p.bit));
                 }
-                if (c.mikhail_enabled && shared.mikhail_account)
-                    in.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
                 if (shared.input_delay && !inputs_started) shared.netplay->local(index, frame, {});
                 inputs_started = true;
                 shared.netplay->local(index, frame + shared.input_delay, in);
@@ -2453,9 +2287,9 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             // (one board: no guesses around a switch between side runs and whole, Game::may_guess; rollback: the frames
             // it may run again keep theirs)
             tools::net_frame::Read read;
-            read.guess = shared.rollback && frame >= shared.rollback_from && shared.rollback_end.may_guess(frame) && (!one_board || one_board->may_guess(frame));
+            read.guess = shared.rollback && frame >= shared.rollback_from && (!one_board || one_board->may_guess(frame));
             read.ahead = shared.rollback_frames, read.quiet_ahead = tools::rollback::quiet_ahead(shared.rollback_depth);
-            read.keep = shared.rollback ? shared.rollback_depth + 2 : 2;
+            read.keep = shared.rollback ? shared.rollback_depth + 2 : 0;
             if (shared.net_rec.open()) read.keep = std::max<uint64_t>(read.keep, 16); // (the recording reads them a little later)
             if (index == shown) shared.input_wait_frame = frame + 1, shared.input_wait_from = waited.time_since_epoch().count();
             const auto got = tools::net_frame::read_inputs(*shared.inputs, index, frame, read);
@@ -2472,62 +2306,8 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
             const Screen::InputBytes now = out.input();
             bus.inputs.bank0 = now.bank0;
             bus.inputs.bank1 = now.bank1;
-            bus.inputs.controls = local_controls(now);
-            bus.inputs.controls2 = c.mikhail_enabled ? now.controls2 : uint8_t{0xFF};
-            // Reproduce an arcade button in a single-board --frames run too.
-            static const std::vector<TestPress> test_presses = parse_test_presses(std::getenv("SPIKEOUT_TEST_PRESS"));
-            if (shared.max_frames && !test_presses.empty()) {
-                const uint64_t solo_frame = timing.frames();
-                bus.inputs.bank0 = bus.inputs.controls = bus.inputs.controls2 = 0xFF;
-                for (const TestPress& p : test_presses)
-                    if (solo_frame >= p.frame && solo_frame < p.frame + p.frames)
-                        (p.sword ? bus.inputs.controls2 : p.bank0 ? bus.inputs.bank0 : bus.inputs.controls) &=
-                            static_cast<uint8_t>(~(1u << p.bit));
-            }
-            if (c.mikhail_enabled && shared.mikhail_account)
-                bus.inputs.controls2 &= static_cast<uint8_t>(~m3::games::kMikhailAccountControl);
-        }
-        if (index == 0 && !networked && !linked) {
-            const auto mode = bus.read8(0x10400A);
-            const auto frame = timing.frames();
-            const bool start = !(bus.inputs.bank0 & 0x10);
-            if (mode == 3 && !start) shared.solo_in_play = false;
-            else if (mode == 7 || start) {
-                shared.solo_in_play = true;
-                *shared.automatic_idle = false;
-            }
-            if (solo_training.open()) {
-                solo_inputs[0] = {bus.inputs.bank0, bus.inputs.bank1, bus.inputs.controls, bus.inputs.controls2};
-                if (frame % tools::net_record::kHashEvery == 0)
-                    solo_training_hashes.put(frame, 0, tools::self_spoken::net_hash(bus.ram()));
-                solo_training.frame(solo_inputs, &solo_training_hashes);
-                solo_played |= mode == 7;
-                if (!shared.training->enabled() || (!solo_played && frame >= solo_replay.end + 1800)) {
-                    solo_training.close();
-                    std::error_code error;
-                    std::filesystem::remove(solo_replay.inputs, error);
-                    solo_replay = {};
-                } else if (solo_played && mode == 3) {
-                    solo_replay.end = frame;
-                    if (solo_training.finish()) shared.training->enqueue(std::move(solo_replay));
-                    solo_replay = {};
-                }
-            } else if (shared.training->enabled() && mode == 3 && start && !solo_start_held) {
-                c.request_snapshot([&, frame](uint32_t) {
-                    const auto id = tools::support_report::new_id();
-                    if (id.empty()) return;
-                    const auto key = "solo-" + id;
-                    auto path = shared.training->solo_inputs(key);
-                    if (!solo_training.start(path, 1, frame + 1)) return;
-                    solo_training_hashes.clear();
-                    m3::State state(tools::kBoardStateBytes);
-                    tools::board_state(state, c, timing, sound_state);
-                    solo_replay = {key, std::move(path), tools::state_file_bytes(frame, state.data()), frame, {}, c.mikhail_enabled};
-                    solo_played = false;
-                    std::printf("training replay: solo recording from frame %llu\n", static_cast<unsigned long long>(frame + 1));
-                });
-            }
-            solo_start_held = start;
+            bus.inputs.controls = diy_controls(now);
+            bus.inputs.controls2 = extra_controls(now);
         }
         if (index == 0 && !networked && shared.save_request.exchange(false))
             c.request_snapshot([&](uint32_t) {
@@ -2656,11 +2436,6 @@ void run_game(const m3::RomSet& roms, std::size_t index, m3::LinkRing* ring, too
         }
         break;
     }
-    if (solo_training.open()) {
-        solo_training.close();
-        std::error_code error;
-        std::filesystem::remove(solo_replay.inputs, error);
-    }
     if (failed) {
         std::printf("spikeout: board %zu failed at frame %llu: %s: the game stops\n", index,
                     static_cast<unsigned long long>(timing.frames()), why.c_str());
@@ -2710,7 +2485,7 @@ void set_up_one_board(Shared& shared) {
     u.spectating = shared.spectating;
     u.rollback = shared.rollback.get();
     u.guess_ahead = shared.rollback_frames;
-    u.rollback_from = &shared.rollback_from, u.rollback_end = &shared.rollback_end;
+    u.rollback_from = &shared.rollback_from;
     u.inputs = shared.inputs;
     shared.one_board_frame = tools::net_frame::set_up_one_board(*shared.one_board_game, u);
     std::printf("spikeout: one board here from frame %llu: the other cabinet held whole until the game is calm, then made from "
@@ -2921,108 +2696,6 @@ public:
         glossy_bar(frame, share);
         line(doing, 0.56f + bh / static_cast<float>(h) + 0.03f, small, kText);
         SDL_RenderPresent(r_);
-    }
-
-    void sync_progress(std::size_t done, std::size_t total, const std::string& detail) {
-        SDL_ShowWindow(window_);
-        const int percent = total ? static_cast<int>(100 * done / total) : 0;
-#ifdef SPIKEOUT_GPU
-        if (presenter_) {
-            if (menu_) menu_->set_loading("SYNCING FRIENDLY FIRE HISTORY", percent, detail);
-            else SDL_SetWindowTitle(window_, detail.c_str());
-            present();
-            return;
-        }
-#endif
-        if (!r_ && !open()) return;
-        clear();
-        int w = 0, h = 0;
-        SDL_GetRenderOutputSize(r_, &w, &h);
-        line("SYNCING FRIENDLY FIRE HISTORY", 0.36f, 2, kTitle);
-        line(detail, 0.49f, 1, kText);
-        const float width = static_cast<float>(w), height = static_cast<float>(h);
-        glossy_bar({width * 0.2f, height * 0.58f, width * 0.6f, 13.0f}, static_cast<float>(percent) / 100.0f);
-        SDL_RenderPresent(r_);
-    }
-
-    // Runs before the ROM screen and before any cabinet starts. The upload
-    // worker never reaches the game or render thread.
-    bool sync_damage(tools::VoiceAccount& account, const std::filesystem::path& folder) {
-        using namespace std::chrono_literals;
-        if (!tools::DamageJournal::has_records(folder)) return true;
-        auto quit_requested = [] {
-            for (SDL_Event e; SDL_PollEvent(&e);)
-                if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
-            return false;
-        };
-        auto identity = account.sign_in();
-        while (!identity.ready) {
-            if (quit_requested()) return false;
-            SDL_Delay(10);
-            identity = account.sign_in();
-        }
-        auto jobs = tools::DamageJournal::pending(folder, identity.name);
-        if (jobs.empty()) return true;
-        std::size_t completed = 0;
-        for (;;) {
-            auto until = std::chrono::steady_clock::now() + 12s;
-            while (identity.token.empty() && account.busy && std::chrono::steady_clock::now() < until) {
-                if (quit_requested()) return false;
-                sync_progress(completed, jobs.size(), "Restoring your Player Account...");
-                SDL_Delay(25);
-                identity = account.sign_in();
-            }
-            std::string problem;
-            if (identity.token.empty()) problem = "Couldn't restore your Player Account. Unsynced matches are still on this device.";
-            else {
-                std::atomic<std::size_t> done{completed};
-                std::atomic<bool> finished{false};
-                bool quit = false;
-                std::jthread worker([&](std::stop_token stop) {
-                    try {
-                        for (std::size_t i = completed; i < jobs.size() && !stop.stop_requested(); ++i) {
-                            if (account.access_token() != identity.token) {
-                                problem = "Your Player Account session changed.";
-                                break;
-                            }
-                            problem = tools::DamageJournal::sync(jobs[i], identity.token);
-                            if (!problem.empty()) break;
-                            done = i + 1;
-                        }
-                    } catch (const std::exception& e) {
-                        problem = e.what();
-                    }
-                    finished = true;
-                });
-                do {
-                    if (quit_requested()) {
-                        quit = true;
-                        worker.request_stop();
-                    }
-                    const auto n = done.load();
-                    sync_progress(n, jobs.size(), "Synced " + std::to_string(n) + " / " + std::to_string(jobs.size()) + " matches");
-                    if (!finished) SDL_Delay(16);
-                } while (!finished);
-                worker.join();
-                if (quit) return false;
-                completed = done;
-                if (completed == jobs.size()) break;
-            }
-            sync_progress(completed, jobs.size(), "Sync incomplete. Unsynced matches are kept locally.");
-            const SDL_MessageBoxButtonData buttons[] = {
-                {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Retry"},
-                {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Skip for now"},
-            };
-            const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window_, "Couldn't sync friendly fire history",
-                                         problem.c_str(), static_cast<int>(std::size(buttons)), buttons, nullptr};
-            int chosen = 0;
-            if (!SDL_ShowMessageBox(&box, &chosen) || chosen != 1) break;
-            account.retry_restore();
-            identity = account.sign_in();
-        }
-        done();
-        SDL_SetWindowTitle(window_, "Spikeout: Final Edition");
-        return true;
     }
 
 private:
@@ -3238,11 +2911,14 @@ private:
 int grid_columns(std::size_t boards) { return boards == 1 ? 1 : 2; }
 int grid_rows(std::size_t boards) { return boards <= 2 ? 1 : 2; }
 
+std::string on_off(bool on) { return on ? "On" : "Off"; }
 // (the question and the setting's words: tools/problem_report.hpp, part 2)
 constexpr const char* kSendReportsText =
-    "Automatically sends Network Play communication-error reports to DIY Game Lab when enabled. "
-    "Reports contain diagnostics and the available encrypted recording range. If replay data cannot be attached, "
-    "only diagnostics are sent. A received report does not mean the whole game was recorded.";
+    "Any problem the game notices (a crash, the game or its start standing still, network games out of step) is sent to the "
+    "project with what's needed to find its cause (the logs, the stacks, a network game's recording), locked so only the "
+    "project can open them; and after each network game, its numbers (speed, delay, rollbacks, how long datagrams take, how busy this PC is) "
+    "and buttons; and a controller's layout if you set it up yourself. The numbers carry no names or internet addresses. "
+    "It helps find and fix problems we can't see here.";
 
 // The boards' EEPROM and backup RAM, kept between runs as a cabinet keeps
 // them: nvram/board<N>.eeprom (64 words, high byte first) and
@@ -3280,101 +2956,17 @@ void save_nvram(const std::string& folder, const Shared& shared, std::size_t boa
     }
 }
 
-struct RoomVoice {
-    tools::VoiceChat voice;
-    bool voice_started = false;
-    ~RoomVoice() { stop_voice(); }
-
-    std::string voice_status() const {
-        std::lock_guard guard(voice_lock);
-        return voice_error;
-    }
-    void pause_voice() {
-        voice_worker.request_stop();
-        voice_started = false;
-    }
-    void stop_voice() {
-        pause_voice();
-        if (voice_worker.joinable()) voice_worker.join();
-    }
-    void start_voice(net::Session& session, bool host, tools::VoiceAccount& account,
-                     const std::string& game_session, const std::string& secret,
-                     const std::string& game_code, uint8_t seat) {
-        if (voice_started || !voice_worker_done.load()) return;
-        if (voice_worker.joinable()) voice_worker.join();
-        set_voice_status({});
-        voice_started = true;
-        voice_worker_done = false;
-        voice_worker = std::jthread([this, &session, host, &account, game_session, secret, game_code, seat](std::stop_token stop) {
-            run_voice(session, host, account, game_session, secret, game_code, seat, stop);
-            voice_worker_done = true;
-        });
-    }
-
-private:
-    mutable std::mutex voice_lock;
-    std::string voice_error;
-    std::atomic<bool> voice_worker_done{true};
-    std::jthread voice_worker;
-
-    void set_voice_status(std::string error) {
-        std::lock_guard guard(voice_lock);
-        voice_error = std::move(error);
-    }
-    void run_voice(net::Session& session, bool host, tools::VoiceAccount& account, const std::string& game_session,
-                   const std::string& secret, const std::string& game_code, uint8_t seat, std::stop_token stop) {
-        const std::string token = account.access_token();
-        const auto room = host ? net::voice_service::create_room(token, game_session, game_code, seat, secret)
-                               : net::voice_service::join_room(token, game_session, secret, seat);
-        if (!room.ok()) { set_voice_status(room.error); return; }
-        if (!stop.stop_requested()) {
-            if (host) session.set_voice_room_secret(room.secret);
-            account.set_room(room.room_id, room.room_grant);
-            std::string applied_credential;
-            while (!stop.stop_requested()) {
-                if (const auto ice = account.take_voice(room.room_id)) {
-                    if (!ice->ok() || !ice->voice_error.empty() || ice->turn_servers.empty()) {
-                        set_voice_status(!ice->voice_error.empty() ? ice->voice_error
-                                         : ice->error.empty() ? "Voice unavailable" : ice->error);
-                        session.clear_voice_relay();
-                        applied_credential.clear();
-                    } else if (ice->credential_id != applied_credential || !session.voice_relay_ready()) {
-                        if (session.configure_voice_relay(ice->turn_servers, ice->turn_username, ice->turn_password)) {
-                            applied_credential = ice->credential_id;
-                            set_voice_status({});
-                        } else set_voice_status("Voice relay unavailable");
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            account.clear_room(room.room_id);
-            session.clear_voice_relay();
-        }
-        if (!token.empty()) net::voice_service::leave_room(token, room.room_id);
-    }
-};
-
-struct DirectVoice {
-    explicit DirectVoice(uint64_t room_id) : id(room_id) {}
-    uint64_t id;
-    net::Session transport{{}, 0};
-    RoomVoice room;
-};
-
 // Network play from the menu: a game offered or joined, on this network
 // (LAN discovery) or through the internet lobby, its players as they come,
 // until it starts (then the window runs every board of it). Setting up
 // through the lobby takes a few seconds, so it goes on a thread of its own.
-struct NetGame : RoomVoice {
+struct NetGame {
     tools::InputTable table{net::kMaxSeats};
     std::unique_ptr<tools::NetPlay> play;
     net::LobbyClient lobby;
     std::thread worker;
-    std::atomic<bool> mikhail{false}, christmas{false};
     bool host = false, internet = false, running = false;
-    uint8_t initial_training_host = 0xff;
-    bool training_host_changed = false;
-    bool from_public_list = false;
+    unsigned room_rules = 0;
     bool spectator = false; // (watching it: Session::watch)
     std::size_t listed_taken = 1; // (the host, on the internet: the players the lobby last heard of)
     int listed_stage = 0, listed_area = 0, listed_difficulty = 0;  // (and the game's stage and area it last heard of)
@@ -3389,10 +2981,8 @@ struct NetGame : RoomVoice {
             std::printf("net: %s\n", s.c_str());
             set_status(s, true);
         });
-        session().set_diy_version(net::kVersion);
     }
     ~NetGame() {
-        stop_voice();
         if (worker.joinable()) worker.join();
         play.reset(); // (its thread first: it calls back into the table and the status)
     }
@@ -3413,7 +3003,6 @@ struct NetGame : RoomVoice {
         failed = true;
         set_status(why, true);
     }
-
 };
 
 // This computer's player's name for the others: the one set in the menu,
@@ -3464,16 +3053,9 @@ std::string direct_ring_rml(const net::DirectRoom::View& v, int lit) {
         const std::string cls = std::string("rs") + (!in ? " out" : "") + (s == v.my_seat ? " me" : "") + (s == lit && in ? " sel" : "");
         rml += "<div class=\"" + cls + "\" style=\"left: " + dp(kAt[s][0] - 22) + "; top: " + dp(kAt[s][1] - 22) + ";\">" +
                std::to_string(s + 1) + "P</div>";
-        std::string name = !in ? "-" : v.seat[s].present ? tools::clean_name(v.seat[s].name) : "(FREE)";
-        if (in && v.seat[s].present && !v.seat[s].display_name.empty()) {
-            name.clear();
-            for (const char c : v.seat[s].display_name) {
-                if (c == '&') name += "&amp;";
-                else if (c == '<') name += "&lt;";
-                else if (c == '>') name += "&gt;";
-                else name += c;
-            }
-        }
+        std::string name = !in ? "-" : v.seat[s].present ? v.seat[s].name : "(FREE)";
+        for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (name.size() > 12) name.resize(12);
         rml += "<div class=\"rn" + std::string(in ? "" : " out") + "\" style=\"left: " + dp(kAt[s][0] - 45) + "; top: " +
                dp(s == 0 ? kAt[s][1] - 44 : kAt[s][1] + 24) + ";\">" + name + "</div>";
     }
@@ -3509,11 +3091,15 @@ int music_volume(const tools::Settings& s) { return s.music_volume * s.volume / 
 
 } // namespace
 
+#ifdef SPIKEOUT_TEAMMATES
+int gamerun_main(int, char**);
+#endif
+
 int main(int argc, char** argv) {
 #ifdef SPIKEOUT_TEAMMATES
-    if (argc > 1 && std::string_view(argv[1]) == "--headless-teammate") {
-        const int unlocked=tools::diy_report_stream::unlock_command(argc-1,argv+1);
-        return unlocked>=0 ? unlocked : gamerun_main(argc-1,argv+1);
+    if (argc > 2 && std::string_view(argv[1]) == "--headless-teammate") {
+        argv[1] = argv[0];
+        return gamerun_main(argc - 1, argv + 1);
     }
 #endif
 #ifdef _WIN32
@@ -3529,10 +3115,6 @@ int main(int argc, char** argv) {
         if (!std_handle_set(STD_ERROR_HANDLE)) freopen_s(&f, "CONOUT$", "w", stderr);
     }
 #endif
-    if (argc == 2 && std::string_view(argv[1]) == "--protocol-info") {
-        std::printf("spikeout %s protocol %u\n", net::kVersion, unsigned(net::kProtocol));
-        return 0;
-    }
     // The in-game update (src/net/install.hpp): --version prints the version and quits (the update runs a download
     // that way before using it: it starts here, and is the version offered); a start after an update gets a note of
     // it (--updated-from, --update-failed with --update-why, --went-back-from). The rest of the command line is kept,
@@ -3552,23 +3134,18 @@ int main(int argc, char** argv) {
         else pass_on.push_back(a);
     }
     const char* dir = nullptr;
-    uint32_t instance_id = 0;
+    unsigned instance_id = 0;
     bool auto_instance = false;
-    bool cli_mikhail = false;
+    bool solo_christmas = true;
     std::string record_path, load_state;
     int scale = 0, cli_render_scale = 0, cli_sound = -1, cli_music = -1;
     bool real_netboard = true, old_link = false, fog_over_nothing = false;
-#ifdef SPIKEOUT_TEST_COURSE
-    bool test_course = true, cli_christmas_room = false;
-#endif
     bool net_save_key = false; // --net-save-key
     Shared::OneBoard net_one_board = Shared::OneBoard::automatic; // --net-every-board, --net-one-board (Auto: the default)
     uint64_t net_rollback = 0; // --net-rollback N (tools::rollback; every board here: no one board then)
     bool net_rollback_forced = false; // (--net-rollback given: not chosen by itself)
     int cli_net_delay = -1;           // --net-delay N: the input delay forced (tests; -1: Auto)
     uint64_t max_frames = 0;
-    int live_test_port = 0;
-    bool live_test_inputs = false;
     bool mute = false, cli_quads = false, cli_smooth = false, cli_smooth_log = false, midi_burst = false, dma_instant = false, use_gpu = true, cli_soft_3d = false, fifo = false,
          sleep_pacing = false, list_audio = false;
     std::size_t boards = 1;
@@ -3588,14 +3165,11 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-        } else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
-        else if (arg == "--mikhail") cli_mikhail = true;
+        } else if (arg == "--original-course") solo_christmas = false;
+        else if (arg == "--test-course") solo_christmas = true;
+        else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--netboard" && i + 1 < argc) real_netboard = std::string(argv[++i]) == "real";
         else if (arg == "--net-old-link") old_link = true;
-#ifdef SPIKEOUT_TEST_COURSE
-        else if (arg == "--test-course") test_course = cli_christmas_room = true;
-        else if (arg == "--original-course") test_course = cli_christmas_room = false;
-#endif
         else if (arg == "--net-save-key") net_save_key = true; // (F9 in network play: every cabinet in a file, for gamerun)
         else if (arg == "--net-one-board") net_one_board = Shared::OneBoard::always;
         else if (arg == "--net-every-board") net_one_board = Shared::OneBoard::never;
@@ -3615,13 +3189,6 @@ int main(int argc, char** argv) {
         else if (arg == "--smooth-log") cli_smooth = cli_smooth_log = true;
         else if (arg == "--midi-burst") midi_burst = true;
         else if (arg == "--dma-instant") dma_instant = true;
-        else if (arg == "--test-live-port" && i + 1 < argc) {
-            const std::string_view port = argv[++i];
-            const auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), live_test_port);
-            if (error != std::errc{} || end != port.data() + port.size() || live_test_port < 1 || live_test_port > 65535)
-                return 1;
-        }
-        else if (arg == "--test-live-inputs") live_test_inputs = true;
         else if (arg == "--mute") mute = true;
         else if (arg == "--no-gpu") use_gpu = false;
         else if (arg == "--soft-3d") cli_soft_3d = true;
@@ -3634,10 +3201,6 @@ int main(int argc, char** argv) {
         else if ((arg == "--updated-from" || arg == "--update-failed" || arg == "--update-why" || arg == "--went-back-from") && i + 1 < argc)
             ++i; // (read above)
         else if (!dir) dir = argv[i];
-    }
-    if (live_test_inputs && (!live_test_port || !max_frames)) {
-        std::fprintf(stderr, "spikeout: --test-live-inputs needs --test-live-port and --frames\n");
-        return 1;
     }
     if (list_audio) { // the sound outputs, with the channels each has (front and rear apart need 4)
         if (!SDL_Init(SDL_INIT_AUDIO)) return 1;
@@ -3668,22 +3231,25 @@ int main(int argc, char** argv) {
     // Player reports (tools/player_report.hpp): what the window prints kept in spikeout.log in the data folder (the run
     // before in spikeout-prev.log), a crash report there if it crashes. SPIKEOUT_LOG=0: no log file (tests running
     // several windows from one folder).
-    std::string data_folder = tools::data_folder();
+    const std::string base_data = tools::data_folder();
+    std::string report_folder = base_data;
     std::optional<tools::InstanceLock> instance_lock;
     if (instance_id || auto_instance) {
-        if (data_folder.empty()) {
+        if (base_data.empty()) {
             std::fprintf(stderr, "spikeout: cannot find the player data folder\n");
             return 1;
         }
-        for (uint32_t candidate = auto_instance ? 1 : instance_id; candidate <= kMaxBoards; ++candidate) {
-            const std::string candidate_folder = data_folder + "player-" + std::to_string(candidate) + "/";
-            const auto folder = utf8_path(candidate_folder);
+        const unsigned first = auto_instance ? 1 : instance_id;
+        const unsigned last = auto_instance ? static_cast<unsigned>(kMaxBoards) : instance_id;
+        for (unsigned candidate = first; candidate <= last; ++candidate) {
+            const auto directory = base_data + "player-" + std::to_string(candidate) + "/";
+            const auto folder = utf8_path(directory);
             std::error_code error;
             std::filesystem::create_directories(folder, error);
             if (!error) instance_lock.emplace(folder / "instance.lock", error);
             if (!error) {
                 instance_id = candidate;
-                data_folder = candidate_folder;
+                report_folder = directory;
                 break;
             }
             if (!auto_instance || error != std::errc::device_or_resource_busy) {
@@ -3696,7 +3262,6 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    const std::string& report_folder = data_folder;
     const char* log_env = std::getenv("SPIKEOUT_LOG");
     if (!(log_env && log_env[0] == '0')) tools::report::start_log(report_folder);
     tools::report::catch_crashes(report_folder, net::kVersion);
@@ -3704,7 +3269,7 @@ int main(int argc, char** argv) {
     const std::string last_crash = tools::report::last_crash(report_folder);
     // The in-game update: a new version that stopped twice before its first picture is gone back on here (the one
     // before started instead); leftovers of an update deleted.
-    const std::optional<net::install::Place> install_place = instance_id == 0 ? net::install::here() : std::nullopt;
+    const std::optional<net::install::Place> install_place = instance_id ? std::nullopt : net::install::here();
     if (install_place) {
         net::install::tidy(*install_place);
         if (net::install::on_start(*install_place, pass_on) == net::install::Start::quit) return 0;
@@ -3725,9 +3290,9 @@ int main(int argc, char** argv) {
     tools::report::watch_controllers(); // (each controller as SDL finds it: the log says what it is, and if SDL can read it)
     // (more layouts, then a generic one for any joystick still without: arcade sticks SDL didn't know, issue #11)
 #ifdef SPIKEOUT_GPU
-    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, data_folder);
+    tools::pads::load_layouts(ui::assets::controller_db.data, ui::assets::controller_db.size, report_folder);
 #else
-    tools::pads::load_layouts(nullptr, 0, data_folder);
+    tools::pads::load_layouts(nullptr, 0, report_folder);
 #endif
     tools::pads::make_generic_layouts();
     std::printf("spikeout: version %s\n%s%s", net::kVersion, tools::report::system_lines().c_str(),
@@ -3795,15 +3360,10 @@ int main(int argc, char** argv) {
     }
 
     // The settings, and the command line over them.
-    const auto settings_path = utf8_path(data_folder + "settings.ini");
+    const std::string settings_path = report_folder + "settings.ini";
     tools::Settings settings = tools::load_settings(settings_path);
-    if (!net::valid_display_name(settings.player_display_name)) settings.player_display_name.clear();
-    const auto live_settings_file = utf8_path(data_folder + "youtube-live.ini");
-    auto live_settings = tools::LiveSettings::read(live_settings_file);
-    const auto live_art_directory = utf8_path(data_folder + "live-art");
-    tools::create_live_art_folders(live_art_directory);
-    const std::string live_test_destination = live_test_port
-        ? "rtmp://127.0.0.1:" + std::to_string(live_test_port) + "/live/spikeout" : std::string{};
+    if (instance_id && settings.rom_path.empty())
+        settings.rom_path = tools::load_settings(base_data + "settings.ini").rom_path;
     // Whether a newer version is out (GitHub's release list, on its own thread; the menu says so). Not for builds that
     // aren't releases ("-dev"); SPIKEOUT_UPDATE_AS=VERSION: as if this were that version (tests).
     std::string version = net::kVersion;
@@ -3816,12 +3376,6 @@ int main(int argc, char** argv) {
     // never offered (tests).
     net::install::Download update_download;
     enum class UpdateExit { none, restart, go_back } update_exit = UpdateExit::none;
-    bool prepare_again = false;
-#ifdef SPIKEOUT_JIT
-    const bool can_prepare_again = install_place.has_value();
-#else
-    const bool can_prepare_again = false;
-#endif
     const bool update_install_off = [] {
         const char* e = std::getenv("SPIKEOUT_UPDATE_INSTALL");
         return e && e[0] == '0';
@@ -3842,7 +3396,7 @@ int main(int argc, char** argv) {
 #endif
         std::printf("spikeout: detailed logging on\n");
     }
-    if (instance_id == 0 && settings.check_updates && !net::dev_build(version)) update_check.start(version);
+    if (!instance_id && settings.check_updates && !net::dev_build(version)) update_check.start(version);
     if (cli_render_scale) settings.render_scale = cli_render_scale;
     if (cli_quads) settings.quads = true;
     if (cli_smooth) settings.smooth_motion = true;
@@ -3850,12 +3404,7 @@ int main(int argc, char** argv) {
     if (cli_sound >= 0) settings.sound_volume = cli_sound;
     if (cli_music >= 0) settings.music_volume = cli_music;
     const bool test_run = max_frames != 0; // (writes no settings)
-    const bool report_test = net::report::available() && std::getenv("SPIKEOUT_TEST_REPORTS") != nullptr; // (tests: reports sent in a --frames run too)
-    const bool training_test = [] {
-        const char* url = std::getenv("SPIKEOUT_TEST_SUPPORT_URL");
-        return url && std::string_view(url).starts_with("http://127.0.0.1:") &&
-            std::string_view(url).find_first_not_of("0123456789", 17) == std::string_view::npos;
-    }();
+    const bool report_test = std::getenv("SPIKEOUT_TEST_REPORTS") != nullptr; // (tests: reports sent in a --frames run too)
 
     start_step("making the window");
     if (test_start_hang > 0) std::this_thread::sleep_for(std::chrono::seconds(test_start_hang));
@@ -3863,8 +3412,8 @@ int main(int argc, char** argv) {
     // (the size and place it was last left at, if any (a player's wish: not set again every start); test runs: the
     // usual size, so their pictures don't depend on a settings file)
     const bool remembered = !test_run && settings.window_w >= 160 && settings.window_h >= 120;
-    const std::string window_title = instance_id == 0 ? "Spikeout: Final Edition"
-        : "Spikeout: Final Edition - Player " + std::to_string(instance_id);
+    const std::string window_title = instance_id
+        ? "Spikeout: Final Edition - Player " + std::to_string(instance_id) : "Spikeout: Final Edition";
     SDL_Window* window = SDL_CreateWindow(window_title.c_str(), remembered ? settings.window_w : width * scale,
                                           remembered ? settings.window_h : height * scale,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN |
@@ -3906,7 +3455,6 @@ int main(int argc, char** argv) {
     auto presenter = std::make_unique<gpu::Presenter>();
     bool on_gpu = false;
     ui::Menu menu;
-    menu.set_language(settings.menu_language);
     bool menu_ready = false;
     if (use_gpu) {
         SDL_ShowWindow(window); // (shown before it's claimed, as it always was)
@@ -3922,7 +3470,8 @@ int main(int argc, char** argv) {
             // The menu, over the picture (and the start's screens).
             menu_ready = menu.init(gpu_device->get(), window);
             if (menu_ready) {
-                menu.set_footer_version(net::kVersion);
+                menu.set_traditional_chinese(settings.traditional_chinese);
+                menu.set_footer(std::string("Spikeout: Final Edition recomp ") + net::kVersion);
                 presenter->overlay = [&](SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* swapchain, uint32_t w, uint32_t h) {
                     menu.render(cmd, swapchain, w, h);
                 };
@@ -3955,8 +3504,6 @@ int main(int argc, char** argv) {
     (void)use_gpu;
     auto close_gpu = [] {};
 #endif
-    tools::VoiceAccount voice_account(utf8_path(data_folder + "voice-account.ini"), net::kVersion);
-    const auto damage_folder = utf8_path(data_folder + "friendly-fire");
     SDL_Renderer* start_renderer = nullptr; // (without the GPU: the start's 2D renderer, if it made one, the game's)
 
     // The ROM set: the command line's, else the one chosen before (settings.ini), else chosen here (the release
@@ -3971,20 +3518,6 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
         if (on_gpu) screen.use_gpu(presenter.get(), menu_ready ? &menu : nullptr);
 #endif
-        if (!test_run) {
-            watchdog.arm(false);
-            const bool proceed = screen.sync_damage(voice_account, damage_folder);
-            watchdog.arm(true);
-            start_step("checked pending friendly fire history");
-            if (!proceed) {
-                start_went_well();
-                screen.close();
-                close_gpu();
-                SDL_DestroyWindow(window);
-                SDL_Quit();
-                return 0;
-            }
-        }
         if (test_bars >= 0) // (tests: the preparing screen's bar, 2 s)
             for (auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2); std::chrono::steady_clock::now() < until;) {
                 for (SDL_Event e; SDL_PollEvent(&e);) {
@@ -4058,9 +3591,8 @@ int main(int argc, char** argv) {
         jit::Options jo;
         jo.cancel = &cancel;
         jo.prune = true;
-        if (instance_id) jo.cache_dir = utf8_path(data_folder + "jit-cache");
-        else if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
-        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(data_folder + "jit-cache");
+        if (!settings.jit_cache.empty()) jo.cache_dir = utf8_path(settings.jit_cache);
+        else if (const char* e = std::getenv("SPIKEOUT_JIT_CACHE"); !e || !*e) jo.cache_dir = utf8_path(report_folder + "jit-cache");
         start_step("translating the game from the ROM set (the JIT)");
         watchdog.set_step("translating the game from the ROM set (the JIT)", 2 * kStartSeconds); // (a part can take a while on a slow PC)
         jo.progress = [&](const jit::Progress& p) {
@@ -4139,15 +3671,8 @@ int main(int argc, char** argv) {
     }
 
     Shared shared;
-    shared.allow_automatic_support = settings.send_reports >= 1;
-    const auto automatic_idle = [idle = shared.automatic_idle] { return idle->load(); };
-    shared.training = std::make_unique<tools::training::Queue>(
-        tools::report::detail::utf8(data_folder + "training-replays/"),
-        tools::lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY), settings.train_bots != 0 && (!test_run || training_test),
-        [&voice_account] { return voice_account.access_token(); },
-        settings.single_train_bots != 0 && (!test_run || training_test), automatic_idle, true);
-    shared.network_copies = std::make_unique<tools::training::NetworkCopies>(
-        tools::report::detail::utf8(data_folder + "training-replays/network-copies"), automatic_idle, true);
+    shared.christmas_decorations = settings.christmas_decorations;
+    shared.solo_christmas = solo_christmas;
     if (!last_crash.empty()) shared.say("THE LAST RUN CRASHED: ESC > GAME > REPORT A PROBLEM", 12);
     // (the problem saver and the watchdog, from the start on: their counts from here; none once `shared` is gone)
     report_shared = &shared;
@@ -4194,20 +3719,14 @@ int main(int argc, char** argv) {
     shared.load_path = shared.last_state = load_state;
     shared.real_netboard = real_netboard;
     shared.old_link = old_link;
-#ifdef SPIKEOUT_TEST_COURSE
-    shared.test_course = test_course;
-#endif
     shared.net_save_key = net_save_key;
     shared.one_board = net_one_board;
     shared.rollback_frames = shared.rollback_wanted = net_rollback;
     shared.fog_over_nothing = fog_over_nothing;
     shared.quads = settings.quads;
-    shared.christmas_decorations = settings.christmas_decorations;
     shared.midi_burst = midi_burst;
     shared.dma_instant = dma_instant;
     shared.sleep_pacing = sleep_pacing;
-    std::optional<std::string> voice_output_name;
-    SDL_AudioDeviceID voice_output = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     std::unique_ptr<Sound> sound;
     auto speaker_setup = [&] { return SpeakerSetup{settings.speakers, settings.front_output, settings.rear_output}; };
     start_step("setting up the sound");
@@ -4283,7 +3802,6 @@ int main(int argc, char** argv) {
     };
     set_up_3d();
     Shared::GpuFrame gpu_frame; // the frame the window shows
-    ui::HudTeammateBars shown_teammate_bars{};
     // Smooth motion: the frame before it (its scene and number), when the
     // newest came, the display clock (in frames), the last picture's time,
     // and the scene between the two.
@@ -4477,11 +3995,7 @@ int main(int argc, char** argv) {
         shared.auto_board = std::make_unique<tools::net_frame::AutoBoard>(); // (Auto: measured anew, this start)
         shared.one_board_parts = {}, shared.one_board_wanted = false, shared.one_board_back = false, shared.one_board_frame = ~0ull;
         shared.backup_bases.clear(); // (every machine sent its whole first again)
-        bool can_hand_over_boards = shared.one_board != Shared::OneBoard::never;
-#ifdef SPIKEOUT_TEST_COURSE
-        can_hand_over_boards = can_hand_over_boards && !shared.test_course;
-#endif
-        if (shared.netplay && !shared.room_mikhail && can_hand_over_boards && boards >= 2) { // (a spectator's too: by its power)
+        if (shared.netplay && shared.one_board != Shared::OneBoard::never && boards >= 2) { // (a spectator's too: by its power)
             shared.one_board_game = std::make_unique<tools::one_board::Game>();
             shared.one_board_game->set_turns(turns.get()); // (a shadow's hand-back waited for at the meetings)
             shared.one_board_wanted = shared.one_board == Shared::OneBoard::always;
@@ -4506,30 +4020,18 @@ int main(int argc, char** argv) {
                 }
             });
     };
-    std::function<void()> drain_damage_on_stop;
     auto stop_games = [&] {
         shared.quit = true;
         if (shared.inputs) shared.inputs->close(); // (a board waiting for another player's inputs)
         if (shared.direct) shared.direct->stop(); // (direct connect: a board waiting for the others' link data)
         for (tools::GameThread& g : games) g.join();
         games.clear();
-        shared.live.reset_pictures();
-        shared.live.clear_room_voice();
-        if (drain_damage_on_stop) drain_damage_on_stop();
     };
-    // Select and prepare the save directory before starting boards that may write to it.
-    const auto set_saves_dir = [&](bool christmas) {
-        shared.saves_dir = data_folder + (christmas ? "test-course-saves/" : "saves/");
-        if (!SDL_CreateDirectory(shared.saves_dir.c_str()))
-            std::fprintf(stderr, "spikeout: can't create save directory %s: %s\n",
-                         shared.saves_dir.c_str(), SDL_GetError());
-    };
-#ifdef SPIKEOUT_TEST_COURSE
-    set_saves_dir(shared.test_course);
-#else
-    set_saves_dir(false);
-#endif
+    // The boards' EEPROM and backup RAM from the last run (not for test runs).
+    const std::string& data_folder = report_folder;
+    shared.saves_dir = data_folder + (shared.solo_christmas ? "test-course-saves/" : "saves/");
     shared.shots_dir = data_folder + "screenshots/"; // (issue #12)
+    SDL_CreateDirectory(shared.saves_dir.c_str());
     SDL_CreateDirectory(shared.shots_dir.c_str());
     // F10's last save: the newest spikeout-<frame>.state saved before (issue 27: after a restart it said none yet, the
     // files still there), unless --load-state named one; not the undo file nor a network game's (F10 doesn't load
@@ -4551,17 +4053,15 @@ int main(int argc, char** argv) {
     }
     if (!test_run) load_nvram(data_folder, shared, boards);
     tools::ControllerPairing pairing;
-    bool pad_waiting_for_neutral = false;
-    const auto pairing_pending = [&] { return instance_id != 0 && !pairing.active(); };
-    std::filesystem::path controller_lock_file;
-    const std::string pairing_title = "Press any button on your controller";
-    std::string pairing_detail;
+    const auto controller_lock_file = utf8_path(base_data) / "controller-claims.lock";
+    const auto pairing_title = [&](const char* status) {
+        const std::string title = window_title + " - " + status;
+        SDL_SetWindowTitle(window, title.c_str());
+    };
     if (instance_id) {
-        const std::string user_folder = tools::user_data_folder();
-        if (!user_folder.empty()) controller_lock_file = utf8_path(user_folder) / "controller-claims.lock";
         SDL_FlushEvents(SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP);
         SDL_FlushEvents(SDL_EVENT_JOYSTICK_BUTTON_DOWN, SDL_EVENT_JOYSTICK_BUTTON_UP);
-        shared.paused = true;
+        pairing_title("Press any button on your controller");
     }
     start_games();
 
@@ -4588,29 +4088,9 @@ int main(int argc, char** argv) {
         SDL_free(ids);
     }
     std::array<SDL_JoystickID, 2> selected_pad_ids{};
-    tools::ControllerMappingRevisions controller_mappings;
-    const auto player_pads = [&] {
+    auto player_pads = [&] {
         if (instance_id) return std::array<SDL_Gamepad*, 2>{pairing.active(), nullptr};
         return tools::assign_player_pads(gamepads, settings.pads, selected_pad_ids);
-    };
-    auto gameplay_pads = [&] {
-        const auto pads = player_pads();
-        if (pad_waiting_for_neutral) {
-            for (std::size_t i = 0; i < pads.size(); ++i) {
-                const auto held = pad_actions(pads[i], tools::gameplay_buttons_with_diy(settings, i));
-                if (std::find(held.begin(), held.end(), true) != held.end()) return std::array<SDL_Gamepad*, 2>{};
-            }
-            pad_waiting_for_neutral = false;
-        }
-        return pads;
-    };
-    const auto pad_shortcut_available = [&](SDL_JoystickID id, int code) {
-        const auto pads = player_pads();
-        if (tools::pad_shortcut_available(settings, pads, id, code)) return true;
-        const auto player = tools::pad_player(pads, id);
-        if (!code || player >= pads.size()) return false;
-        const auto buttons = tools::gameplay_buttons_with_diy(settings, player);
-        return std::ranges::find(buttons, code) == buttons.end();
     };
     // The hotkeys (tools::Hotkey, Controls): whether an event is hotkey `h` pressed, its key or its pad button on any
     // player's pad; and its name for messages (its key's, else its pad button's; empty: none)
@@ -4621,7 +4101,9 @@ int main(int argc, char** argv) {
         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || settings.hotkey_pads[i] <= 0 ||
             tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button)) != settings.hotkey_pads[i])
             return false;
-        return pad_shortcut_available(e.gbutton.which, settings.hotkey_pads[i]);
+        for (SDL_Gamepad* pad : player_pads())
+            if (pad && SDL_GetGamepadID(pad) == e.gbutton.which) return true;
+        return false;
     };
     auto hotkey_name = [&](tools::Hotkey h) {
         const auto i = static_cast<std::size_t>(h);
@@ -4649,6 +4131,10 @@ int main(int argc, char** argv) {
             std::copy_n(frame.begin() + y * kWidth, kWidth, shown.begin() + (y0 + y) * width + x0);
     };
     std::array<uint64_t, kMaxBoards> shown_number{};
+#ifdef SPIKEOUT_GPU
+    ui::HudTeammateNames teammate_names{};
+    ui::HudTeammateBars shown_bars{}, shown_wide_bars{};
+#endif
     std::size_t focus = 0; // the board the first player's keys drive
     bool running = true;
     std::size_t reported = 0;
@@ -4681,10 +4167,6 @@ int main(int argc, char** argv) {
     // A restart: the boards from power on, the settings kept.
     // (`while_off`: done with the boards switched off, before they start again.)
     auto reset_game = [&](const std::function<void()>& while_off = {}) {
-        shared.live.reset_pictures();
-        shared.live_single_ready = false;
-        shared.live_ready_boards = 0;
-        shared.live_direct_views = 0;
         stop_games();
         if (sound) { // (the sound and music boards as at power-on: Sound::power_on; a state loaded sets them after)
             const auto music = sound->music_now();
@@ -4698,15 +4180,16 @@ int main(int argc, char** argv) {
             for (Screen& s : shared.screens) {
                 s.stopped.clear();
                 s.frame_number = 0;
+                s.teammate_bars = {}, s.wide_teammate_bars = {};
             }
             shared.gpu_frame.number = 0;
         }
         shown_number = {};
 #ifdef SPIKEOUT_GPU
+        shown_bars = {}, shown_wide_bars = {};
+#endif
+#ifdef SPIKEOUT_GPU
         gpu_frame.number = 0;
-        gpu_frame.teammate_bars = {};
-        gpu_frame.wide_teammate_bars = {};
-        shown_teammate_bars = {};
         drawn_number = 0;
 #endif
         reported = 0;
@@ -4717,12 +4200,7 @@ int main(int argc, char** argv) {
     const std::size_t own_boards = boards; // (--boards: what runs when not in a network game)
     m3::CommBoardOptions link; // (as run_game makes the boards')
     if (shared.old_link) link.use_old_link();
-    const m3::CommBoardOptions* room_link = shared.real_netboard ? &link : nullptr;
-    uint64_t build = tools::build_id(roms, tools::game_functions().size(), room_link);
-#ifdef SPIKEOUT_TEST_COURSE
-    uint64_t christmas_build = tools::build_id(roms, tools::game_functions().size(), room_link,
-                                               m3::games::TestCourse::network_tag());
-#endif
+    uint64_t build = tools::build_id(roms, tools::game_functions().size(), shared.real_netboard ? &link : nullptr);
     // Tests (the owner, 2026-11-14: start near a report's moment, not half an hour of play before it):
     // SPIKEOUT_TEST_NET_STATE=FILE, a linked state (gamerun --save-state's) this window's network game starts from when
     // it hosts, as gamerun --net-host --load-state; in the build id the same way (tools/net_record.hpp), so gamerun
@@ -4733,144 +4211,20 @@ int main(int argc, char** argv) {
     if (test_net_state && *test_net_state) {
         test_state_file = tools::read_file(test_net_state);
         build = tools::net_record::build_with_state(build, test_state_file);
-#ifdef SPIKEOUT_TEST_COURSE
-        christmas_build = tools::net_record::build_with_state(christmas_build, test_state_file);
-#endif
         std::printf("spikeout: SPIKEOUT_TEST_NET_STATE: a hosted game starts from %s (%zu KB)\n", test_net_state,
                     test_state_file.size() / 1024);
     }
-    tools::DamageJournal damage_journal(damage_folder, automatic_idle, [&voice_account] {
-        const auto account = voice_account.sign_in();
-        return std::pair{account.name, account.token};
-    });
-    tools::PlayerSocial player_social(voice_account, automatic_idle);
-    struct WaitingDamageIdentity {
-        tools::FriendlyFireHit hit;
-        std::chrono::steady_clock::time_point deadline;
-    };
-    std::map<std::pair<uint64_t, int>, tools::FriendlyFireTotals> damage_received;
-    std::vector<WaitingDamageIdentity> damage_pending_identity;
-    tools::FriendlyFireTotals damage_inflicted;
-    uint64_t damage_room = 0, damage_generation = 0;
-    std::string damage_token, damage_account, damage_record;
-    uint64_t timed_damage_room = 0, damage_started_at = 0;
-    std::chrono::steady_clock::time_point damage_clock{};
-    std::vector<std::string> timed_damage_records;
-    const auto wall_ms = [] {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-    };
-    const auto finish_damage_match = [&] {
-        if (!timed_damage_room) { damage_journal.publish_match(); return; }
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - damage_clock).count();
-        const auto ended = damage_started_at ? damage_started_at + elapsed : wall_ms();
-        for (const auto& record : timed_damage_records)
-            damage_journal.append_match(record, timed_damage_room, {damage_started_at, ended}, true);
-        damage_journal.publish_match();
-        timed_damage_room = 0;
-        timed_damage_records.clear();
-    };
     std::unique_ptr<NetGame> netgame;
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_LOBBY)
+    net::diy_player_account::Client player_account(net::kVersion);
+    tools::PlayerSocial player_social(player_account);
+#endif
+#ifdef SPIKEOUT_TEAMMATES
     tools::BotProcesses bots;
     const auto bot_program = net::install::here();
-    const char* test_teammates = std::getenv("SPIKEOUT_TEST_TEAMMATES");
-    const bool test_late_bot = test_teammates && std::string_view(test_teammates) == "late";
 #endif
-    const auto damage_base_row = [&](const tools::FriendlyFireHit& hit) {
-        auto row = net::Json::object();
-        row.set("account", damage_account);
-        row.set("room", tools::damage_room_hex(hit.room));
-        row.set("frame", static_cast<double>(hit.frame));
-        row.set("index", hit.index);
-        return row;
-    };
-    auto flush_damage = [&](std::chrono::steady_clock::time_point now) {
-        std::vector<tools::FriendlyFireHit> confirmed;
-        {
-            std::lock_guard guard(shared.friendly_fire_lock);
-            confirmed.swap(shared.friendly_fire_hits);
-        }
-        const auto has_tickets = [](const auto& hit) {
-            return !hit.from.ticket.empty() && !hit.to.ticket.empty();
-        };
-        std::optional<std::array<net::Session::DamagePlayer, net::kMaxSeats>> occupants;
-        if (damage_room && netgame && netgame->session().session_id() == damage_room &&
-            (!confirmed.empty() || !damage_pending_identity.empty()))
-            occupants = netgame->session().damage_players();
-        for (auto& hit : confirmed) {
-            if (damage_account.empty() || hit.room != damage_room || hit.account_generation != damage_generation) continue;
-            const int other_seat = hit.dealt ? hit.victim : hit.attacker;
-            const auto& other = hit.dealt ? hit.to : hit.from;
-            // HUD: our row totals what we dealt; each teammate row shows what they dealt to us.
-            if (hit.dealt) damage_inflicted.add(hit);
-            else damage_received[{other.player, other.player ? -1 : other_seat}].add(hit);
-            if (damage_record.empty()) {
-                damage_record = tools::damage_upload_id();
-                if (!damage_record.empty() && hit.room == timed_damage_room) {
-                    timed_damage_records.push_back(damage_record);
-                    if (damage_started_at) damage_journal.append_match(damage_record, hit.room, {damage_started_at, 0}, true);
-                }
-            }
-            auto row = damage_base_row(hit);
-            row.set("type", "hit");
-            row.set("direction", hit.dealt ? "dealt" : "taken");
-            row.set("attackerSeat", hit.attacker + 1);
-            row.set("victimSeat", hit.victim + 1);
-            row.set("attackerName", tools::clean_name(hit.from.name));
-            row.set("victimName", tools::clean_name(hit.to.name));
-            row.set(hit.dealt ? "attackerAccount" : "victimAccount", damage_account);
-            if (occupants && other.player && (*occupants)[other_seat].player == other.player &&
-                !other.ticket.empty() && (*occupants)[other_seat].ticket == other.ticket)
-                row.set(hit.dealt ? "victimAccount" : "attackerAccount", player_social.name(other_seat));
-            row.set("hp", hit.hp);
-            row.set("ko", hit.ko);
-            if (hit.dealt) {
-                // The recipient's client owns the upload for this hit.
-                damage_journal.append(damage_record, row, tools::DamageJournal::Destination::csv, true);
-                continue;
-            }
-            if (has_tickets(hit)) {
-                row.set("attackerTicket", hit.from.ticket);
-                row.set("victimTicket", hit.to.ticket);
-            }
-            damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
-            if (!has_tickets(hit) && hit.from.player && hit.to.player && damage_pending_identity.size() < 256)
-                damage_pending_identity.push_back({std::move(hit), now + std::chrono::seconds(60)});
-        }
-        // Ticket delivery and resolution may follow the first hit. Only fill
-        // a missing ticket from the same occupant who was present for the hit.
-        std::erase_if(damage_pending_identity, [&](auto& pending) {
-            auto& hit = pending.hit;
-            if (now >= pending.deadline) return true;
-            if (occupants) {
-                for (auto [player, seat] : {std::pair{&hit.from, hit.attacker}, std::pair{&hit.to, hit.victim}})
-                    if (player->ticket.empty() && (*occupants)[seat].player == player->player)
-                        player->ticket = (*occupants)[seat].ticket;
-            }
-            if (!has_tickets(hit)) return false;
-            auto row = damage_base_row(hit);
-            row.set("type", "identity");
-            row.set("attackerTicket", hit.from.ticket);
-            row.set("victimTicket", hit.to.ticket);
-            damage_journal.append(damage_record, row, tools::DamageJournal::Destination::pending_and_csv, true);
-            return true;
-        });
-    };
-    drain_damage_on_stop = [&] { flush_damage(std::chrono::steady_clock::now()); };
-
     // ---- Direct connect (docs/direct-connect.md): a room of friends, each computer its own cabinet only ----
     std::unique_ptr<net::DirectRoom> direct_room;
-    std::unique_ptr<DirectVoice> direct_voice;
-    auto active_voice = [&]() -> RoomVoice* {
-        if (direct_voice) return &direct_voice->room;
-        return netgame && !netgame->spectator ? netgame.get() : nullptr;
-    };
-    auto voice_transport = [&]() -> net::Session* {
-        if (direct_voice) return &direct_voice->transport;
-        return netgame && !netgame->spectator ? &netgame->session() : nullptr;
-    };
     std::unique_ptr<net::DirectDiscovery> direct_discovery; // (rooms on this network, while the page is open)
     int direct_seats = 2;
     bool direct_running = false;
@@ -4883,52 +4237,37 @@ int main(int argc, char** argv) {
     std::mutex direct_failed_lock;
     std::string direct_failed;
     int direct_where = 0; // (hosting: 0 this network, 1 the internet listed, 2 the internet by its code only)
-    std::string direct_closed_code; // The last room closed locally, which may still be in a pending lobby response.
-    const uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
-    std::vector<uint64_t> direct_builds{direct_build, tools::mikhail_room_build(direct_build)};
-#ifdef SPIKEOUT_TEST_COURSE
-    const uint64_t christmas_direct_build = tools::direct_build_id(tools::build_id(
-        roms, tools::game_functions().size(), nullptr, m3::games::TestCourse::network_tag()));
-    direct_builds.insert(direct_builds.end(), {christmas_direct_build, tools::mikhail_room_build(christmas_direct_build)});
-#endif
-    std::vector<std::unique_ptr<net::LobbyClient>> direct_browsers(direct_builds.size());
-    std::vector<std::vector<net::Json>> direct_listed(direct_builds.size());
+    std::unique_ptr<net::LobbyClient> direct_browser;
+    std::vector<net::Json> direct_listed;
+    bool direct_list_asked = false;
     std::chrono::steady_clock::time_point direct_list_at{};
-    bool direct_diy_only = false;
+    uint64_t direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr));
 #ifdef SPIKEOUT_TEST_COURSE
-    bool direct_christmas = cli_christmas_room;
-#else
-    constexpr bool direct_christmas = false;
+    const uint64_t course_tag = m3::games::TestCourse::network_tag();
+    const uint64_t christmas_build = tools::build_id(roms, tools::game_functions().size(), shared.real_netboard ? &link : nullptr, course_tag);
+    const uint64_t christmas_direct_build = tools::direct_build_id(tools::build_id(roms, tools::game_functions().size(), nullptr, course_tag));
 #endif
-    bool direct_room_mikhail = false;
-    bool direct_room_christmas = false;
-    const auto set_direct_room_rules = [&](uint64_t room_build) {
-        const auto rule = std::find(direct_builds.begin(), direct_builds.end(), room_build) - direct_builds.begin();
-        direct_room_mikhail = (rule % 2) != 0;
-        direct_room_christmas = rule >= 2;
+    const std::array network_builds{build, tools::mikhail_room_build(build)
+#ifdef SPIKEOUT_TEST_COURSE
+        , christmas_build, tools::mikhail_room_build(christmas_build)
+#endif
     };
-    const auto direct_host_build = [&] { return direct_builds[(direct_christmas ? 2 : 0) + (direct_diy_only ? 1 : 0)]; };
-    const auto player_signed_in = [&] { return !voice_account.access_token().empty(); };
-    const auto active_display_name = [&] {
-        return player_signed_in() ? settings.player_display_name : std::string{};
+    const std::array direct_builds{direct_build, tools::mikhail_room_build(direct_build)
+#ifdef SPIKEOUT_TEST_COURSE
+        , christmas_direct_build, tools::mikhail_room_build(christmas_direct_build)
+#endif
     };
-    const auto sync_display_name = [&] {
-        const auto name = active_display_name();
-        if (netgame) netgame->session().set_display_name(name);
-        if (direct_room) direct_room->set_display_name(name);
+    const auto direct_profile = [&](uint64_t id) {
+        const auto match = std::find(direct_builds.begin(), direct_builds.end(), id);
+        return static_cast<unsigned>(match - direct_builds.begin());
     };
-    const auto require_player_sign_in = [&] {
-        if (player_signed_in()) return true;
-        shared.say("SIGN IN UNDER PLAYER ACCOUNT");
-        return false;
+    unsigned room_rules = 0;
+    const auto room_rule_name = [](unsigned profile) {
+        constexpr std::array labels{"Original", "Original + Mikhail", "Christmas course", "Christmas course + Mikhail"};
+        return labels[profile];
     };
-    auto make_direct_room = [&](uint64_t room_build) {
-        set_direct_room_rules(room_build);
-        auto room = std::make_unique<net::DirectRoom>(room_build, [](const std::string& message) {
-            std::printf("spikeout: %s\n", message.c_str());
-        }, true);
-        room->set_display_name(active_display_name());
-        return room;
+    const auto network_profile = [&](uint64_t id) {
+        return static_cast<unsigned>(std::find(network_builds.begin(), network_builds.end(), id) - network_builds.begin());
     };
     // (the network game's start, for its numbers when it ends: tools/problem_report.hpp, part 2)
     std::chrono::steady_clock::time_point net_game_began{};
@@ -4966,11 +4305,11 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point watch_banner_until{}; // (a spectator's banner: whom it watches, the keys)
     bool join_shown = false; // (a game joined in progress: the room page closed once for the joining screen)
     // Save states' safeguards (F9 / F10 below): F10's first press arms it a few seconds; after a load, F9 goes back to
-    // the game kept just before it (undo_state) a few seconds. A state checked before anything is reset: read, then
+    // the game kept just before it (undo_state_path()) a few seconds. A state checked before anything is reset: read, then
     // loaded into a spare board, all of it (CPU, frame timing, the bus and its devices, the sound board and its music);
     // "" if it will load, else why not, in a few words; `other`: from another version of the game (a format or code
     // that differs, or none said: tools::StateFile::matches), offered with a warning (the owner's choice).
-    const std::string undo_state = shared.saves_dir + "spikeout-undo.state";
+    const auto undo_state_path = [&] { return shared.saves_dir + "spikeout-undo.state"; };
     std::chrono::steady_clock::time_point load_armed_until{}, undo_until{};
     auto check_state = [&](const std::string& path, std::optional<uint64_t>& frame, bool& other) -> std::string {
         tools::StateFile f;
@@ -5020,7 +4359,7 @@ int main(int argc, char** argv) {
         const uint64_t before = shared.saves_done;
         {
             std::lock_guard<std::mutex> guard(shared.lock);
-            shared.save_to = undo_state;
+            shared.save_to = undo_state_path();
         }
         shared.save_request = true;
         for (int k = 0; k < 200 && shared.saves_done == before; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -5035,7 +4374,7 @@ int main(int argc, char** argv) {
                        ? "LOADED " + which + "  \xC2\xB7  " + hotkey_caps(tools::Hotkey::Save) + " GOES BACK"
                        : "LOADED " + which,
                    5);
-        std::printf("spikeout: loading %s%s%s%s\n", path.c_str(), kept ? " (the game before it in " : "", kept ? undo_state.c_str() : "",
+        std::printf("spikeout: loading %s%s%s%s\n", path.c_str(), kept ? " (the game before it in " : "", kept ? undo_state_path().c_str() : "",
                     kept ? ")" : "");
     };
     std::string pending_load, pending_load_which; // (the Saves page's choice: loaded once the menu has closed)
@@ -5121,12 +4460,6 @@ int main(int argc, char** argv) {
         return out;
     };
     int net_seats = 2;      // a game offered: its players
-    bool net_diy_only = false;
-#ifdef SPIKEOUT_TEST_COURSE
-    bool net_christmas = cli_christmas_room;
-#else
-    constexpr bool net_christmas = false;
-#endif
     bool net_listed = true; // on the internet: in the lobby's list, or by its code only
     int net_where = 0;      // a game offered: 0 this network, 1 the internet (listed), 2 the internet (private)
     int net_delay = cli_net_delay; // input delay in frames (-1: Auto, the default: from the furthest player, kept up in play)
@@ -5145,55 +4478,91 @@ int main(int argc, char** argv) {
     auto auto_delay = [](int one_way, bool rollback) -> uint64_t { return tools::DelayTuner::base(one_way, rollback); };
     tools::net_frame::RoomPlanner room_planner; // (the room timing plan: docs/room-timing.md; the starting delay until a plan comes)
     std::unique_ptr<net::Discovery> discovery; // games on this network, while looked for
-    struct InternetRoomList {
-        std::unique_ptr<net::LobbyClient> browser;
+    struct NetworkListings {
+        std::unique_ptr<net::LobbyClient> client;
         std::vector<net::Json> games;
-        int total = 0, other_builds = 0;
+        std::string error;
+        std::chrono::steady_clock::time_point asked_at{};
+        int page = -1, requested = -1, total = 0, others = 0;
     };
-    struct NetworkRules {
-        uint64_t build;
-        bool mikhail;
-        bool christmas;
+    std::array<NetworkListings, network_builds.size()> network_listings;
+    int internet_from = 0;
+    bool browsing_network_rooms = false;
+    auto join_refreshed = std::chrono::steady_clock::now(), join_last_poll = join_refreshed;
+    const auto close_network_listings = [&] {
+        for (auto& listing : network_listings) listing = {};
+        browsing_network_rooms = false;
     };
-    const std::vector<NetworkRules> network_rules{
-        {build, false, false}, {tools::mikhail_room_build(build), true, false},
-#ifdef SPIKEOUT_TEST_COURSE
-        {christmas_build, false, true}, {tools::mikhail_room_build(christmas_build), true, true},
-#endif
+    const auto poll_network_listings = [&](std::chrono::steady_clock::time_point now) {
+        bool changed = false;
+        if (!net::LobbyClient::available()) return changed;
+        browsing_network_rooms = true;
+        for (unsigned profile = 0; profile < network_listings.size(); ++profile) {
+            auto& listing = network_listings[profile];
+            if (listing.requested >= 0) {
+                if (const auto reply = listing.client->wait_for("games", 0)) {
+                    if ((*reply)["t"].as_string() == "games" &&
+                        (*reply)["from"].as_number(0) == listing.requested) {
+                        listing.games = (*reply)["games"].items();
+                        listing.total = static_cast<int>((*reply)["total"].as_number());
+                        listing.others = static_cast<int>((*reply)["others"].as_number());
+                        listing.page = listing.requested;
+                        listing.error.clear();
+                    } else {
+                        listing.page = -1;
+                        listing.error = (*reply)["why"].as_string();
+                    }
+                    if (listing.requested != internet_from) listing.asked_at = {};
+                    listing.requested = -1;
+                    changed = true;
+                }
+            }
+            if (listing.client && (listing.client->failed() ||
+                (listing.requested >= 0 && now - listing.asked_at >= std::chrono::seconds(10)))) {
+                std::string error = listing.client->error();
+                listing = {};
+                listing.error = error.empty() ? "The room list did not answer." : std::move(error);
+                listing.asked_at = now;
+                changed = true;
+            }
+            if (!listing.client) {
+                if (now - listing.asked_at < std::chrono::seconds(10)) continue;
+                listing.client = std::make_unique<net::LobbyClient>();
+                listing.client->connect(tools::hex64(network_builds[profile]), player_name(settings), net::kLobbyUrl);
+                listing.asked_at = {};
+            }
+            if (listing.requested < 0 && now - listing.asked_at >= std::chrono::seconds(10)) {
+                net::Json list = net::Json::object();
+                list.set("t", "list"), list.set("from", internet_from);
+                listing.client->send(list);
+                listing.requested = internet_from;
+                listing.asked_at = now;
+            }
+        }
+        return changed;
     };
-    std::vector<InternetRoomList> internet_rooms(network_rules.size());
-    tools::HostVersionPreviews host_version_previews;
-    const auto find_rules = [&](uint64_t room_build) -> const NetworkRules* {
-        const auto it = std::find_if(network_rules.begin(), network_rules.end(),
-                                     [&](const NetworkRules& rules) { return rules.build == room_build; });
-        return it == network_rules.end() ? nullptr : &*it;
-    };
-    auto take_internet_room_page = [](InternetRoomList& room, int wait_ms) {
-        auto answer = room.browser->wait_for("games", wait_ms);
-        if (!answer || (*answer)["t"].as_string() != "games") return false;
-        room.games = (*answer)["games"].items();
-        room.total = static_cast<int>((*answer)["total"].as_number());
-        room.other_builds = static_cast<int>((*answer)["others"].as_number(0));
-        return true;
-    };
-    // (the Join list open: made again every few seconds, the games' players, stage and area as they are now; the lobby
-    // asked again every 10 s without waiting for it, its answer taken when it comes)
-    bool join_refreshing = false, join_list_asked = false;
-    auto join_refreshed = std::chrono::steady_clock::now(), join_asked_at = join_refreshed;
-    int internet_from = 0, internet_total = 0; // the lobby's list: the page shown (from this game), and how many there are
     std::vector<net::GameInfo> nearby_games;
+    const auto select_room_rules = [&](int direction) {
+        if (netgame || direct_room || direct_busy) return;
+        const int modes = static_cast<int>(network_builds.size());
+        room_rules = static_cast<unsigned>((static_cast<int>(room_rules) + direction + modes) % modes);
+        build = network_builds[room_rules];
+        direct_build = direct_builds[room_rules];
+        nearby_games.clear();
+        internet_from = 0;
+        direct_browser.reset();
+        direct_discovery.reset();
+        direct_listed.clear();
+        direct_list_asked = false;
+    };
     // This computer's cabinet (its first: board 0's settings and backup RAM,
     // as the board has them now), what it brings to a network game; its
     // country, put back when the game's version of it is kept.
     int own_country = 0;
-    const char* test_lobby_url = std::getenv("SPIKEOUT_TEST_LOBBY");
-    const std::string lobby_url = test_lobby_url ? test_lobby_url : net::kLobbyUrl;
-    auto new_netgame = [&](const NetworkRules& rules) {
-        netgame = std::make_unique<NetGame>(rules.build);
-        netgame->mikhail = rules.mikhail;
-        netgame->christmas = rules.christmas;
-        netgame->session().set_display_name(active_display_name());
-        *shared.automatic_idle = false;
+    auto new_netgame = [&](unsigned profile) {
+        netgame = std::make_unique<NetGame>(network_builds[profile]);
+        netgame->room_rules = profile;
+        if ((profile & 1) && net::LobbyClient::available()) netgame->session().advertise_diy_voice_on_join();
         net_game_on = true; // (in a room: a join's state may be coming; reports wait until it's left)
         std::vector<uint8_t> eeprom, backup;
         {
@@ -5233,18 +4602,12 @@ int main(int argc, char** argv) {
         std::printf("spikeout: seat %zu's board kept as this computer's cabinet\n", shared.local + 1);
     };
     auto net_host = [&](bool internet) {
-        const auto& rules = *std::find_if(network_rules.begin(), network_rules.end(), [&](const NetworkRules& choice) {
-            return choice.christmas == net_christmas && choice.mikhail == net_diy_only;
-        });
-        new_netgame(rules);
-        const uint64_t room_build = rules.build;
-        std::printf("net: hosting %s course (build %s)\n",
-                    rules.christmas ? "Christmas" : "Original", tools::hex64(room_build).c_str());
+        new_netgame(room_rules);
         netgame->host = true;
         netgame->internet = internet;
         const std::string name = player_name(settings);
         if (!internet) {
-            if (netgame->session().host(name, static_cast<uint8_t>(net_seats), net_diy_only)) {
+            if (netgame->session().host(name, static_cast<uint8_t>(net_seats))) {
                 netgame->set_status("Offered on this network: waiting for players");
                 netgame->ready = true;
             } else {
@@ -5254,92 +4617,75 @@ int main(int argc, char** argv) {
         }
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, diy_only = net_diy_only, room_build, lobby_url] {
-            const auto welcome = tools::lobby_hello(g->lobby, room_build, name, lobby_url);
+        g->worker = std::thread([g, name, seats = net_seats, listed = net_listed, build] {
+            const auto welcome = tools::lobby_hello(g->lobby, build, name, net::kLobbyUrl);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string()); // (each player's flag in the seat list)
-            if (!g->session().host(name, static_cast<uint8_t>(seats), diy_only)) return g->fail("Can't offer a game: " + g->session().error());
+            if (!g->session().host(name, static_cast<uint8_t>(seats))) return g->fail("Can't offer a game: " + g->session().error());
             g->set_status("Finding our address on the internet...");
             tools::find_addresses(g->lobby, g->session(), (*welcome)["turn"].as_bool(), {});
             const auto code = tools::lobby_offer(g->lobby, g->session(), name, static_cast<uint8_t>(seats), listed);
             if (!code) return g->fail("The lobby didn't take the game");
-            g->session().allow_host_version_preview(listed);
             {
                 std::lock_guard guard(g->lock);
                 g->code = *code;
             }
+            std::printf("room list: Network Play host session=%s code=%s\n", tools::hex64(g->session().session_id()).c_str(), code->c_str());
             g->set_status(std::string(listed ? "Listed on the internet" : "Private") + ": waiting for players");
             g->ready = true;
         });
     };
-    auto net_join_nearby = [&](const net::GameInfo& game) {
-        const auto* rules = find_rules(game.build);
-        if (!rules) return;
-        new_netgame(*rules);
+    auto net_join_nearby = [&](const net::GameInfo& game, unsigned profile) {
+        new_netgame(profile);
         if (netgame->session().join(game, player_name(settings))) netgame->set_status("Joining " + game.name + "...");
         else netgame->fail("Can't join: " + netgame->session().error());
         netgame->ready = true;
     };
     // Watching (a spectator: docs/netplay.md, "Spectators"): as joining, but no seat.
-    auto net_watch_nearby = [&](const net::GameInfo& game) {
-        const auto* rules = find_rules(game.build);
-        if (!rules) return;
-        new_netgame(*rules);
+    auto net_watch_nearby = [&](const net::GameInfo& game, unsigned profile) {
+        new_netgame(profile);
         netgame->spectator = true;
         if (netgame->session().watch(game, player_name(settings))) netgame->set_status("Watching " + game.name + "...");
         else netgame->fail("Can't watch: " + netgame->session().error());
         netgame->ready = true;
     };
-    auto net_by_code = [&](const std::string& code, bool watch, const NetworkRules* listed = nullptr) {
-        host_version_previews.cancel();
-        const auto& rules = listed ? *listed : network_rules.front();
-        new_netgame(rules);
+    auto net_by_code = [&](const std::string& code, bool watch, unsigned profile,
+                           std::optional<tools::ListedRoom> listed_room = std::nullopt) {
+        new_netgame(profile);
         netgame->internet = true;
         netgame->spectator = watch;
-        netgame->from_public_list = listed != nullptr;
         netgame->code = code;
         netgame->set_status("Connecting to the lobby...");
         NetGame* g = netgame.get();
-        g->worker = std::thread([g, code, watch, name = player_name(settings), room_build = rules.build,
-                                 listed, &network_rules, lobby_url] {
-            const auto welcome = tools::lobby_hello(g->lobby, room_build, name, lobby_url);
+        g->worker = std::thread([g, code, watch, listed_room, name = player_name(settings), build = network_builds[profile], &network_builds] {
+            const auto welcome = tools::lobby_hello(g->lobby, build, name, net::kLobbyUrl);
             if (!welcome) return g->fail("No lobby: " + g->lobby.error());
             g->session().set_country((*welcome)["country"].as_string());
             if (!g->session().listen()) return g->fail(g->session().error());
+            g->set_status("Finding our address on the internet...");
             tools::find_addresses(g->lobby, g->session(), (*welcome)["turn"].as_bool(), {});
             std::string error;
-            bool other_build = false;
-            auto join = [&](uint64_t id) {
-                other_build = false;
-                return tools::lobby_join(g->lobby, g->session(), id, code, name, error, watch, 0,
-                                         net::Session::JoinMode::any, {}, &other_build);
-            };
-            bool joined = join(room_build);
-            if (!listed) {
-                // A code can belong to any of this client's supported builds.
-                for (std::size_t i = 1; !joined && other_build && i < network_rules.size(); ++i) {
-                    const auto& candidate = network_rules[i];
-                    net::Json hello = net::Json::object();
-                    hello.set("t", "hello"), hello.set("build", tools::hex64(candidate.build));
-                    hello.set("name", name), hello.set("version", net::kVersion);
-                    g->lobby.send(hello);
-                    const auto retry = g->lobby.wait_for("welcome", 10000);
-                    if (!retry || (*retry)["t"].as_string() != "welcome" ||
-                        !g->session().set_build_before_join(candidate.build))
-                        return g->fail("Couldn't check the room's game rules.");
-                    g->mikhail = candidate.mikhail;
-                    g->christmas = candidate.christmas;
-                    joined = join(candidate.build);
+            std::string current_code = code;
+            if (listed_room) {
+                const auto current = tools::resolve_listed_room(g->lobby, *listed_room, error);
+                if (!current) return g->fail(error);
+                current_code = *current;
+                {
+                    std::lock_guard guard(g->lock);
+                    g->code = current_code;
                 }
+                std::printf("room list: Network Play %s session=%s code=%s rules=%u\n",
+                            watch ? "watch" : "join", listed_room->session.c_str(), current_code.c_str(), g->room_rules);
             }
-            if (!joined) {
-                if (other_build) error += ". This room requires a compatible game build and ROM set.";
-                return g->fail(std::string(watch ? "Can't watch " : "Can't join ") + code + ": " + error);
-            }
-            g->set_status(std::string(watch ? "Watching " : "Joining ") + code + "...");
+            if (!tools::lobby_join(g->lobby, g->session(), build, current_code, name, error, watch, network_builds,
+                                   &g->room_rules, listed_room ? &*listed_room : nullptr))
+                return g->fail(std::string(watch ? "Can't watch " : "Can't join ") + current_code + ": " + error);
+            g->set_status(std::string(watch ? "Watching " : "Joining ") + current_code + "...");
             g->ready = true;
         });
     };
+    auto net_join_code = [&](const std::string& code) { net_by_code(code, false, room_rules); };
+    auto net_watch_code = [&](const std::string& code) { net_by_code(code, true, room_rules); };
     // The host's start: every board from power-on, each from its player's cabinet.
     auto net_start = [&] {
         if (!netgame || !netgame->host || !netgame->ready) return;
@@ -5349,7 +4695,6 @@ int main(int argc, char** argv) {
             info.clock = tools::set_rtc_to_host(probe);
         }
         info.internet = netgame->internet; // (the room's kind, to every player: rollback on each, net_begin)
-        player_social.set_match_active(true);
         netgame->session().start(info);
         if (netgame->internet) { // (the seats with players: a game started alone has free ones to join)
             std::size_t taken = 0;
@@ -5360,88 +4705,9 @@ int main(int argc, char** argv) {
             netgame->lobby.send(m);
         }
     };
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-    auto arcade_seat_names = [](const net::DirectRoom::View& room) {
-        std::vector<std::string> names(room.seats);
-        for (std::size_t i = 0; i < names.size(); ++i)
-            if (room.seat[i].present) names[i] = room.seat[i].name;
-        return names;
-    };
-    auto tick_bots = [&] {
-        bots.poll();
-        bots.set_mikhail_account(voice_account.has_valid_session());
-        if (netgame) bots.release_failed_replacements(netgame->session());
-        if (!bot_program || (!bots.has_waiting() && !bots.has_joining())) return;
-        std::vector<std::string> extra;
-#ifdef SPIKEOUT_JIT
-        if (!jit_cache_in_use.empty()) extra.insert(extra.end(), {"--jit-cache", path_utf8(jit_cache_in_use.parent_path())});
-#endif
-        if (direct_room) {
-            if (direct_busy) return;
-            const auto room = direct_room->view();
-            if (room.my_seat >= room.seats || !room.ended.empty() || room.started) return;
-            if (direct_room_christmas) extra.push_back("--test-course");
-            const std::string code = direct_lobby ? direct_lobby->code : std::string{};
-            if (room.my_seat == 0 && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", room.host.str()});
-            bots.launch(path_utf8(bot_program->program), rom_in_use, room.id, room.my_seat, room.host, room.seats,
-                        code, lobby_url, 0, false, extra, true, direct_room_mikhail);
-            bots.update_arcade_seats(arcade_seat_names(room));
-            return;
-        }
-        if (!netgame || !netgame->ready || netgame->failed || netgame->spectator || !netgame->session().greeted()) return;
-        const bool in_progress = netgame->running;
-        if (in_progress != netgame->session().running()) return;
-        const auto seats = netgame->session().seats();
-        using Seat = net::Session::SeatView::State;
-        const auto me = std::find_if(seats.begin(), seats.end(), [](const auto& seat) { return seat.state == Seat::me; });
-        if (me == seats.end()) return;
-        const uint64_t id = netgame->session().session_id();
-        const auto owner = static_cast<std::size_t>(me - seats.begin());
-        const net::Address address = netgame->host ? net::Address{0x7F000001, netgame->session().port()} : netgame->session().host_address();
-        const auto count = static_cast<uint8_t>(netgame->session().players().size());
-        const uint64_t rollback = net_rollback_forced ? net_rollback : netgame->internet ? kAutoRollback : 0;
-        std::string code;
-        { std::lock_guard guard(netgame->lock); code = netgame->code; }
-        if (netgame->host && !code.empty()) extra.insert(extra.end(), {"--bot-local-host", address.str()});
-        if (!real_netboard) extra.insert(extra.end(), {"--netboard", "sim"});
-        if (old_link) extra.push_back("--net-old-link");
-#ifdef SPIKEOUT_TEST_COURSE
-        if (netgame->christmas) extra.push_back("--test-course");
-#endif
-        if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
-        if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
-        bots.launch(path_utf8(bot_program->program), rom_in_use, id, owner, address, count,
-                    code, lobby_url, rollback, in_progress, extra, false, netgame->mikhail);
-        bots.update_seats(seats);
-    };
-    auto replace_bot = [&](uint8_t seat, const tools::BotProcesses::Replacement& previous) {
-        if (!player_signed_in() || !bot_program || !netgame || !netgame->running) return false;
-        bots.set_mikhail_account(voice_account.has_valid_session());
-        auto& session = netgame->session();
-        const uint64_t token = session.reserve_bot_replacement(seat, previous.previous_name);
-        if (!token) return false;
-        if (!bots.open(previous.fighter, true, seat, token)) {
-            session.cancel_bot_replacement(token);
-            return false;
-        }
-        tick_bots();
-        return true;
-    };
-#endif
     std::function<void()> set_up_display; // (the 3D renderer for what the window shows: below, with the GPU)
     // The game started (ours or the host's): this window runs all its boards.
     auto net_begin = [&](const net::StartInfo& start) {
-        player_social.set_match_active(true);
-        *shared.automatic_idle = false;
-        netgame->initial_training_host = netgame->session().host_seat();
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-        const int bots_closed = bots.start(start.names);
-        if (bots_closed > 0) {
-            const std::string count = std::to_string(bots_closed) + (bots_closed == 1 ? " BOT CLOSED: NO SEAT" : " BOTS CLOSED: NO SEATS");
-            std::printf("bot: %s\n", count.c_str());
-            shared.say(count, 6);
-        }
-#endif
         // (the network settings chosen by themselves, nothing to set (the owner's choice, 2026-11-04): rollback for a
         // game through the internet or with a player further than a LAN's; the input delay from the furthest player,
         // kept up to date in play (below); the board mode by this PC's speed, as before. --net-delay N and
@@ -5488,11 +4754,10 @@ int main(int argc, char** argv) {
         }
         reset_game([&] {
             shared.netplay = netgame->play.get();
-            shared.room_mikhail = netgame->mikhail;
-#ifdef SPIKEOUT_TEST_COURSE
-            shared.test_course = netgame->christmas;
-            set_saves_dir(shared.test_course);
-#endif
+            shared.room_mikhail = (netgame->room_rules & 1) != 0;
+            shared.room_christmas = (netgame->room_rules & 2) != 0;
+            shared.saves_dir = data_folder + (shared.room_christmas ? "test-course-saves/" : "saves/");
+            SDL_CreateDirectory(shared.saves_dir.c_str());
             // (tests: SPIKEOUT_TEST_HOLD_INPUTS=N, this machine's inputs sent N frames' time late, as gamerun
             // --net-hold-inputs: the others go on on guesses meanwhile, with rollback)
             if (const char* hold = std::getenv("SPIKEOUT_TEST_HOLD_INPUTS"))
@@ -5502,30 +4767,27 @@ int main(int argc, char** argv) {
             shared.local = shared.spectating ? 0 : start.my_seat;
             shared.watched = shared.local;
             shared.net_start = start;
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_LOBBY)
+            player_social.set_match_active(true);
+#endif
+#ifdef SPIKEOUT_TEAMMATES
+            bots.start(start.names);
+#endif
             shared.input_delay = delay;
             net::events::add(net::events::Kind::delay, 0xFF, 0xFF, delay, start.state_frame ? *start.state_frame : 0); // (the timeline)
             shared.net_state = std::move(state);
             shared.net_rec.close(), shared.net_record_wanted = true; // (this game recorded: tools/net_record.hpp)
-            {
-                std::lock_guard guard(shared.recordings_lock);
-                shared.support_match = tools::support_report::new_id();
-            }
             shared.comm_error_noted = false;
             shared.net_hashes.clear();
             if (!start.state_frame) tools::problems::keep_join_state(0, {}); // (a game from its start: the last game's forgotten)
             shared.catching_up = start.state_frame.has_value();
             shared.catch_up_behind = 0, shared.catch_up_start = 0;
-            shared.rollback_end.clear(), shared.rollback_from = start.state_frame ? ~0ull : 0; // (joined in progress: none until caught up)
+            shared.rollback_from = start.state_frame ? ~0ull : 0; // (joined in progress: none until caught up)
             boards = start.seats;
             shared.boards = boards;
             focus = shared.local;
         });
         netgame->running = true;
-        finish_damage_match();
-        damage_record.clear();
-        timed_damage_room = spectator ? 0 : netgame->session().session_id();
-        damage_started_at = start.state_frame ? 0 : wall_ms();
-        damage_clock = std::chrono::steady_clock::now();
         // (problems in this game: a bundle each, tools/problem_report.hpp; the hang watchdog on while it runs)
         netgame->play->on_problem([&problems](const std::string& kind, const std::string& what, uint64_t frame) { problems.note(kind, what, frame); });
         netgame->play->on_state_packed = [](uint64_t frame, const std::vector<uint8_t>& packed) { tools::problems::keep_join_state(frame, packed); };
@@ -5542,8 +4804,6 @@ int main(int argc, char** argv) {
         else
             std::printf("spikeout: network game, seat %u of %u, input delay %llu%s\n", start.my_seat + 1, start.seats,
                         static_cast<unsigned long long>(delay), start.state_frame ? " (joined in progress)" : "");
-        std::printf("spikeout: network report room/round %s/%u\n", tools::hex64(shared.room_id.load()).c_str(),
-                    netgame->session().report_round(start.state_frame.value_or(0)));
         if (set_up_display) set_up_display();
     };
     // Ours out of step with the host's boards: every board again from its
@@ -5556,7 +4816,7 @@ int main(int argc, char** argv) {
             shared.net_state = std::move(*unpacked);
             netgame->session().feed_inputs(*again.state_frame, [&] { netgame->table.reset(); }); // (cleared under the session's lock)
             shared.net_rec.close(), shared.net_record_wanted = true; // (put back from the host's state: recorded again from here)
-            shared.rollback_end.clear(), shared.rollback_from = ~0ull; // (rollback: none until caught up)
+            shared.rollback_from = ~0ull; // (rollback: none until caught up)
             shared.catching_up = true;
         });
         watchdog.arm(true);
@@ -5637,83 +4897,32 @@ int main(int argc, char** argv) {
                                                                         ",\"host\":" + (netgame->host ? "true" : "false")),
                                     "history");
     };
-    // Use the existing room metadata before leaving; recording paths are queued only after the original close.
-    const auto completed_training_source = [&]() -> std::optional<tools::training::NetworkSource> {
-        if (!netgame || !netgame->running || shared.spectating || !settings.train_bots || (test_run && !training_test))
-            return std::nullopt;
-        auto& session = netgame->session();
-        tools::training::NetworkSource source;
-        source.room = tools::hex64(session.session_id());
-        source.migration = netgame->training_host_changed;
-        source.seat = static_cast<uint8_t>(shared.local);
-        source.host = session.host_seat();
-        const auto seats = session.seats();
-        if (source.seat < seats.size()) source.name = seats[source.seat].name;
-        if (source.host < seats.size()) {
-            source.host_player = session.damage_players()[source.host].player;
-            source.host_name = seats[source.host].name;
-            if (session.hosting() || !seats[source.host].diy_version.empty()) source.source = tools::training::HostSource::diy;
-            else {
-                // Use an actual room announcement, not a timeout waiting for DIY metadata.
-                // Both supported released DIY builds advertise their edition in this same UI data.
-                const auto address = session.host_address();
-                const auto announcements = discovery ? discovery->poll() : nearby_games;
-                const auto beacon = std::find_if(announcements.begin(), announcements.end(), [&](const net::GameInfo& room) {
-                    return room.session == session.session_id() && room.host_seat == source.host && room.host.same_place(address);
-                });
-                if (beacon != announcements.end()) source.source = beacon->diy_version.empty()
-                    ? tools::training::HostSource::original : tools::training::HostSource::diy;
-            }
-        }
-        source.selected = true;
-        source.mikhail = netgame->mikhail;
-#ifdef SPIKEOUT_TEST_COURSE
-        source.christmas = shared.test_course;
-#endif
-        source.migration |= source.host != netgame->initial_training_host;
-        return source;
-    };
-    const auto queue_training = [&](const std::vector<std::string>& recordings,
-                                    const std::optional<tools::training::NetworkSource>& source) {
-        if (!source) return;
-        for (const auto& path : recordings)
-            shared.network_copies->observe(tools::net_record::u8path(path), *source);
-    };
-    const auto finish_room_identity = [&] {
-        if (netgame && netgame->running && !shared.spectating && shared.local < net::kMaxSeats)
-            player_social.finish_match(netgame->session().session_id(), static_cast<int>(shared.local),
-                                       netgame->session().player_tickets());
-    };
-    bool retry_automatic_reports = true;
     auto net_leave = [&](const char* why = "left") {
         if (!netgame) return;
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
+#ifdef SPIKEOUT_TEAMMATES
         bots.leave();
 #endif
         if (netgame->running) tools::history::History::get().game_ended(why);
+#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_LOBBY)
+        if (netgame->running && !netgame->spectator && shared.local < net::kMaxSeats)
+            player_social.finish_match(netgame->session().session_id(), static_cast<int>(shared.local), netgame->session().player_tickets());
+        player_social.context(0, -1, {});
+        player_social.set_match_active(false);
+#endif
         watchdog.arm(false); // (the boards stopped and set up again below: no frames meanwhile)
         netgame->play->on_problem(nullptr);
-        if (netgame->running && net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
-            keep_game_reports();
-        if (!netgame->session().removed_by_host()) parting();
-        const auto training_source = completed_training_source();
-        finish_room_identity();
-        const bool hosted = netgame->session().hosting();
+        if (netgame->running && settings.send_reports >= 1 && (!test_run || report_test)) keep_game_reports();
+        parting();
         netgame->session().leave();
-        // (ours: off this computer's own list at once, as the others' (kClosed). With players still in it the game goes on
-        // at its next host, listed from there)
-        if (hosted && discovery) discovery->closed(netgame->session().session_id(), netgame->session().port());
         net::events::record_to(""); // (the game's timeline file finished: NAME.events beside its recording)
         if (netgame->running)
             reset_game([&] {
                 if (!shared.spectating) keep_seat(); // (this player's board, as this computer's cabinet: while still in the game)
                 shared.spectating = false, shared.watched = 0;
                 shared.netplay = nullptr;
+                shared.saves_dir = data_folder + (shared.solo_christmas ? "test-course-saves/" : "saves/");
+                shared.room_mikhail = shared.room_christmas = false;
                 shared.inputs = nullptr;
-#ifdef SPIKEOUT_TEST_COURSE
-                shared.test_course = test_course;
-                set_saves_dir(test_course);
-#endif
                 shared.catching_up = false; // (left before catching up: paced again)
                 boards = own_boards;
                 shared.boards = boards;
@@ -5721,7 +4930,6 @@ int main(int argc, char** argv) {
                 if (!test_run) load_nvram(data_folder, shared, boards);
                 shared.net_rec.close(), shared.net_record_wanted = false; // (the recording ends with the game)
             });
-        finish_damage_match();
         problems.game_over(); // (a problem's bundle waiting to be saved again: now, the recording complete)
         netgame.reset();
         if (set_up_display) set_up_display();
@@ -5730,16 +4938,11 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard guard(shared.recordings_lock);
                 recordings = std::exchange(shared.game_recordings, {});
-                shared.support_match.clear();
             }
-            queue_training(recordings, training_source);
-            if (net::report::available() && settings.send_reports >= 1 && (!test_run || report_test))
+            if (settings.send_reports >= 1 && (!test_run || report_test))
                 for (const std::string& r : recordings) tools::problems::keep_inputs(report_folder, r);
         }
         net_game_on = false;
-        player_social.context(0, -1, {});
-        player_social.set_match_active(false);
-        retry_automatic_reports = true;
         send_reports(); // (the game over: its numbers, inputs and any problem bundle sent, if the player said yes)
     };
 #ifdef SPIKEOUT_GPU
@@ -5752,33 +4955,478 @@ int main(int argc, char** argv) {
     bool settings_changed = false;
     bool window_moved = false; // (its size or place changed by the player: settings.ini written at the end)
     auto changed = [&] { settings_changed = true; };
-    auto set_send_reports = [&](int value) {
-        settings.send_reports = value;
-        {
-            std::lock_guard guard(shared.recordings_lock);
-            shared.allow_automatic_support = value >= 1;
-            if (!shared.allow_automatic_support) shared.communication_reports.clear();
-        }
-        changed();
-    };
-    auto on_off = [&](bool on) { return menu.translate(on ? "On" : "Off"); };
     auto back_item = [&] { return ui::MenuItem{"Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); }}; };
+#ifdef SPIKEOUT_LOBBY
+    const auto social_command = [&](const char* verb, const char* field, const std::string& value) {
+        auto body = net::Json::object();
+        body.set("action", verb);
+        body.set(field, value);
+        player_social.command("friends", std::move(body));
+    };
+    const auto friends_page = [&] {
+        ui::MenuPage page{"Friends", "Use the other player's fixed account name to send an invitation.", {}};
+        const auto current = player_account.snapshot();
+        if (current.username.empty()) {
+            page.items.push_back({"Sign in under Player account", "", {}, {}, {}, true});
+            page.items.push_back(back_item());
+            return page;
+        }
+        const auto state = player_social.snapshot();
+        const auto status = player_social.status();
+        if (!status.empty()) page.items.push_back({status, "", {}, {}, {}, true});
+        page.items.push_back({"Add friend", "Enter the other player's fixed account name.", {}, {}, [&] {
+            ui::MenuPage input{"Player account name", "Enter the other player's fixed account name.", {}};
+            input.text = std::make_shared<ui::TextInput>();
+            input.text->max_bytes = 32;
+            input.text->done = [&](const std::string& name) {
+                if (!name.empty()) social_command("request", "username", name);
+                menu.pop();
+            };
+            menu.push(std::move(input));
+        }, current.busy});
+        page.items.push_back({"Refresh", "Update friend list.", {}, {}, [&] { player_social.command("state"); }, current.busy});
+        page.items.push_back({"Phone app / notifications", "Open the installable friends app in your browser.", {}, {}, [] {
+            SDL_OpenURL((std::string(net::diy_player_account::kOrigin) + "/players").c_str());
+        }});
+        for (const auto& item : state["friends"].items()) {
+            const auto id = item["id"].as_string();
+            const auto name = item["username"].as_string();
+            const auto kind = item["state"].as_string();
+            const char* label = kind == "incoming" ? "Request" : kind == "outgoing" ? "Pending"
+                : item["online"].kind() == net::Json::Kind::Null ? "Private" : item["online"].as_bool() ? "Online" : "Offline";
+            const bool notify = item["notifyOnline"].as_bool();
+            page.items.push_back({name, "Open friend actions.", [label] { return label; }, {}, [&, id, name, kind, notify] {
+                ui::MenuPage actions{name, "", {}};
+                const auto action = [&](const char* text, const char* verb) {
+                    actions.items.push_back({text, "", {}, {}, [&, id, verb] {
+                        social_command(verb, "target", id);
+                        menu.pop();
+                    }});
+                };
+                if (kind == "incoming") action("Accept", "accept");
+                action(kind == "incoming" ? "Reject" : kind == "outgoing" ? "Cancel request" : "Remove friend", "remove");
+                if (kind == "accepted") actions.items.push_back({"Online notifications", "", [notify] { return on_off(notify); },
+                    [&, id, notify](int) {
+                        auto body = net::Json::object();
+                        body.set("action", "notify");
+                        body.set("target", id);
+                        body.set("enabled", !notify);
+                        player_social.command("friends", std::move(body));
+                        menu.pop();
+                    }});
+                action("Block", "block");
+                actions.items.push_back(back_item());
+                menu.push(std::move(actions));
+            }, current.busy});
+        }
+        for (const auto& item : state["blocks"].items()) {
+            const auto id = item["id"].as_string();
+            page.items.push_back({item["username"].as_string(), "Unblock this player.",
+                                  [&] { return menu.translate("Unblock"); }, {}, [&, id] {
+                                      social_command("unblock", "target", id);
+                                  }, current.busy});
+        }
+        for (const auto& item : state["recent"].items()) {
+            if (item["state"].as_string() == "accepted" || item["state"].as_string() == "outgoing") continue;
+            const auto name = item["username"].as_string();
+            const auto id = item["id"].as_string();
+            const bool incoming = item["state"].as_string() == "incoming";
+            page.items.push_back({name, "Recently played", [incoming] { return incoming ? "Accept" : "Add friend"; }, {},
+                [&, name, id, incoming] {
+                    if (incoming) social_command("accept", "target", id);
+                    else social_command("request", "username", name);
+                }, current.busy});
+        }
+        const auto& profile = state["profile"];
+        if (profile.is_object()) {
+            const auto visibility = profile["nameVisibility"].as_string();
+            const bool online = profile["showOnline"].as_bool();
+            page.items.push_back({"Name visibility", "", [visibility] {
+                return visibility == "all" ? "Everyone" : visibility == "friends" ? "Friends" : "Hidden";
+            }, [&, visibility](int direction) {
+                constexpr std::array allowed{"none", "friends", "all"};
+                const int current_visibility = visibility == "all" ? 2 : visibility == "friends" ? 1 : 0;
+                auto body = net::Json::object();
+                body.set("nameVisibility", allowed[static_cast<std::size_t>((current_visibility + direction + 3) % 3)]);
+                player_social.command("profile", std::move(body));
+            }, {}, current.busy});
+            page.items.push_back({"Show online to friends", "", [online] { return on_off(online); },
+                                  [&, online](int) {
+                                      auto body = net::Json::object();
+                                      body.set("showOnline", !online);
+                                      player_social.command("profile", std::move(body));
+                                  }, {}, current.busy});
+        }
+        page.items.push_back(back_item());
+        return page;
+    };
+    struct VoiceResponse {
+        net::voice_service::Result member, relay;
+    };
+    tools::VoiceChat team_voice;
+    bool team_voice_enabled = false;
+    int team_voice_volume = 100;
+    uint64_t voice_room = 0;
+    uint64_t voice_expires = 0;
+    std::string voice_token, voice_room_id, voice_secret, voice_status;
+    std::chrono::steady_clock::time_point voice_retry{};
+    std::unique_ptr<net::Session> arcade_voice;
+    std::future<VoiceResponse> voice_pending;
+    uint64_t voice_pending_room = 0;
+    std::string voice_pending_token;
+    std::vector<std::future<void>> voice_cleanup;
+    const auto close_voice_membership = [&](std::string token, std::string id, bool host) {
+        if (token.empty() || id.empty()) return;
+        voice_cleanup.push_back(std::async(std::launch::async,
+            [token = std::move(token), id = std::move(id), host] {
+                if (host) net::voice_service::end_room(token, id);
+                else net::voice_service::leave_room(token, id);
+            }));
+    };
+    bool voice_was_host = false, voice_pending_host = false;
+    const auto tick_voice = [&](auto now, bool menu_open) {
+        net::Session* session = nullptr;
+        uint64_t id = 0;
+        uint8_t seat = 0xFF;
+        bool host = false;
+        std::string code;
+        if (netgame && netgame->ready && !netgame->failed && !netgame->spectator && netgame->session().greeted()) {
+            session = &netgame->session();
+            id = session->session_id();
+            const auto seats = session->seats();
+            const auto mine = std::find_if(seats.begin(), seats.end(), [](const auto& value) {
+                return value.state == net::Session::SeatView::State::me;
+            });
+            if (mine != seats.end()) seat = static_cast<uint8_t>(mine - seats.begin());
+            host = seat == session->host_seat();
+            std::lock_guard guard(netgame->lock);
+            code = netgame->code;
+        } else if (direct_room && !direct_busy && (team_voice_enabled || voice_room)) {
+            const auto link = direct_room->voice_link();
+            id = link.id;
+            seat = link.local_seat;
+            if (id && seat < net::kMaxSeats) {
+                if (!arcade_voice || arcade_voice->session_id() != id)
+                    arcade_voice = std::make_unique<net::Session>(net::Session::Callbacks{}, 0);
+                arcade_voice->update_voice_link(link, [&](uint8_t peer, std::span<const uint8_t> packet) {
+                    direct_room->send_voice_control(peer, packet);
+                });
+                session = arcade_voice.get();
+                host = seat == 0;
+                if (direct_lobby) code = direct_lobby->code;
+            }
+        } else if (arcade_voice) {
+            arcade_voice.reset();
+        }
+        const auto token = (team_voice_enabled || voice_room) ? player_account.access_token() : std::string{};
+        if (voice_room && (id != voice_room || token != voice_token)) {
+            if (id == voice_room && session) session->clear_voice_relay();
+            close_voice_membership(std::move(voice_token), std::move(voice_room_id), voice_was_host);
+            voice_room = 0;
+            voice_expires = 0;
+            voice_secret.clear();
+            shared.live.clear_room_voice();
+        }
+        std::erase_if(voice_cleanup, [](const auto& done) {
+            return done.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+        if (voice_pending.valid() && voice_pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto result = voice_pending.get();
+            if (team_voice_enabled && id && id == voice_pending_room && token == voice_pending_token && session) {
+                voice_status = result.member.ok() ? result.relay.error : result.member.error;
+                if (!result.member.room_id.empty()) voice_room_id = result.member.room_id;
+                if (!result.member.secret.empty()) {
+                    voice_secret = result.member.secret;
+                    if (host) session->set_voice_room_secret(voice_secret);
+                }
+                if (result.relay.ok() && !result.relay.turn_servers.empty() &&
+                    session->configure_voice_relay(result.relay.turn_servers, result.relay.turn_username, result.relay.turn_password)) {
+                    voice_expires = result.relay.expires_at_ms;
+                    voice_status.clear();
+                }
+            } else {
+                close_voice_membership(voice_pending_token, result.member.room_id, voice_pending_host);
+            }
+            voice_pending_token.clear();
+        }
+        const bool enabled = team_voice_enabled && session && id && seat < net::kMaxSeats && !token.empty();
+        if (enabled) {
+            voice_room = id;
+            voice_token = token;
+            voice_was_host = host;
+            const uint64_t ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            const auto secret = host ? voice_secret : session->voice_room_secret();
+            if ((!voice_expires || voice_expires <= ms + 30000) && !voice_pending.valid() && now >= voice_retry && (host || !secret.empty())) {
+                voice_retry = now + std::chrono::seconds(5);
+                voice_pending_room = id;
+                voice_pending_token = token;
+                voice_pending_host = host;
+                const auto membership = voice_room_id;
+                voice_pending = std::async(std::launch::async, [token, id, host, code, secret, seat, membership] {
+                    VoiceResponse result;
+                    if (!membership.empty())
+                        result.member = net::voice_service::renew_room_grant(token, membership);
+                    else if (host)
+                        result.member = net::voice_service::create_room(token, tools::hex64(id), code, seat, secret);
+                    else
+                        result.member = net::voice_service::join_room(token, tools::hex64(id), secret, seat);
+                    if (result.member.ok() && !result.member.room_grant.empty())
+                        result.relay = net::voice_service::voice_credentials(result.member.room_grant);
+                    return result;
+                });
+            }
+            const bool focused = SDL_GetKeyboardFocus() != nullptr;
+            const bool talk = focused && !menu_open && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F4];
+            team_voice.update(*session, session->voice_relay_ready(), talk, audio_device(settings.front_output), team_voice_volume,
+                [&](std::size_t speaker, const tools::VoiceMicrophone::Frame& pcm) {
+                    if (speaker < net::kMaxSeats) shared.live.voice(speaker, pcm);
+                    else shared.live.microphone(pcm, tools::VoiceMicrophone::signal_level(pcm));
+                });
+        } else {
+            if (session && voice_room) session->set_voice_enabled(false);
+            team_voice.stop();
+        }
+    };
+    const auto team_voice_page = [&] {
+        ui::MenuPage page{"Team voice", "Sign in and join a room. Hold F4 during play to talk.", {}};
+        page.items.push_back({"Team voice", "", [&] { return on_off(team_voice_enabled); }, [&](int) {
+            team_voice_enabled = !team_voice_enabled;
+            voice_retry = {};
+            voice_status.clear();
+        }});
+        page.items.push_back({"Team voice volume", "", [&] { return std::to_string(team_voice_volume) + "%"; },
+                              [&](int d) { team_voice_volume = std::clamp(team_voice_volume + 10 * d, 0, 200); }});
+        page.items.push_back({"Status", "", [&]() -> std::string {
+            if (!team_voice_enabled) return "Off";
+            if (player_account.access_token().empty()) return "Sign in to Player Account";
+            if (!voice_room) return "Waiting for a room";
+            if (!voice_status.empty()) return voice_status;
+            if (!voice_expires) return "Waiting for approved voice relay";
+            return team_voice.error().empty() ? "Ready · F4 to talk" : team_voice.error();
+        }, {}, {}, true});
+        page.items.push_back(back_item());
+        return page;
+    };
+
+    const auto live_file = utf8_path(data_folder + "stream.ini");
+    const auto live_art = utf8_path(data_folder + "stream-art");
+    auto live_settings = tools::LiveSettings::read(live_file);
+    tools::LiveSettings running_live_settings;
+    std::future<net::diy_player_account::LiveResult> live_request;
+    enum class LiveRequest { reserve, start, heartbeat, finish };
+    LiveRequest live_action = LiveRequest::reserve;
+    std::string live_token, live_id, live_status;
+    bool live_announced = false;
+    auto live_heartbeat = std::chrono::steady_clock::time_point{};
+    const auto send_live_request = [&](LiveRequest action, const char* command, const std::string& value) {
+        live_action = action;
+        live_request = std::async(std::launch::async, net::diy_player_account::live_request, command, value, live_token);
+    };
+    const auto finish_live = [&] {
+        live_action = LiveRequest::finish;
+        live_request = std::async(std::launch::async, [id = std::exchange(live_id, {}), token = live_token] {
+            net::diy_player_account::live_request("stop", id, token);
+            return net::diy_player_account::live_request("cancel", id, token);
+        });
+    };
+    const auto live_save = [&] {
+        if (!live_settings.save(live_file)) shared.say("Could not save stream settings.");
+    };
+    const auto live_page = [&] {
+        using State = tools::LiveStream::State;
+        ui::MenuPage page{"Live stream", "Stream the game using the bundled FFmpeg encoder.", {}};
+        const auto add_field = [&](const char* title, std::string tools::LiveSettings::* field, bool secret) {
+            page.items.push_back({title, "", [&, field, secret] {
+                const auto& value = live_settings.*field;
+                return secret && !value.empty() ? std::string("********") : value;
+            }, {}, [&, title, field, secret] {
+                ui::MenuPage input{title, "Enter the value for your stream.", {}};
+                input.text = std::make_shared<ui::TextInput>();
+                input.text->max_bytes = secret ? 256 : 1024;
+                input.text->text = live_settings.*field;
+                input.text->password = secret;
+                input.text->done = [&, field](const std::string& value) {
+                    live_settings.*field = value;
+                    live_save();
+                    menu.pop();
+                };
+                menu.push(std::move(input));
+            }});
+        };
+        add_field("Stream URL", &tools::LiveSettings::url, false);
+        add_field("Stream key", &tools::LiveSettings::key, true);
+        add_field("Watching link", &tools::LiveSettings::watch_url, false);
+        add_field("Custom music file", &tools::LiveSettings::music_file, false);
+        page.items.push_back({"Resolution", "", [&] {
+            return tools::kLiveQualities[static_cast<std::size_t>(live_settings.quality)];
+        }, [&](int d) {
+            const int n = static_cast<int>(tools::kLiveQualities.size());
+            live_settings.quality = static_cast<tools::LiveQuality>((static_cast<int>(live_settings.quality) + d + n) % n);
+            live_save();
+        }});
+        page.items.push_back({"Joystick display", "", [&] { return on_off(live_settings.joystick); }, [&](int) {
+            live_settings.joystick = !live_settings.joystick;
+            shared.live.set_joystick(live_settings.joystick);
+            live_save();
+        }});
+        page.items.push_back({"Background music", "", [&] {
+            return tools::kLiveMusicLabels[static_cast<std::size_t>(live_settings.mix.music)];
+        }, [&](int d) {
+            const int n = static_cast<int>(tools::kLiveMusicLabels.size());
+            live_settings.mix.music = static_cast<tools::LiveMusic>((static_cast<int>(live_settings.mix.music) + d + n) % n);
+            shared.live.set_mix(live_settings.mix);
+            live_save();
+        }});
+        for (const auto& [label, level] : {std::pair{"Stream effects volume", &tools::LiveMix::effects_volume},
+                                          std::pair{"Stream music volume", &tools::LiveMix::music_volume}}) {
+            page.items.push_back({label, "", [&, level] {
+                return std::to_string(live_settings.mix.*level) + "%";
+            }, [&, level](int d) {
+                auto& value = live_settings.mix.*level;
+                value = std::clamp(value + 10 * d, 0, 200);
+                shared.live.set_mix(live_settings.mix);
+                live_save();
+            }});
+        }
+        for (const auto& [label, source] : {std::pair{"Stream team voice", &tools::LiveMix::room_voice},
+                                           std::pair{"Stream microphone", &tools::LiveMix::microphone}}) {
+            page.items.push_back({label, "", [&, source] { return on_off(live_settings.mix.*source); }, [&, source](int) {
+                auto& allowed = live_settings.mix.*source;
+                allowed = !allowed;
+                shared.live.set_mix(live_settings.mix);
+                live_save();
+            }});
+        }
+        page.items.push_back({"Status", "", [&] {
+            if (!live_status.empty()) return menu.translate(live_status);
+            switch (shared.live.state()) {
+            case State::connecting: return menu.translate("Connecting");
+            case State::streaming: return menu.translate("Streaming");
+            case State::stopping: return menu.translate("Stopping");
+            case State::failed: return menu.translate("Encoder or stream failed");
+            default: return menu.translate("Idle");
+            }
+        }, {}, {}, true});
+        page.items.push_back({"Start broadcast", "Start sending the game's picture and audio.", {}, {}, [&] {
+            if (live_request.valid() || !live_id.empty() || shared.live.running()) return;
+            live_token = player_account.access_token();
+            if (live_token.empty()) { shared.say("Sign in under Player account"); return; }
+            if (!live_settings.valid_url() || !live_settings.valid_key() || live_settings.watch_url.empty()) {
+                shared.say("Enter a secure stream URL, stream key and watching link.");
+                return;
+            }
+            running_live_settings = live_settings;
+            live_status = "Checking watching link";
+            send_live_request(LiveRequest::reserve, "reserve", running_live_settings.watch_url);
+        }});
+        page.items.push_back({"Stop broadcast", "Stop the encoder and close the watching link.", {}, {}, [&] {
+            shared.live.stop();
+        }});
+        page.items.push_back(back_item());
+        return page;
+    };
+    const auto tick_live = [&](auto now, bool menu_open) {
+        using Scene = tools::LiveStream::Scene;
+        using State = tools::LiveStream::State;
+        if (live_request.valid() && live_request.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const auto receipt = live_request.get();
+            if (live_action == LiveRequest::reserve) {
+                live_status.clear();
+                if (receipt.ok) {
+                    live_id = receipt.id;
+                    live_announced = false;
+                    live_heartbeat = now;
+                    const auto& settings = running_live_settings;
+                    shared.live.set_mix(settings.mix);
+                    shared.live.set_joystick(settings.joystick);
+                    if (settings.mix.music == tools::LiveMusic::custom && !settings.music_file.empty())
+                        shared.live.set_music(tools::load_live_music(utf8_path(settings.music_file), tools::LiveStream::kAudioRate));
+                    else shared.live.set_music({});
+                    if (player_account.access_token() == live_token)
+                        shared.live.start(settings.destination(), settings.quality, live_art);
+                } else live_status = "Could not start broadcast";
+            } else if (live_action == LiveRequest::start) {
+                live_announced = receipt.ok;
+            }
+        }
+        if (!live_id.empty() && player_account.access_token() != live_token) shared.live.stop();
+        if (!live_id.empty() && !live_request.valid()) {
+            const auto state = shared.live.state();
+            if (state == State::idle || state == State::failed) finish_live();
+            else if (state == State::streaming && now >= live_heartbeat) {
+                live_heartbeat = now + std::chrono::seconds(live_announced ? 20 : 5);
+                send_live_request(live_announced ? LiveRequest::heartbeat : LiveRequest::start,
+                                  live_announced ? "heartbeat" : "start", live_id);
+            }
+        }
+        if (!shared.live.running()) return;
+        const auto page = menu.top_name();
+        const bool private_page = page == "Player password" || page == "Player email" || page == "Live stream" ||
+            page == "Stream key" || page == "Stream URL" || page == "Watching link" ||
+            page == "What happened" || page == "Report delivery" || page == "Log in to GitHub";
+        if (!menu_open) {
+            shared.live.set_scene(Scene::game);
+        } else if (private_page || !presenter) {
+            shared.live.set_scene(Scene::privacy);
+        } else {
+            shared.live.set_scene(Scene::menu);
+            std::vector<uint32_t> picture;
+            int w = 0, h = 0;
+            if (presenter->take_broadcast(picture, w, h))
+                shared.live.window_picture(Scene::menu, std::move(picture), w, h);
+            presenter->request_broadcast(true);
+        }
+    };
+    const auto player_account_page = [&] {
+        ui::MenuPage page{"Player account", "Sign in with your verified DIY Game Lab account.", {}};
+        const auto current = player_account.snapshot();
+        page.items.push_back({"Status", "", [&, current] {
+            return current.username.empty() || current.status != "Signed in"
+                ? menu.translate(current.status) : menu.translate(current.status) + " · " + current.username;
+        }, {}, {}, true});
+        if (current.username.empty()) {
+            page.items.push_back({"Sign in", "Sign in with your verified email and password.", {}, {}, [&] {
+                ui::MenuPage email_page{"Player email", "Enter your verified email address.", {}};
+                email_page.text = std::make_shared<ui::TextInput>();
+                email_page.text->max_bytes = 254;
+                email_page.text->done = [&](const std::string& email) {
+                    if (email.empty()) return;
+                    ui::MenuPage password_page{"Player password", "Enter your password. Sign-in applies to this session.", {}};
+                    password_page.text = std::make_shared<ui::TextInput>();
+                    password_page.text->max_bytes = 256;
+                    password_page.text->password = true;
+                    password_page.text->done = [&, email](const std::string& password) {
+                        player_account.sign_in(email, password);
+                        menu.pop();
+                        menu.pop();
+                    };
+                    menu.push(std::move(password_page));
+                };
+                menu.push(std::move(email_page));
+            }, current.busy});
+        } else {
+            page.items.push_back({"Sign out", "Sign out of this game session.", {}, {}, [&] {
+                player_account.sign_out();
+            }, current.busy});
+        }
+        const auto account_web = [](const char* path) {
+            SDL_OpenURL((std::string(net::diy_player_account::kOrigin) + path).c_str());
+        };
+        page.items.push_back({"Sign up", "Create an account in your browser and confirm your email.", {}, {},
+                              [account_web] { account_web("/register"); }});
+        page.items.push_back({"Resend verification email", "Open the email confirmation page in your browser.", {}, {},
+                              [account_web] { account_web("/resend-email"); }});
+        page.items.push_back({"Forgot password", "Request a password reset email in your browser.", {}, {},
+                              [account_web] { account_web("/forgot-password"); }});
+        page.items.push_back(back_item());
+        return page;
+    };
+#endif
     // Display (the picture's shape and what's shown over it), Graphics (the 3D's quality: speed against sharpness)
     // and Filters (the arcade picture's look), the owner's three pages. Settings that do nothing as things are set
     // are left out (made again as they change): Widescreen HUD at the arcade's shape, 2D softness with Sharp.
     std::function<ui::MenuPage()> display_page_made, filters_page_made;
-    auto decorations_page = [&] {
-        ui::MenuPage p{"Decorations", "", {}};
-        p.items.push_back({"Christmas Decorations", "Show Santa hats on characters.",
-                           [&] { return on_off(settings.christmas_decorations); },
-                           [&](int) {
-                               settings.christmas_decorations = !settings.christmas_decorations;
-                               shared.christmas_decorations = settings.christmas_decorations;
-                               changed();
-                           }});
-        p.items.push_back(back_item());
-        return p;
-    };
     auto display_page = [&] {
         ui::MenuPage p{"Display", "", {}};
         p.items.push_back({"Fullscreen", "Play fullscreen or in a window.", [&] { return on_off(settings.fullscreen); },
@@ -5793,7 +5441,7 @@ int main(int argc, char** argv) {
                            "sides (the same height, as Supermodel's widescreen); the 2D (scores, text) stays in the "
                            "middle, its plain edges carried across. The game decides what's there for its own "
                            "screen, so things can appear late at the far sides.",
-                           [&] { return menu.translate(kShapeNames[std::clamp(settings.picture_shape, 0, 4)]); },
+                           [&] { return std::string(kShapeNames[std::clamp(settings.picture_shape, 0, 4)]); },
                            [&](int d) {
                                settings.picture_shape = (settings.picture_shape + d + 5) % 5;
                                changed();
@@ -5837,8 +5485,8 @@ int main(int argc, char** argv) {
                            "How sharp the 3D is: 1x is the arcade's own 384 lines. Auto draws it as large as the window "
                            "shows it. Higher needs a faster graphics card.",
                            [&] {
-                               if (settings.render_scale == 0 && draw_scale == 0) return menu.translate("Auto");
-                               return settings.render_scale == 0 ? menu.translate("Auto") + " (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
+                               if (settings.render_scale == 0 && draw_scale == 0) return std::string("Auto");
+                               return settings.render_scale == 0 ? "Auto (" + std::to_string(draw_scale / settings.antialiasing) + "x)"
                                                                  : std::to_string(settings.render_scale) + "x";
                            },
                            [&](int d) {
@@ -5849,7 +5497,7 @@ int main(int argc, char** argv) {
         p.items.push_back({"Antialiasing",
                            "Smooths jagged edges: the 3D drawn 2, 3 or 4 times as large again each way and averaged "
                            "down. Cleaner, but 4, 9 or 16 times the work.",
-                           [&] { return settings.antialiasing == 1 ? menu.translate("Off") : std::to_string(settings.antialiasing) + "x"; },
+                           [&] { return settings.antialiasing == 1 ? std::string("Off") : std::to_string(settings.antialiasing) + "x"; },
                            [&](int d) {
                                settings.antialiasing = std::clamp(settings.antialiasing + d, 1, 4);
                                changed();
@@ -5869,8 +5517,8 @@ int main(int argc, char** argv) {
                            "Which part of your computer draws the 3D: the graphics card (GPU), or the processor "
                            "(CPU, the reference the GPU is checked against).",
                            [&] {
-                               if (settings.gpu_3d && !real3d_gpu) return menu.translate("GPU (not available: CPU)");
-                               return menu.translate(settings.gpu_3d ? "GPU" : "CPU");
+                               if (settings.gpu_3d && !real3d_gpu) return std::string("GPU (not available: CPU)");
+                               return std::string(settings.gpu_3d ? "GPU" : "CPU");
                            },
                            [&](int) {
                                settings.gpu_3d = !settings.gpu_3d;
@@ -5896,7 +5544,7 @@ int main(int argc, char** argv) {
                            "The colours as an arcade monitor showed them (Supermodel's CRT colours): Sega arcade is a "
                            "Japanese cabinet's, bluer whites and richer reds; then a Sony studio monitor and the TV "
                            "standards of Japan, the US and Europe. Off: the game's colours as they are.",
-                           [&] { return menu.translate(gpu::Presenter::kCrtColourNames[settings.crt_colours]); },
+                           [&] { return std::string(gpu::Presenter::kCrtColourNames[settings.crt_colours]); },
                            [&](int d) {
                                settings.crt_colours = (settings.crt_colours + d + 6) % 6;
                                presenter->set_look(settings.crt_colours, settings.screen_filter);
@@ -5906,7 +5554,7 @@ int main(int argc, char** argv) {
                            "Scanlines: the dark lines between the arcade monitor's rows. CRT: those, its red, green "
                            "and blue stripes and slightly darker corners. The lines need a large window or "
                            "fullscreen to show.",
-                           [&] { return menu.translate(gpu::Presenter::kFilterNames[settings.screen_filter]); },
+                           [&] { return std::string(gpu::Presenter::kFilterNames[settings.screen_filter]); },
                            [&](int d) {
                                settings.screen_filter = (settings.screen_filter + d + 3) % 3;
                                presenter->set_look(settings.crt_colours, settings.screen_filter);
@@ -5919,7 +5567,7 @@ int main(int argc, char** argv) {
                            "pixel it falls in, uneven where the scale isn't a whole number. Smooth: blended all over, "
                            "softer. Bicubic: softer still. Biquintic: smooth, a little crisper than Smooth. (Smooth, "
                            "Bicubic and Biquintic are Supermodel's 2D upscaling filters.)",
-                           [&] { return menu.translate(gpu::Presenter::kLayerNames[settings.layers_2d]); },
+                           [&] { return std::string(gpu::Presenter::kLayerNames[settings.layers_2d]); },
                            [&](int d) {
                                settings.layers_2d = (settings.layers_2d + d + 5) % 5;
                                presenter->set_layers(settings.layers_2d, settings.layers_softness[settings.layers_2d]);
@@ -5952,196 +5600,6 @@ int main(int argc, char** argv) {
         if (sound) sound->open(speaker_setup());
         changed();
     };
-    auto menu_playing_text = [&](int stage, int area) {
-        if (stage <= 0 || stage >= static_cast<int>(std::size(kStageNames))) return menu.translate("playing");
-        const char* where = area_name(area);
-        return menu.translate(kStageNames[stage]) + (where ? " · " + menu.translate(where) : "");
-    };
-    std::string local_history_account;
-    const auto damage_numbers = [&](const tools::FriendlyFireTotals& totals) {
-        return menu.format("{} HIT / {} HP / {} KO", totals.hits, totals.hp, totals.ko);
-    };
-    const auto friendly_fire_counts = [&](const tools::FriendlyFireHistory::Totals& totals) {
-        return menu.format("Taken {}   |   Dealt {}", damage_numbers(totals.taken), damage_numbers(totals.dealt));
-    };
-    const auto match_time_label = [&](tools::DamageJournal::MatchTime timing, const std::string& room) {
-        if (!timing.started) return menu.format("Room {}", room);
-        const auto t = static_cast<std::time_t>(timing.started / 1000);
-        char date[64]{};
-        if (const auto* tm = std::localtime(&t)) std::strftime(date, sizeof(date), menu.translate("%d %b %Y %H:%M").c_str(), tm);
-        std::string label(date);
-        if (timing.ended >= timing.started) {
-            auto seconds = (timing.ended - timing.started) / 1000;
-            char elapsed[32]{};
-            std::snprintf(elapsed, sizeof(elapsed), "%llu:%02llu:%02llu",
-                          static_cast<unsigned long long>(seconds / 3600),
-                          static_cast<unsigned long long>(seconds / 60 % 60),
-                          static_cast<unsigned long long>(seconds % 60));
-            label += "   ·   " + std::string(elapsed);
-        }
-        return label;
-    };
-    const std::function<ui::MenuPage(const std::string&)> local_history_page = [&](const std::string& account) {
-        auto history = std::make_shared<tools::FriendlyFireHistory>(tools::FriendlyFireHistory::read(damage_folder, account));
-        ui::MenuPage page{"Friendly fire", "Friendly Fire service provided by DIY Game Lab. Records saved on this device, including guests and bots.", {}};
-        std::vector<const tools::FriendlyFireHistory::Player*> players;
-        for (const auto& [key, player] : history->players) players.push_back(&player);
-        std::stable_sort(players.begin(), players.end(), [](const auto* a, const auto* b) {
-            if (a->registered != b->registered) return a->registered;
-            return a->name < b->name;
-        });
-        for (const auto* player : players) {
-            page.items.push_back({player->name, menu.format("View each match with {}.", player->name),
-                {}, {}, [&, history, player] {
-                    ui::MenuPage matches{menu.format_title("Friendly fire - {}", player->name), "Local match results, newest first.", {}};
-                    std::vector<const tools::FriendlyFireHistory::Match*> ordered;
-                    for (const auto& [room, match] : player->matches) ordered.push_back(&match);
-                    std::stable_sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
-                        if (a->time.started && b->time.started && a->time.started != b->time.started)
-                            return a->time.started > b->time.started;
-                        if (bool(a->time.started) != bool(b->time.started)) return a->time.started != 0;
-                        return a->last_write > b->last_write;
-                    });
-                    for (const auto* match : ordered) {
-                        matches.items.push_back({match_time_label(match->time, match->room), ""});
-                        matches.items.back().detail = friendly_fire_counts(match->totals);
-                    }
-                    matches.items.push_back(back_item());
-                    menu.push(std::move(matches));
-                }});
-            page.items.back().detail = friendly_fire_counts(player->totals);
-        }
-        if (players.empty()) page.items.push_back({"No records yet", "", {}, {}, {}, true});
-        page.items.push_back({"Refresh", "Read the latest local records.", {}, {}, [&] {
-            const auto identity = voice_account.sign_in();
-            if (!identity.token.empty() && identity.name == local_history_account)
-                menu.replace(local_history_page(identity.name));
-        }});
-        page.items.push_back(back_item());
-        return page;
-    };
-    auto player_account_page = [&] {
-        ui::MenuPage page{"Player account", "DIY Game Lab player service. Register and verify email for friends and voice; ordinary network play needs no account.", {}};
-        const bool working = voice_account.busy;
-        const bool signed_in = !voice_account.access_token().empty();
-        page.items.push_back({"Status", "", [&] { return voice_account.display([&](std::string_view text) { return menu.status_text(text == "Sign in for voice" ? "Signed out" : text); }); }, {}, {}, true});
-        page.items.push_back({"Sign in", "Sign in with your verified email and password.", {}, {}, [&] {
-            if (voice_account.busy || !voice_account.access_token().empty()) return;
-            ui::MenuPage name_page{"Player email", "Enter your verified email address.", {}};
-            name_page.text = std::make_shared<ui::TextInput>();
-            name_page.text->max_bytes = 254;
-            name_page.text->allowed.clear(); // email input is validated by the account service
-            name_page.text->done = [&](const std::string& name) {
-                ui::MenuPage password_page{"Player password", "Enter your password. Only a device login credential is saved; your password is not saved.", {}};
-                password_page.text = std::make_shared<ui::TextInput>();
-                password_page.text->max_bytes = 256;
-                password_page.text->password = true;
-                password_page.text->done = [&, name](const std::string& password) {
-                    voice_account.login(name, password);
-                    menu.pop();
-                    menu.pop();
-                };
-                menu.push(std::move(password_page));
-            };
-            menu.push(std::move(name_page));
-        }});
-        page.items.back().disabled = working || signed_in;
-        page.items.push_back({"Sign out", "Sign out of friends and voice on this device.", {}, {}, [&] {
-            if (voice_account.busy || voice_account.access_token().empty()) return;
-            if (auto* room = active_voice()) {
-                room->pause_voice();
-                voice_transport()->clear_voice_relay();
-                voice_transport()->set_voice_enabled(false);
-            }
-            voice_account.clear();
-            sync_display_name();
-            menu.refresh();
-        }});
-        page.items.back().disabled = working || !signed_in;
-        page.items.push_back({"Sign up", "Create an account in your browser and confirm your email.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/register").c_str()); }});
-        page.items.back().disabled_when = [&] { return !voice_account.access_token().empty(); };
-        page.items.push_back({"Resend verification email", "Open the email confirmation page in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/resend-email").c_str()); }});
-        page.items.push_back({"Forgot password", "Request a password reset email in your browser.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/forgot-password").c_str()); }});
-        const auto profile=player_social.snapshot()["profile"];
-        page.items.push_back({"Account name", "Set at registration. This account name cannot be changed.", [profile]{return profile["username"].as_string();}, {}, {}, true});
-        page.items.push_back({"Name visibility", "Account name in the right-side player list. Online visibility is a separate setting.", [&,profile]{const auto v=profile["nameVisibility"].as_string();return v=="all"?menu.translate("Everyone"):v=="none"?menu.translate("Hidden"):menu.translate("Friends");}, [&,profile](int d){const std::string choices[]={"none","friends","all"};int i=profile["nameVisibility"].as_string()=="none"?0:profile["nameVisibility"].as_string()=="all"?2:1;auto b=net::Json::object();b.set("nameVisibility",choices[(i+d+3)%3]);player_social.command("profile",b);}});
-        page.items.back().disabled=!signed_in;
-        page.items.push_back({"Show online to friends", "Share game online status. It may take several minutes to update.", [&,profile]{return on_off(profile["showOnline"].as_bool());}, [&,profile](int){auto b=net::Json::object();b.set("showOnline",!profile["showOnline"].as_bool());player_social.command("profile",b);}});
-        page.items.back().disabled=!signed_in;
-        page.items.push_back({"Friendly Fire HUD", "Show hit and K.O. counts while signed in. Your seat shows your total dealt to teammates. Each teammate shows what they dealt to you.",
-                              [&] { return on_off(settings.show_friendly_fire); },
-                              [&](int) { settings.show_friendly_fire = !settings.show_friendly_fire; changed(); }, {}, !signed_in});
-        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
-        page.items.push_back({"Service information", "DIY Game Lab independently operates accounts, friends and voice; not operated by the original game project.", {}, {}, [] { SDL_OpenURL((net::voice_service::base_url()+"/players#service-information").c_str()); }});
-        page.items.push_back(back_item());
-        return page;
-    };
-    auto voice_access_page = [&] {
-        ui::MenuPage page{"Voice access","DIY Game Lab voice service. A verified player account is required; online status is independent.",{}};
-        const bool working=voice_account.busy,signed_in=!voice_account.access_token().empty();
-        page.items.push_back({"Status","",[&]{return voice_account.display([&](std::string_view text) { return menu.status_text(text); });},{},{},true});
-        page.items.push_back({"Room voice", "", [&] {
-            const auto* room = active_voice();
-            if (!room) return menu.translate("Join a room to use voice");
-            if (!settings.voice_chat || mute) return menu.translate("Voice chat off");
-            if (const auto error = room->voice_status(); !error.empty()) return menu.status_text(error);
-            return menu.translate(voice_transport()->voice_relay_ready() ? "Voice relay ready" : "Waiting for voice relay");
-        }, {}, {}, true});
-        page.items.push_back({"Reset voice access", "Clear this account's old voice ownership. This can affect voice on other devices.", {}, {}, [&] {
-            ui::MenuPage confirm{"Reset voice access", "Old voice credentials will be revoked, but an existing connection may not stop immediately. Gameplay is unaffected.", {}};
-            confirm.items.push_back({"Confirm reset", "Reset voice access for this account.", {}, {}, [&] { voice_account.reset_voice(); menu.pop(); }});
-            confirm.items.push_back(back_item());menu.push(std::move(confirm));
-        }});
-        page.items.back().disabled = working || !signed_in;
-        page.items.push_back(back_item());return page;
-    };
-    std::function<ui::MenuPage()> recent_players_page;
-    recent_players_page = [&] {
-        ui::MenuPage page{"Recently played","Only accounts that shared their name with you. Last 30 days, up to 100 players.",{}};
-        const auto state=player_social.snapshot();
-        page.items.push_back({"Refresh","Update the recent-player list.",{},{},[&]{player_social.command("state");}});
-        if(state["recent"].items().empty())page.items.push_back({"No shared player names yet","Players must share their account name with you while playing together.",{},{},{},true});
-        for(const auto& r:state["recent"].items()){
-            const std::string name=r["username"].as_string(),id=r["id"].as_string(),kind=r["state"].as_string();
-            const std::string status=kind=="accepted"?"Friend":kind=="outgoing"?"Invited":kind=="incoming"?"Request":"Add friend";
-            page.items.push_back({name,"Send a friend request, or accept this player's invitation.",[&menu, status]{return menu.translate(status);},{},[&,name,id,kind]{
-                auto b=net::Json::object();
-                if(kind=="incoming"){b.set("action","accept");b.set("target",id);}
-                else{b.set("action","request");b.set("username",name);}
-                player_social.command("friends",b);
-            }});
-            page.items.back().disabled=kind=="accepted"||kind=="outgoing";
-        }
-        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
-        page.items.push_back(back_item());return page;
-    };
-    std::function<ui::MenuPage()> friends_page;
-    friends_page = [&] {
-        ui::MenuPage page{"Friends","Friends service provided by DIY Game Lab. Sign in to your player account; mutual acceptance is required. Your email is never shared.",{}};
-        const auto state=player_social.snapshot();
-        if(voice_account.access_token().empty())page.items.push_back({"Sign in under Player account","",{},{},{},true});
-        else {
-            page.items.push_back({"Add friend","Enter the other player's fixed account name, including its exact capitalization.",{},{},[&]{ui::MenuPage input{"Player account name","Enter the fixed account name, not a per-game player name.",{}};input.text=std::make_shared<ui::TextInput>();input.text->max_bytes=32;input.text->done=[&](const std::string& name){auto b=net::Json::object();b.set("action","request");b.set("username",name);player_social.command("friends",b);menu.pop();};menu.push(std::move(input));}});
-            page.items.push_back({"Recently played","Players who shared their account name with you while playing together.",{},{},[&]{player_social.command("state");menu.push(recent_players_page());}});
-            page.items.push_back({"Refresh","Update friend list.",{},{},[&]{player_social.command("state");}});
-            page.items.push_back({"Phone app / notifications","Open the installable friends app in your browser.",{},{},[]{SDL_OpenURL((net::voice_service::base_url()+"/players").c_str());}});
-            for(const auto& f:state["friends"].items()) {
-                const std::string id=f["id"].as_string(),name=f["username"].as_string(),kind=f["state"].as_string();
-                const auto status=kind=="incoming"?"Request":kind=="outgoing"?"Pending":f["online"].kind()==net::Json::Kind::Null?"Private":f["online"].as_bool()?"Online":"Offline";
-                page.items.push_back({name,"Open friend actions.",[&menu, status]{return menu.translate(status);},{},[&,id,name,kind,f]{
-                    ui::MenuPage actions{name,"",{}};
-                    auto add=[&](const char* label,const char* action){actions.items.push_back({label,"",{},{},[&,id,action]{auto b=net::Json::object();b.set("action",action);b.set("target",id);player_social.command("friends",b);menu.pop();}});};
-                    if(kind=="incoming")add("Accept","accept");
-                    add(kind=="incoming"?"Reject":kind=="outgoing"?"Cancel request":"Remove friend","remove");
-                    if(kind=="accepted")actions.items.push_back({"Online notifications","",[&, f]{return on_off(f["notifyOnline"].as_bool());},[&,id,f](int){auto b=net::Json::object();b.set("action","notify");b.set("target",id);b.set("enabled",!f["notifyOnline"].as_bool());player_social.command("friends",b);menu.pop();}});
-                    add("Block","block");actions.items.push_back(back_item());menu.push(std::move(actions));
-                }});
-            }
-            for(const auto& f:state["blocks"].items())page.items.push_back({menu.format("Unblock {}", f["username"].as_string()),"",{},{},[&,f]{auto b=net::Json::object();b.set("action","unblock");b.set("target",f["id"].as_string());player_social.command("friends",b);}});
-        }
-        if(!player_social.status().empty())page.items.push_back({player_social.status(),"",{},{},{},true});
-        page.items.push_back(back_item());return page;
-    };
     auto sound_page = [&] {
         ui::MenuPage p{"Sound", "", {}};
         // (each a slider, as players didn't know the effects and the music go past 100%: Left / Right 10% a step, the
@@ -6171,30 +5629,6 @@ int main(int argc, char** argv) {
                                  settings.sound_volume, 200));
         p.items.push_back(volume("Music", "The music board's tunes. 100% is the arcade's level; up to 200%.",
                                  settings.music_volume, 200));
-        p.items.push_back({"Voice chat",
-                           "Voice service provided by DIY Game Lab. On: hear your team and use your voice shortcut. Off: stop both your microphone and team voice playback.",
-                           [&] {
-                               if (mute) return menu.translate("Unavailable");
-                               if (const auto* room = active_voice(); settings.voice_chat && room) {
-                                   if (const auto error = room->voice_status(); !error.empty()) return menu.format("Voice: {}", menu.status_text(error));
-                                   if (!room->voice.error().empty()) return menu.status_text(room->voice.error());
-                               }
-                               return on_off(settings.voice_chat);
-                           },
-                           [&](int) {
-                               if (!mute) {
-                                   settings.voice_chat = !settings.voice_chat;
-                                   changed();
-                               }
-                           }});
-        p.items.push_back({"Voice mode", "Voice service provided by DIY Game Lab. Hold: keep the shortcut pressed. Toggle: press and release to enable, repeat to disable. Only detected speech is sent.",
-                           [&] { return menu.translate(settings.voice_toggle ? "Toggle" : "Hold"); },
-                           [&](int) { settings.voice_toggle = !settings.voice_toggle; changed(); }});
-        p.items.back().disabled_when = [&] { return mute || !settings.voice_chat; };
-        p.items.push_back(tools::voice_volume_item(settings.voice_volume,
-            [&] { return settings.voice_chat && !mute; }, changed));
-        p.items.push_back({"Voice access", "Voice service provided by DIY Game Lab. Voice status and manual reset.",
-                           [&] { return voice_account.display([&](std::string_view text) { return menu.status_text(text); }); }, {}, [&] { menu.push(voice_access_page()); }});
         // The outputs SDL has, by name ("" the default), and how many channels one has.
         auto outputs = [] {
             std::vector<std::string> names{""};
@@ -6219,7 +5653,7 @@ int main(int argc, char** argv) {
              "channels: both pairs to one output, for quad, 5.1 or 7.1 speakers set up in your system (else mixed to stereo). "
              "Two outputs: each pair to an output of its own.",
              [&, channels] {
-                 std::string v = menu.translate(kSpeakerNames[settings.speakers]);
+                 std::string v = kSpeakerNames[settings.speakers];
                  if (settings.speakers == 1) {
                      const int c = channels(settings.front_output);
                      if (c > 0 && c < 4) v += " (" + std::to_string(c) + " here: mixed)";
@@ -6233,7 +5667,7 @@ int main(int argc, char** argv) {
              }});
         auto output_item = [&](const char* label, const char* help, std::string& chosen) {
             return ui::MenuItem{label, help,
-                                [&menu, &chosen] { return chosen.empty() ? menu.translate("Default") : chosen; },
+                                [&chosen] { return chosen.empty() ? std::string("Default") : chosen; },
                                 [&, outputs](int d) {
                                     const std::vector<std::string> names = outputs();
                                     std::size_t at = 0;
@@ -6253,12 +5687,11 @@ int main(int argc, char** argv) {
     // Controls: one page for a player (the menu shows player 1's only; player 2's settings stay, for a second cabinet
     // with --boards 2 or several pads on one computer later). The device at the top picks whose buttons the rows
     // show and set: the keyboard or a connected pad (choosing a pad makes it the player's). Both always play.
-    bool diy_clear_controller = false;
     SDL_JoystickID controls_device = 0; // (0: the keyboard)
     SDL_JoystickID menu_button_held_by = 0;
     auto device_pad = [&]() -> SDL_Gamepad* {
         if (instance_id) {
-            SDL_Gamepad* pad = pairing.active();
+            const auto pad = pairing.active();
             return pad && SDL_GetGamepadID(pad) == controls_device ? pad : nullptr;
         }
         for (SDL_Gamepad* pad : gamepads)
@@ -6266,156 +5699,28 @@ int main(int argc, char** argv) {
         controls_device = 0; // (unplugged: back to the keyboard)
         return nullptr;
     };
-    tools::VoiceMicrophone voice_test_mic;
-    std::string voice_test_status = "Checking microphone";
-    auto menu_pad_input_name = [&](int code, SDL_Gamepad* pad) {
-        return code > 0 ? pad_input_name(code, pad) : menu.translate("None");
-    };
-    auto voice_test_page = [&] {
-        ui::MenuPage page{"Microphone test", "", {}};
-        page.items.push_back({"Microphone", "", [&] { return menu.translate(voice_test_status); }, {}, {}, true});
-        page.items.push_back(back_item());
-        return page;
-    };
-    const auto diy_binding_name = [&](tools::Binding slot, int code, SDL_Gamepad* pad = nullptr) {
-        const auto name = slot.controller ? menu_pad_input_name(code, pad) :
-            (code ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(code))) : menu.translate("None"));
-        const auto problem = tools::diy_binding_problem(settings, slot, code);
-        if (problem.empty()) return name;
-        return name + " (" + menu.translate(problem == "conflicting binding" ? "conflicting binding" : "unavailable") + ")";
-    };
-    const auto commit_binding_edit = [&](tools::Settings next) {
-        if (!test_run && !tools::save_binding_edit(settings_path, next)) return false;
-        settings = std::move(next);
-        return true;
-    };
-    const auto apply_diy_update = [&](bool pad, std::size_t player, bool reset, SDL_JoystickID id, auto make_candidate) {
-        auto candidate = make_candidate(settings);
-        const auto displaced = tools::displaced_diy_bindings(settings, candidate, pad, player, reset);
-        const auto apply = [&, reset, pad](tools::Settings next, const std::vector<tools::Binding>& removed) {
-            for (const auto slot : removed) tools::write_binding(next, slot, 0);
-            if (!commit_binding_edit(std::move(next))) return;
-            if (reset && pad) menu_button_held_by = 0;
-            menu.refresh();
-        };
-        if (displaced.empty()) {
-            apply(std::move(candidate), displaced);
-            return;
-        }
-        auto prompt = menu.translate(reset ? "Restoring defaults will clear these bindings:" :
-            "Restoring left stick movement will clear these bindings:");
-        for (std::size_t i = 0; i < displaced.size(); ++i) {
-            const auto slot = displaced[i];
-            const auto input = diy_binding_name(slot, tools::binding_value(settings, slot),
-                id ? SDL_GetGamepadFromID(id) : nullptr);
-            prompt += (i ? ", " : " ") + menu.translate(tools::binding_label(slot)) + " (" + input + ")";
-        }
-        const auto reviewed = tools::binding_codes(settings, displaced);
-        const auto source = pad ? settings.pad_buttons[player] : settings.keys[player];
-        const tools::ControllerBindingReview controller(id ? SDL_GetGamepadFromID(id) : nullptr,
-            controller_mappings.for_device(id));
-        tools::confirm_binding_change(menu, prompt, [&, make_candidate, apply, pad, player, reset, id, displaced, reviewed, source, controller] {
-            if (id && (controller.id != id || !controller.current(player_pads(), player, controller_mappings.for_device(id)))) {
-                shared.say("CONTROLLER CHANGED. TRY AGAIN");
-                return;
-            }
-            auto next = make_candidate(settings);
-            if ((pad ? settings.pad_buttons[player] : settings.keys[player]) == source &&
-                tools::binding_codes(settings, displaced) == reviewed &&
-                tools::displaced_diy_bindings(settings, next, pad, player, reset) == displaced)
-                apply(std::move(next), displaced);
-            else shared.say("BINDINGS CHANGED. TRY AGAIN");
-        });
-    };
-    // Use the existing Menu capture and page stack. A confirmed transfer saves one complete change.
-    const auto set_binding = [&](tools::Binding target, int code, std::string input, SDL_JoystickID id = 0) {
-        const auto fixed = tools::fixed_diy_input(settings, target, code);
-        if (!fixed.empty()) {
-            menu.set_capture_prompt(menu.translate(std::string(fixed)));
-            return false;
-        }
-        const auto owners = tools::binding_owners(settings, target, code);
-        auto candidate = tools::binding_change(settings, target, code, owners);
-        if (!candidate) {
-            menu.set_capture_prompt(menu.translate("That control is reserved or unavailable."));
-            return false;
-        }
-        const auto displaced = tools::displaced_diy_bindings(settings, *candidate, target.controller, target.player, false);
-        const auto apply = [&, target, code, id, displaced](tools::Settings next) {
-            for (const auto slot : displaced) tools::write_binding(next, slot, 0);
-            if (!commit_binding_edit(std::move(next))) return false;
-            if (target.kind == tools::BindingKind::menu)
-                menu_button_held_by = id && pad_input_held(SDL_GetGamepadFromID(id), code) ? id : 0;
-            else if (!settings.pad_menu_button) menu_button_held_by = 0;
-            return true;
-        };
-        if (owners.empty() && displaced.empty()) return apply(std::move(*candidate));
-        const auto old_code = tools::binding_value(settings, target);
-        const auto reviewed = tools::binding_codes(settings, displaced);
-        const tools::ControllerBindingReview controller(id ? SDL_GetGamepadFromID(id) : nullptr,
-            controller_mappings.for_device(id));
-        const auto confirm = [&, target, code, id, owners, displaced, apply, old_code, reviewed, controller] {
-            if (id && (controller.id != id || !controller.current(player_pads(), target.player, controller_mappings.for_device(id)))) {
-                shared.say("CONTROLLER CHANGED. TRY AGAIN");
-                return;
-            }
-            auto next = tools::binding_change(settings, target, code, owners);
-            if (next && tools::binding_value(settings, target) == old_code && tools::binding_codes(settings, displaced) == reviewed &&
-                tools::displaced_diy_bindings(settings, *next, target.controller, target.player, false) == displaced)
-                apply(std::move(*next));
-            else shared.say("BINDINGS CHANGED. TRY AGAIN");
-        };
-        if (displaced.empty()) tools::confirm_binding(menu, input, target, owners, confirm);
-        else {
-            auto removed = owners;
-            removed.insert(removed.end(), displaced.begin(), displaced.end());
-            tools::confirm_binding_change(menu, menu.translate("Changing this input will clear these bindings:") +
-                " " + tools::binding_labels(menu, removed), confirm);
-        }
-        return true;
-    };
-    const auto capture_binding = [&](tools::Binding target, SDL_JoystickID id = 0, bool either = false) {
-        const auto label = menu.translate(tools::binding_label(target));
-        menu.capture(menu.translate("Press an input for ") + label + menu.translate(" (Esc: cancel)"),
-            [&, target, id, either](const SDL_Event& e) {
-                auto slot = target;
-                if (either) slot.controller = e.type != SDL_EVENT_KEY_DOWN;
-                if (!slot.controller) {
-                    const int key = tools::keyboard_binding_input(e);
-                    return key && set_binding(slot, key, SDL_GetScancodeName(static_cast<SDL_Scancode>(key)));
-                }
-                SDL_Gamepad* pad = either ? player_pads()[0] : (id ? SDL_GetGamepadFromID(id) : nullptr);
-                if (!pad) return false;
-                const auto source = SDL_GetGamepadID(pad);
-                const bool axes = slot.kind != tools::BindingKind::menu && slot.kind != tools::BindingKind::hotkey;
-                const int code = tools::binding_input(e, source, axes);
-                if (code == tools::pad_button(SDL_GAMEPAD_BUTTON_GUIDE) ||
-                    (slot.kind == tools::BindingKind::menu && code == tools::pad_button(SDL_GAMEPAD_BUTTON_EAST))) return true;
-                return code && set_binding(slot, code, menu_pad_input_name(code, pad), source);
-            });
-    };
     auto controls_page = [&](std::size_t player) {
         ui::MenuPage p{"Controls", "Enter: change. Delete: none.", {}};
         p.items.push_back(
             {"Device",
              "The keyboard or a pad: whose buttons to set below. Both play; the pad chosen here is this player's. A pad's "
-             "left stick moves too. Esc opens the menu.",
+             "left stick moves too, and Guide (or Back + Start) opens the menu.",
              [&] {
                  SDL_Gamepad* pad = device_pad();
                  if (pad) {
                      const char* name = SDL_GetGamepadName(pad);
                      return std::string(name ? name : "Pad");
                  }
-                 return std::string(instance_id == 0 && gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
+                 return std::string(gamepads.empty() ? "Keyboard (no pad connected)" : "Keyboard");
              },
              [&, player](int d) {
+                 device_pad();
                  if (instance_id) {
-                     SDL_Gamepad* pad = pairing.active();
-                     controls_device = pad && !device_pad() ? SDL_GetGamepadID(pad) : 0;
+                     const auto pad = pairing.active();
+                     controls_device = !controls_device && pad ? SDL_GetGamepadID(pad) : 0;
                      menu.refresh();
                      return;
                  }
-                 device_pad();
                  // The keyboard, then each connected pad, round.
                  const auto n = static_cast<int>(gamepads.size()) + 1;
                  int at = 0;
@@ -6424,98 +5729,147 @@ int main(int argc, char** argv) {
                  at = (at + d + n) % n;
                  controls_device = at == 0 ? 0 : SDL_GetGamepadID(gamepads[static_cast<std::size_t>(at - 1)]);
                  if (at > 0) {
-                     settings.pads[player] = tools::pad_guid(gamepads[static_cast<std::size_t>(at - 1)]);
+                     const auto pad = gamepads[static_cast<std::size_t>(at - 1)];
+                     for (auto& selected : selected_pad_ids)
+                         if (selected == controls_device) selected = 0;
                      selected_pad_ids[player] = controls_device;
+                     settings.pads[player] = tools::controller_guid(pad);
                      changed();
                  }
                  menu.refresh();
              }});
-        if (instance_id) p.items.push_back({"Re-pair controller", "Release the current controller and pair again in this window.",
-                                           {}, {}, [&] {
-                                               pairing.reset();
-                                               pad_waiting_for_neutral = false;
-                                               pairing_detail.clear();
-                                               controls_device = 0;
-                                               menu.close();
-                                           }});
+        if (instance_id) {
+            p.items.push_back({"Re-pair controller", "Release this window's controller and choose another.", {}, {}, [&] {
+                pairing.reset();
+                controls_device = 0;
+                menu_button_held_by = 0;
+                pairing_title("Press any button on your controller");
+                menu.refresh();
+            }});
+        }
         for (std::size_t a = 0; a < tools::kActions; ++a) {
-            const bool appeal = a >= tools::kFirstAppeal;
-            const char* help = "";
-            if (a == static_cast<std::size_t>(tools::Action::Lightning))
-                help = "Hold one key or pad button to press Beat, Charge and Jump together.";
-            else if (a == static_cast<std::size_t>(tools::Action::SPTaunt))
-                help = "Perform the arcade taunt. Uses one Special Item.";
-            else if (appeal)
-                help = "Perform the arcade gesture with one press.";
             p.items.push_back(
-                {tools::kActionNames[a], help,
+                {tools::kActionNames[a], "",
                  [&, player, a] {
-                     if (SDL_Gamepad* pad = device_pad())
-                         return diy_binding_name({tools::BindingKind::action, true, player, a}, settings.pad_buttons[player][a], pad);
-                     return diy_binding_name({tools::BindingKind::action, false, player, a}, settings.keys[player][a]);
+                     if (SDL_Gamepad* pad = device_pad()) return pad_input_name(settings.pad_buttons[player][a], pad);
+                     const int key = settings.keys[player][a];
+                     return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : std::string("None");
                  },
                  {},
                  [&, player, a] {
-                     const bool controller = device_pad() != nullptr;
-                     capture_binding({tools::BindingKind::action, controller, player, a}, controller ? controls_device : 0);
+                     const std::string action = tools::kActionNames[a];
+                     if (!device_pad()) {
+                         menu.capture("Press a key for " + action + " (Esc: cancel)", [&, player, a](const SDL_Event& e) {
+                             if (e.type != SDL_EVENT_KEY_DOWN) return false;
+                             if (tools::reserved_key(e.key.scancode)) {
+                                 shared.say("THE WINDOW KEEPS THAT KEY");
+                                 return false;
+                             }
+                             if (tools::key_hotkey_used(settings, e.key.scancode)) {
+                                 shared.say("KEY USED BY A HOTKEY");
+                                 return false;
+                             }
+                             settings.keys[player][a] = e.key.scancode;
+                             changed();
+                             return true;
+                         });
+                         return;
+                     }
+                     const SDL_JoystickID id = controls_device;
+                     menu.capture("Press a button for " + action + " (Guide or Esc: cancel)",
+                                  [&, player, a, id](const SDL_Event& e) {
+                                      int code = 0;
+                                      if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == id) {
+                                          if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
+                                          code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
+                                      } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.which == id &&
+                                                 (e.gaxis.value > 24000 || e.gaxis.value < -24000)) {
+                                          code = tools::pad_axis(static_cast<SDL_GamepadAxis>(e.gaxis.axis), e.gaxis.value > 0);
+                                      }
+                                      if (code == 0) return false;
+                                      if (code == settings.pad_menu_button) {
+                                          shared.say("BUTTON OPENS THE MENU");
+                                          return false;
+                                      }
+                                      if (tools::pad_hotkey_used(settings, code)) {
+                                          shared.say("BUTTON USED BY A HOTKEY");
+                                          return false;
+                                      }
+                                      settings.pad_buttons[player][a] = code;
+                                      changed();
+                                      return true;
+                                  });
                  },
                  false,
                  [&, player, a] {
-                     const bool pad = device_pad() != nullptr;
-                     const tools::Binding slot{tools::BindingKind::action, pad, player, a};
-                     apply_diy_update(pad, player, false, pad ? controls_device : 0, [slot](tools::Settings next) {
-                         tools::write_binding(next, slot, 0);
-                         return next;
-                     });
+                     if (device_pad()) settings.pad_buttons[player][a] = 0;
+                     else settings.keys[player][a] = 0;
+                     changed();
                  }});
         }
-        p.items.push_back({"Push-to-talk",
-                           "Set the shortcut for the selected device. Enter or A changes it. Delete or Y clears it.",
-                           [&, player] {
-                               if (SDL_Gamepad* pad = device_pad())
-                                   return diy_binding_name({tools::BindingKind::voice, true, player},
-                                       settings.voice_pad_player == static_cast<int>(player) ? settings.voice_button : 0, pad);
-                               return diy_binding_name({tools::BindingKind::voice, false}, settings.voice_key);
-                           },
-                           {}, [&, player] {
-                               const bool controller = device_pad() != nullptr;
-                               capture_binding({tools::BindingKind::voice, controller, controller ? player : 0},
-                                   controller ? controls_device : 0);
-                           }, false, [&, player] {
-                               auto next = settings;
-                               if (device_pad()) {
-                                   if (settings.voice_pad_player != static_cast<int>(player)) return;
-                                   next.voice_button = 0;
-                               } else next.voice_key = 0;
-                               commit_binding_edit(std::move(next));
-                           }});
-        p.items.push_back({"Microphone test", "Check whether the microphone picks up your voice.",
-                           {}, {}, [&] { menu.push(voice_test_page()); }});
+        for (std::size_t action = 0; action < tools::kDiyPadActionNames.size(); ++action) {
+            p.items.push_back({tools::kDiyPadActionNames[action], "Choose a controller and bind an unused button or trigger.",
+                [&, player, action] {
+                    const int code = settings.diy_pad_actions[player][action];
+                    return code && device_pad() && tools::diy_pad_input_allowed(settings, code)
+                        ? pad_input_name(code, device_pad()) : std::string("None");
+                }, {}, [&, player, action] {
+                    if (!device_pad()) return;
+                    const auto id = controls_device;
+                    menu.capture("Press a controller button or trigger (Guide or Esc: cancel)", [&, player, action, id](const SDL_Event& e) {
+                        int code = 0;
+                        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == id) {
+                            const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
+                            if (button == SDL_GAMEPAD_BUTTON_GUIDE) return true;
+                            code = tools::pad_button(button);
+                        } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.which == id && e.gaxis.value > 24000) {
+                            const auto axis = static_cast<SDL_GamepadAxis>(e.gaxis.axis);
+                            if (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+                                code = tools::pad_axis(axis, true);
+                        }
+                        if (!code) return false;
+                        if (!tools::diy_pad_input_allowed(settings, code)) {
+                            shared.say("BUTTON ALREADY USED");
+                            return false;
+                        }
+                        auto& shortcuts = settings.diy_pad_actions[player];
+                        for (auto& bound : shortcuts)
+                            if (bound == code) bound = 0;
+                        shortcuts[action] = code;
+                        changed();
+                        return true;
+                    });
+                }, false, [&, player, action] {
+                    if (!device_pad()) return;
+                    settings.diy_pad_actions[player][action] = 0;
+                    changed();
+                }});
+        }
         // The window's hotkeys, the same for every player (issue 44): the keyboard's keys, or with a pad chosen, the
-        // buttons usable on a player's pad when free. Esc is always available.
+        // buttons that do the same on any player's pad. The menu's key is always Esc (it can't be lost); a pad's menu
+        // button (PR 48's) opens and closes it too, as Guide (or Back + Start) does.
         p.items.push_back(
                 {"Menu",
-                 "Opens and closes the menu. Esc always works. On a controller choose an unused button. Delete (pad: Y): none.",
+                 "Opens and closes the menu. The keyboard's is always Esc. A pad: Guide, or Back + Start, always do; "
+                 "set one more button here (any player's pad; not one that moves in the menu, nor an action's or a "
+                 "hotkey's). Delete (pad: Y): none.",
                  [&] {
                      if (!device_pad()) return std::string("Esc");
-                     return settings.pad_menu_button ? menu_pad_input_name(settings.pad_menu_button, device_pad()) : menu.translate("None");
+                     return settings.pad_menu_button ? pad_input_name(settings.pad_menu_button, device_pad()) : std::string("None");
                  },
                  {},
-                 [&, player] {
+                 [&] {
                      if (!device_pad()) {
                          shared.say("ESC ALWAYS OPENS THE MENU");
                          return;
                      }
                      const SDL_JoystickID id = controls_device;
-                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id, player](const SDL_Event& e) {
+                     menu.capture("Press a button for the menu (B or Esc: cancel)", [&, id](const SDL_Event& e) {
                          if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
                          const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
                          if (button == SDL_GAMEPAD_BUTTON_EAST) return true;
                          const int code = tools::pad_button(button);
-                         const tools::Binding target{tools::BindingKind::menu, true, player};
-                         if (!tools::binding_owners(settings, target, code).empty())
-                             return set_binding(target, code, menu_pad_input_name(code, device_pad()), id);
-                         if (!tools::menu_button_allowed(settings, code)) {
+                         if (!tools::menu_button_allowed(settings, code)) { // (any player's action, a hotkey's too)
                              shared.say("BUTTON ALREADY USED");
                              return false;
                          }
@@ -6538,24 +5892,21 @@ int main(int argc, char** argv) {
             "Opens your saves, newest first: Enter loads one.",
             "A picture of the game as the window draws it, into the screenshots folder."};
         for (std::size_t h = 0; h < tools::kHotkeys; ++h) {
-            const char* name = tools::kHotkeyNames[h];
+            const std::string name = tools::kHotkeyNames[h];
             p.items.push_back(
                 {name,
-                 menu.translate(kHotkeyHelp[h]) +
-                     menu.translate(" A key, or with a pad chosen above, a button (any player's pad); not an action's. Delete (pad: Y): none."),
+                 std::string(kHotkeyHelp[h]) +
+                     " A key, or with a pad chosen above, a button (any player's pad); not an action's. Delete (pad: Y): none.",
                  [&, h] {
-                     if (SDL_Gamepad* pad = device_pad()) return menu_pad_input_name(settings.hotkey_pads[h], pad);
+                     if (SDL_Gamepad* pad = device_pad()) return pad_input_name(settings.hotkey_pads[h], pad);
                      const int key = settings.hotkey_keys[h];
-                     return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : menu.translate("None");
+                     return key > 0 ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))) : std::string("None");
                  },
                  {},
-                 [&, h, name, player] {
+                 [&, h, name] {
                      if (!device_pad()) {
-                         menu.capture(menu.translate("Press a key for ") + menu.translate(name) + menu.translate(" (Esc: cancel)"), [&, h](const SDL_Event& e) {
+                         menu.capture("Press a key for " + name + " (Esc: cancel)", [&, h](const SDL_Event& e) {
                              if (e.type != SDL_EVENT_KEY_DOWN) return false;
-                             const tools::Binding target{tools::BindingKind::hotkey, false, 0, h};
-                             if (!tools::binding_owners(settings, target, e.key.scancode).empty())
-                                 return set_binding(target, e.key.scancode, SDL_GetScancodeName(e.key.scancode));
                              if (!tools::hotkey_key_allowed(settings, h, e.key.scancode)) {
                                  shared.say(tools::reserved_key(e.key.scancode) ? "THE WINDOW KEEPS THAT KEY" : "KEY ALREADY USED");
                                  return false;
@@ -6567,13 +5918,10 @@ int main(int argc, char** argv) {
                          return;
                      }
                      const SDL_JoystickID id = controls_device;
-                     menu.capture(menu.translate("Press a button for ") + menu.translate(name) + menu.translate(" (Guide or Esc: cancel)"), [&, h, id, player](const SDL_Event& e) {
+                     menu.capture("Press a button for " + name + " (Guide or Esc: cancel)", [&, h, id](const SDL_Event& e) {
                          if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.gbutton.which != id) return false;
                          if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) return true; // (cancelled)
                          const int code = tools::pad_button(static_cast<SDL_GamepadButton>(e.gbutton.button));
-                         const tools::Binding target{tools::BindingKind::hotkey, true, player, h};
-                         if (!tools::binding_owners(settings, target, code).empty())
-                             return set_binding(target, code, menu_pad_input_name(code, device_pad()), id);
                          if (!tools::hotkey_pad_allowed(settings, h, code)) {
                              shared.say("BUTTON ALREADY USED");
                              return false;
@@ -6591,10 +5939,21 @@ int main(int argc, char** argv) {
                  }});
         }
         p.items.push_back({"Reset to defaults", "This device's buttons and hotkeys as they were.", {}, {}, [&, player] {
-                               const bool pad = device_pad() != nullptr;
-                               apply_diy_update(pad, player, true, pad ? controls_device : 0, [pad, player](tools::Settings next) {
-                                   return tools::original_binding_defaults(std::move(next), pad, player);
-                               });
+                               if (device_pad()) {
+                                   settings.pad_buttons[player] = tools::Settings::defaults().pad_buttons[player];
+                                   settings.pad_menu_button = 0;
+                                   settings.hotkey_pads = {};
+                                   menu_button_held_by = 0;
+                               } else {
+                                   settings.keys[player] = tools::Settings::defaults().keys[player];
+                                   // (the hotkeys' own keys, unless the other player's keys have one)
+                                   settings.hotkey_keys = {};
+                                   for (std::size_t h = 0; h < tools::kHotkeys; ++h)
+                                       if (tools::hotkey_key_allowed(settings, h, tools::kDefaultHotkeys[h]))
+                                           settings.hotkey_keys[h] = tools::kDefaultHotkeys[h];
+                               }
+                               changed();
+                               menu.refresh();
                            }});
         p.items.push_back(back_item());
         return p;
@@ -6624,7 +5983,7 @@ int main(int argc, char** argv) {
             p.items.push_back({"Difficulty", "How hard the enemies fight (the test menu's GAME DIFFICULTY).",
                                [&] {
                                    const int d = tools::ArcadeSettings{arcade_words}.difficulty();
-                                   return d >= 0 && d < 5 ? menu.translate(tools::ArcadeSettings::kDifficultyNames[static_cast<std::size_t>(d)])
+                                   return d >= 0 && d < 5 ? std::string(tools::ArcadeSettings::kDifficultyNames[static_cast<std::size_t>(d)])
                                                           : std::string("-");
                                },
                                [&](int d) {
@@ -6639,7 +5998,7 @@ int main(int argc, char** argv) {
                                "game's own setting, which its test menu shows but doesn't let the operator change.",
                                [&] {
                                    const int c = tools::ArcadeSettings{arcade_words}.country();
-                                   return c >= 1 && c <= 4 ? menu.translate(tools::ArcadeSettings::kCountryNames[static_cast<std::size_t>(c)])
+                                   return c >= 1 && c <= 4 ? std::string(tools::ArcadeSettings::kCountryNames[static_cast<std::size_t>(c)])
                                                            : std::string("-");
                                },
                                [&](int d) {
@@ -6700,14 +6059,12 @@ int main(int argc, char** argv) {
             pick->path = files && files[0] ? std::string(files[0]) : std::string();
         };
         static const SDL_DialogFileFilter kZip[] = {{"Zip files", "zip"}, {"All files", "*"}};
-        static constexpr SDL_DialogFileFilter kZipChinese[] = {{"ZIP 檔案", "zip"}, {"所有檔案", "*"}};
-        const auto* filters = menu.language() == ui::MenuLanguage::traditional_chinese ? kZipChinese : kZip;
-        SDL_ShowOpenFileDialog(answer, &rom_pick, window, filters, 2, nullptr, false);
+        SDL_ShowOpenFileDialog(answer, &rom_pick, window, kZip, 2, nullptr, false);
     };
     auto rom_page = [&] {
         ui::MenuPage p{"ROM set", "", {}};
         p.items.push_back({"In use", "", [&] {
-                               if (!rom_pick.status.empty()) return menu.status_text(rom_pick.status);
+                               if (!rom_pick.status.empty()) return rom_pick.status;
                                return path_utf8(utf8_path(rom_in_use).filename());
                            },
                            {}, {}, true});
@@ -6727,10 +6084,10 @@ int main(int argc, char** argv) {
                            },
                            {}, {}, true});
         p.items.push_back({"Choose its folder",
-                           jit_cache_in_use.empty()
-                               ? menu.translate("Where the game translated from the ROM set is kept (about 12 MB). Used from the next start, translated there again.")
-                               : menu.format("Where the game translated from the ROM set is kept (about 12 MB), now {}. Used from the next start, translated there again.",
-                                             short_path(jit_cache_in_use.parent_path())),
+                           "Where the game translated from the ROM set is kept (about 12 MB)" +
+                               (jit_cache_in_use.empty() ? std::string()
+                                                         : ", now " + short_path(jit_cache_in_use.parent_path())) +
+                               ". Used from the next start, translated there again.",
                            {}, {}, [&] {
                                auto answer = +[](void* u, const char* const* files, int) {
                                    auto* pick = static_cast<RomPick*>(u);
@@ -6743,8 +6100,11 @@ int main(int argc, char** argv) {
         p.items.push_back(back_item());
         return p;
     };
-    // The player's report is posted to the DIY Game Lab GitHub repository.
-    // Login, sending and viewing each run outside the window thread.
+    // Report a problem (src/net/report.hpp, tools/player_report.hpp; the owner's design, 2026-11-09): a GitHub issue on
+    // the project's repository, the player's words and the computer's details in it, the logs in its comments. Logged in
+    // to GitHub from here: the player's own issue; else the lobby's bot opens it ("Reported by @name" if they gave
+    // one). Or the old way: a zip, attached by hand. Sending and logging in run on threads of their own; the menu is
+    // brought up to date when they say something (`changed`).
     struct ReportState {
         std::mutex lock;
         std::string words;              // what the player wrote
@@ -6759,8 +6119,8 @@ int main(int argc, char** argv) {
         std::atomic<bool> busy{false}, logging_in{false}, changed{false};
     };
     auto report_state = std::make_shared<ReportState>();
-    const std::string login_file = report_folder + "diygamelab-report-github-login.txt"; // (the login's GitHub name, then its token)
-    if (std::FILE* f = net::report::can_log_in() ? tools::report::detail::open(login_file, "rb") : nullptr) {
+    const std::string login_file = report_folder + "github-login.txt"; // (the login's GitHub name, then its token)
+    if (std::FILE* f = tools::report::detail::open(login_file, "rb")) {
         auto trimmed = [](std::string s) {
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
             return s;
@@ -6782,17 +6142,14 @@ int main(int argc, char** argv) {
     };
     // A report saved as a zip: said on a page of its own (no window of the system's: the same on every device), its
     // name and folder; the path can be copied, and on a computer the folder opened.
-    auto replay_label = [&](const tools::report::ReportReplay& replay) {
-        return replay.label([&](std::string_view text) { return menu.translate(text); });
-    };
-    auto saved_page = [&](const std::filesystem::path& zip, const std::string& replay_status) {
+    auto saved_page = [&](const std::filesystem::path& zip) {
         ui::MenuPage p{"Report saved",
-                       "Review the ZIP first, then email it to support@diygamelab.com if you want to share it.",
+                       "Attach the zip to a bug report on the project's GitHub page (Issues > New issue), and say what "
+                       "happened. Your last network game's recording, if any, is in it locked: only the project's owner can open it.",
                        {}};
         const std::string name = path_utf8(zip.filename()), folder = path_utf8(zip.parent_path());
         p.items.push_back({"File", "", [name] { return name; }, {}, {}, true});
         p.items.push_back({"In", "", [folder] { return short_path(tools::report::detail::utf8(folder)); }, {}, {}, true});
-        p.items.push_back({"Replay", "", [replay_status] { return replay_status; }, {}, {}, true});
         p.items.push_back({"Copy its path", "The zip's whole path, to paste where you attach it.", {}, {}, [&, path = path_utf8(zip)] {
                                SDL_SetClipboardText(path.c_str());
                                shared.say("THE ZIP'S PATH COPIED", 4);
@@ -6807,187 +6164,26 @@ int main(int argc, char** argv) {
         p.items.push_back(back_item());
         return p;
     };
-    auto report_replay_key = tools::lock::key_from_hex(SPIKEOUT_MANUAL_REPORT_PUBLIC_KEY);
-    if (!report_replay_key) report_replay_key = tools::lock::owner_key();
-    auto save_report_zip = [&](const tools::report::ReportReplay* replay, std::string no_replay = {}) {
+    auto save_report_zip = [&] {
         std::string words;
         {
             std::lock_guard guard(report_state->lock);
             words = report_state->words;
         }
-        auto report = tools::report::make_report(report_folder, report_about(), words, replay, report_replay_key,
-                                                 std::move(no_replay));
-        if (report.zip.empty()) {
+        const std::filesystem::path zip = tools::report::make_report(report_folder, report_about(), words);
+        if (zip.empty()) {
             shared.say("CAN'T WRITE THE REPORT IN THE DATA FOLDER", 6);
             return;
         }
-        std::printf("spikeout: report written: %s\n", path_utf8(report.zip).c_str());
-        menu.push(saved_page(report.zip, replay && report.attached ? replay_label(*replay) : menu.translate(report.replay_status)));
-    };
-    auto select_report_replay = [&] {
-        const auto replays = tools::report::report_replays(report_folder);
-        const std::string unavailable = replays.empty() ? "No complete network replay found"
-            : !report_replay_key ? "Replay encryption key unavailable" : "";
-        ui::MenuPage p{"Save report ZIP", menu.translate(unavailable.empty() ? "Select the network game you want to report." : unavailable), {}};
-        if (unavailable.empty()) {
-            for (const auto& replay : replays)
-                p.items.push_back({replay_label(replay), "Save the report with this encrypted replay.", {}, {},
-                                   [&, replay] { save_report_zip(&replay); }});
-            p.initial_selection = 0;
-        }
-        p.items.push_back({"Save without replay", "", {}, {}, [&, unavailable] { save_report_zip(nullptr, unavailable); }});
-        p.items.push_back(back_item());
-        menu.push(std::move(p));
-    };
-    tools::support_report::Sender support;
-    tools::support_report::Sender automatic_support;
-    const bool automatic_support_available = net::report::support_available() &&
-        (!test_run || std::getenv("SPIKEOUT_TEST_SUPPORT_URL"));
-    struct DeferredReports {
-        std::mutex lock;
-        std::deque<Shared::CommunicationReport> pending;
-    };
-    const auto deferred_reports = std::make_shared<DeferredReports>();
-    auto send_communication_report = [&](tools::support_report::Sender& sender) {
-        if (!automatic_support_available || settings.send_reports < 1 || sender.status->busy) return false;
-        Shared::CommunicationReport report;
-        {
-            std::lock_guard guard(shared.recordings_lock);
-            std::lock_guard deferred_lock(deferred_reports->lock);
-            if (!deferred_reports->pending.empty()) {
-                report = std::move(deferred_reports->pending.front());
-                deferred_reports->pending.pop_front();
-            } else {
-                if (shared.communication_reports.empty()) return false;
-                report = std::move(shared.communication_reports.front());
-                shared.communication_reports.pop_front();
-            }
-        }
-        const std::string match = tools::support_report::new_id();
-        if (match.empty()) return false;
-        tools::support_report::Delivery delivery;
-        delivery.automatic = delivery.final = true;
-        delivery.game = report.game;
-        delivery.recording = report.replay ? report.replay->inputs.stem().string() : "logs";
-        sender.send(report_folder, match, report.replay, std::move(delivery), report_replay_key,
-                    report_about() + tools::report::system_lines() + tools::report::controllers_now() +
-                        "\nNetwork Play room/round/seat " + report.game + "\n",
-                    report.detail, net::kVersion, automatic_idle, [deferred_reports, report] {
-                        std::lock_guard lock(deferred_reports->lock);
-                        deferred_reports->pending.push_back(report);
-                    });
-        return true;
-    };
-    std::deque<std::string> automatic_retries;
-    auto collect_communication_retries = [&] {
-        using namespace tools::support_report;
-        if (!automatic_support_available || settings.send_reports < 1 || automatic_support.status->busy || support.status->busy)
-            return;
-        const auto root = case_path(report_folder, "");
-        std::error_code ec;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto match = it->path().filename().string();
-            if (!valid_id(match)) continue;
-            const auto pending = read(it->path() / "pending");
-            if (pending.automatic && std::find(automatic_retries.begin(), automatic_retries.end(), match) == automatic_retries.end())
-                automatic_retries.push_back(match);
-        }
-    };
-    auto retry_communication_report = [&] {
-        if (!automatic_support_available || settings.send_reports < 1 || automatic_retries.empty()) return;
-        const auto match = std::move(automatic_retries.front());
-        automatic_retries.pop_front();
-        automatic_support.send(report_folder, match, std::nullopt, {}, {}, {}, {}, net::kVersion, automatic_idle);
-    };
-    bool support_refresh_needed = false;
-    const auto support_send = [&](const std::string& match, std::optional<tools::report::ReportReplay> replay,
-                                  tools::support_report::Delivery current) {
-        std::string words;
-        {
-            std::lock_guard guard(report_state->lock);
-            words = report_state->words;
-        }
-        if (support.status->busy || automatic_support.status->busy) return;
-        support.send(report_folder, match, std::move(replay), std::move(current), report_replay_key,
-                     report_about() + tools::report::system_lines() + tools::report::controllers_now(),
-                     std::move(words), net::kVersion);
-        support_refresh_needed = true;
-        ui::MenuPage page{"Report delivery", "Select Back, or press Esc / B.", {}};
-        page.items.push_back({"Status", "", [&menu, state = support.status] {
-            std::lock_guard guard(state->lock);
-            return menu.status_text(state->text);
-        }, {}, {}, true});
-        page.items.push_back(back_item());
-        page.initial_selection = 0; // Repeated confirmation presses stay on the receipt until the player moves.
-        menu.push(std::move(page));
-    };
-    auto support_page = [&] {
-        using namespace tools::support_report;
-        ui::MenuPage p{"Send a problem report",
-            "Send diagnostic logs, recent crash data and the selected encrypted replay privately to DIY Game Lab.", {}};
-        const bool sending = support.status->busy || automatic_support.status->busy;
-        {
-            std::lock_guard guard(support.status->lock);
-            if (!support.status->text.empty())
-                p.items.push_back({menu.status_text(support.status->text), "", {}, {}, {}, true});
-        }
-        std::string active;
-        {
-            std::lock_guard guard(shared.recordings_lock);
-            active = shared.support_match;
-        }
-        std::set<std::string> listed;
-        for (const auto& replay : tools::report::report_replays(report_folder)) {
-            const auto match = match_for(replay.inputs);
-            if (match.empty() || !listed.insert(match).second) continue;
-            const auto directory = case_path(report_folder, match);
-            if (!read(directory / "pending").request.empty()) continue;
-            const auto received = read(directory / "received");
-            const auto inputs = tools::report::detail::read_all(replay.inputs);
-            Delivery current;
-            current.recording = replay.inputs.stem().string();
-            current.game = game_for(replay.inputs);
-            current.final = match != active;
-            const bool ready = tools::net_record::complete_size(inputs, &current.first, &current.last) && report_replay_key;
-            std::string text = !ready ? menu.translate("Replay unavailable") : menu.format("Frames {}", range(current));
-            if (received.number) {
-                text += menu.format(" / #{} received {}", received.number, received.confirmed_at);
-                if (received.final) text += menu.translate(" / Final recording received");
-            }
-            const bool can_send = !sending && ready && has_new_data(received, current);
-            p.items.push_back({replay_label(replay), text,
-                [received] { return received.final ? "Received" : received.number ? "Supplement" : "Send"; }, {},
-                [&, match, replay, current] { support_send(match, replay, current); }, !can_send});
-        }
-        std::error_code ec;
-        const auto root = case_path(report_folder, "");
-        for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto match = it->path().filename().string();
-            if (!valid_id(match)) continue;
-            const auto pending = read(it->path() / "pending");
-            if (pending.request.empty()) continue;
-            p.items.push_back({menu.format("Retry {}", pending.recording), "Send the same saved ZIP and recover its confirmation.", {}, {},
-                [&, match] { support_send(match, std::nullopt, {}); }, sending});
-        }
-        p.items.push_back({"Send logs only", "Send diagnostic logs for a startup, controller or other problem without a replay.", {}, {},
-            [&] {
-                const auto match = new_id();
-                if (!match.empty()) {
-                    Delivery current;
-                    current.recording = "logs";
-                    current.final = true;
-                    support_send(match, std::nullopt, current);
-                }
-            }, sending});
-        p.items.push_back(back_item());
-        return p;
+        std::printf("spikeout: report written: %s\n", path_utf8(zip).c_str());
+        menu.push(saved_page(zip));
     };
     // GitHub's device flow, on a page: the address and the code; back to the report by itself once logged in.
     auto login_page = [&] {
         ui::MenuPage p{"Log in to GitHub",
                        "On your phone: scan the code below, or go to the address, then type the code and say yes. GitHub's "
-                       "own page asks you: the game never sees your password, and publishes issues as you on the "
-                       "DIY Game Lab repository.",
+                       "own page asks you: the game never sees your password, and may only open issues on this project's "
+                       "page, as you.",
                        {}};
         {
             std::lock_guard guard(report_state->lock);
@@ -7011,9 +6207,9 @@ int main(int argc, char** argv) {
                                SDL_SetClipboardText(st->login_code.c_str());
                                SDL_OpenURL(st->login_page.c_str());
                            }});
-        p.items.push_back({"", "", [&menu, st = report_state] {
+        p.items.push_back({"", "", [st = report_state] {
                                std::lock_guard guard(st->lock);
-                               return menu.status_text(st->login_status);
+                               return st->login_status;
                            },
                            {}, {}, true});
         p.items.push_back(back_item());
@@ -7105,15 +6301,15 @@ int main(int argc, char** argv) {
             std::lock_guard guard(report_state->lock);
             issue = report_state->view, number = report_state->sent_number;
         }
-        ui::MenuPage p{menu.format_title("Report #{}", number), "The answers on the project's GitHub page. Select one: more of it below.", {}};
+        ui::MenuPage p{"Report #" + std::to_string(number), "The answers on the project's GitHub page. Select one: more of it below.", {}};
         const bool busy = report_state->viewing;
         if (!issue.ok) {
-            p.items.push_back({"", "", [why = busy || issue.error.empty() ? menu.translate("Asking GitHub...") : menu.format("Can't read it: {}", issue.error)] {
+            p.items.push_back({"", "", [why = busy || issue.error.empty() ? std::string("Asking GitHub...") : "Can't read it: " + issue.error] {
                                    return why;
                                },
                                {}, {}, true});
         } else {
-            p.items.push_back({"State", "", [s = menu.translate(issue.state == "closed" ? "Closed" : "Open")] { return s; }, {}, {}, true});
+            p.items.push_back({"State", "", [s = issue.state == "closed" ? std::string("Closed") : std::string("Open")] { return s; }, {}, {}, true});
             // (a long title cut to the row's width, "..." at its end; whole characters, as UTF-8 has them)
             std::string title = issue.title;
             if (title.size() > 58) {
@@ -7122,7 +6318,7 @@ int main(int argc, char** argv) {
                 title = title.substr(0, cut) + "...";
             }
             p.items.push_back({"", "", [title] { return title; }, {}, {}, true});
-            if (issue.answers.empty()) p.items.push_back({"", "", [] { return "No answers yet."; }, {}, {}, true});
+            if (issue.answers.empty()) p.items.push_back({"", "", [] { return std::string("No answers yet."); }, {}, {}, true});
             for (const net::report::Answer& a : issue.answers) {
                 std::string flat = a.body; // (one line for its row; the help below: up to 700 characters)
                 for (char& c : flat)
@@ -7130,7 +6326,7 @@ int main(int argc, char** argv) {
                 const std::string first = flat.size() > 34 ? flat.substr(0, 31) + "..." : flat;
                 p.items.push_back({"@" + a.author, flat.size() > 700 ? flat.substr(0, 697) + "..." : flat, [first] { return first; }, {}, [] {}});
             }
-            if (issue.logs) p.items.push_back({"The game's logs", "", [&menu, n = issue.logs] { return menu.format("{} comments", n); }, {}, {}, true});
+            if (issue.logs) p.items.push_back({"The game's logs", "", [n = issue.logs] { return std::to_string(n) + " comments"; }, {}, {}, true});
         }
         p.items.push_back({"Refresh", "Asks GitHub again.", {}, {}, [&] {
                                fetch_view();
@@ -7141,12 +6337,76 @@ int main(int argc, char** argv) {
     };
     // Report a problem: what happened, detailed logging, then sent to GitHub (logged in) or saved as a zip. Built anew
     // as the login or a send changes it (report_changed, in the main loop).
+#ifdef SPIKEOUT_LOBBY
+    struct PrivateReportState {
+        std::mutex lock;
+        tools::diy_manual_report::Receipt receipt;
+        std::atomic<bool> busy{false};
+        std::atomic<bool> changed{false};
+        std::jthread worker;
+    } private_report;
+    const auto send_private_report = [&](const std::filesystem::path& replay) {
+        if (private_report.busy.exchange(true)) return;
+        {
+            std::lock_guard guard(private_report.lock);
+            private_report.receipt = {"Sending private report…"};
+        }
+        std::string description;
+        {
+            std::lock_guard guard(report_state->lock);
+            description = report_state->words;
+        }
+        auto about = report_about() + tools::report::system_lines() + tools::report::controllers_now();
+        private_report.worker = std::jthread([&, folder = report_folder, replay, about = std::move(about),
+                                              description = std::move(description)](std::stop_token stop) {
+            tools::diy_manual_report::Receipt result;
+            try {
+                const auto key = tools::lock::key_from_hex(tools::diy_manual_report::kReplayRecipient);
+                result = tools::diy_manual_report::send(folder, about, description, replay, key, net::kVersion, stop);
+            } catch (const std::exception&) {
+                result = {"Couldn't prepare the private report."};
+            }
+            {
+                std::lock_guard guard(private_report.lock);
+                private_report.receipt = std::move(result);
+            }
+            private_report.changed = true;
+            private_report.busy = false;
+        });
+        ui::MenuPage delivery{"Report delivery", "", {}};
+        delivery.items.push_back({"Status", "", [&] {
+            std::lock_guard guard(private_report.lock);
+            const auto& receipt = private_report.receipt;
+            std::string status = menu.translate(receipt.message);
+            if (receipt.number) status += " #" + std::to_string(receipt.number);
+            return status;
+        }, {}, {}, true});
+        delivery.items.push_back(back_item());
+        menu.replace(std::move(delivery));
+    };
+    const auto private_report_page = [&] {
+        ui::MenuPage page{"Send report to DIY Game Lab", "Choose whether to attach a recorded match to the private report.", {}};
+        const bool busy = private_report.busy;
+        page.items.push_back({"Send logs only", "Send diagnostic logs without attaching a replay.", {}, {},
+                              [&] { send_private_report({}); }, busy});
+        if (netgame && netgame->running) {
+            page.items.push_back({"Leave the match before attaching a replay.", "", {}, {}, {}, true});
+        } else {
+            const auto saved = tools::diy_manual_report::replays(report_folder);
+            if (saved.empty()) page.items.push_back({"No completed replay is available.", "", {}, {}, {}, true});
+            for (const auto& replay : saved)
+                page.items.push_back({replay.stem().string(), "Attach this recording to the private report.", {}, {},
+                                      [&, replay] { send_private_report(replay); }, busy});
+        }
+        page.items.push_back(back_item());
+        return page;
+    };
+#endif
     std::function<ui::MenuPage()> report_page;
     report_page = [&] {
         ui::MenuPage p{"Report a problem",
-                       net::report::can_log_in()
-                           ? "Send your description and diagnostic text as a public issue on DIY Game Lab's GitHub, or save a local ZIP."
-                           : "Describe what happened and save a local ZIP. You can email it to support@diygamelab.com.",
+                       "Logged in to GitHub, the report becomes a public issue on the project's page (internet addresses, "
+                       "your user name and game files left out). Or save it as a zip and attach it yourself.",
                        {}};
         std::string login, status, sent_url, words;
         {
@@ -7156,9 +6416,9 @@ int main(int argc, char** argv) {
         }
         p.items.push_back({"What happened",
                            "What you did, what you expected and what happened. Enter: write it.",
-                           [&menu, st = report_state] {
+                           [st = report_state] {
                                std::lock_guard guard(st->lock);
-                               if (st->words.empty()) return menu.translate("(not written)");
+                               if (st->words.empty()) return std::string("(not written)");
                                std::string first = st->words.substr(0, st->words.find('\n'));
                                return first.size() > 28 ? first.substr(0, 25) + "..." : first;
                            },
@@ -7189,20 +6449,20 @@ int main(int argc, char** argv) {
                                settings.detailed_log = !settings.detailed_log;
                                changed();
                            }});
-        if (net::report::can_log_in()) {
+        if (net::report::available() && net::report::can_log_in()) {
             if (login.empty())
                 p.items.push_back({"Log in to GitHub", "To send the report from here (a GitHub account, free).", {}, {},
                                    [&] { menu.push(login_page()); }});
             // (only logged in and with something written: else shown, not chosen, with what it needs first)
             const bool ready = !login.empty() && !words.empty();
             if (!ready) {
-                const std::string why = login.empty() ? menu.translate("log in first") : menu.format("as @{}: write what happened first", login);
+                const std::string why = login.empty() ? "log in first" : "as @" + login + ": write what happened first";
                 p.items.push_back({"Send to GitHub", "", [why] { return why; }, {}, {}, true});
             } else {
-                p.items.push_back({"Send to GitHub", "Publishes your description and diagnostic text on DIY Game Lab's public GitHub Issues.",
-                                   [&menu, st = report_state] {
+                p.items.push_back({"Send to GitHub", "Opens the report as your issue on the project's page: you get the answers there.",
+                                   [st = report_state] {
                                        std::lock_guard guard(st->lock);
-                                       return st->busy ? menu.translate("Sending...") : menu.format("as @{}", st->login);
+                                       return st->busy ? std::string("Sending...") : "as @" + st->login;
                                    },
                                    {}, [&] {
                                        if (report_state->busy.exchange(true)) return;
@@ -7234,13 +6494,14 @@ int main(int argc, char** argv) {
                                    }});
             }
         }
-        if (net::report::support_available())
-            p.items.push_back({"Send report to DIY Game Lab", "Choose which game to send privately.", {}, {},
-                               [&] { menu.push(support_page()); }});
-        p.items.push_back({"Save as a zip", "Save diagnostics and select a network replay to include.",
-                           {}, {}, [&] { select_report_replay(); }});
+#ifdef SPIKEOUT_LOBBY
+        p.items.push_back({"Send report to DIY Game Lab", "Choose whether to attach a recorded match to the private report.", {}, {},
+                           [&] { menu.push(private_report_page()); }});
+#endif
+        p.items.push_back({"Save as a zip", "The same files, and a crash's full record, in one zip in the game's data folder.",
+                           {}, {}, [&] { save_report_zip(); }});
         if (!sent_url.empty()) // (only once one was sent)
-            p.items.push_back({"Last report", "Enter: it and its answers, as GitHub has them now.", [&menu, status] { return menu.status_text(status); }, {},
+            p.items.push_back({"Last report", "Enter: it and its answers, as GitHub has them now.", [status] { return status; }, {},
                                [&] {
                                    fetch_view();
                                    menu.push(view_page());
@@ -7261,7 +6522,7 @@ int main(int argc, char** argv) {
     // The Saves page (F10, or Game > Saves): F9's saves, newest first, each with its picture, where in the game, when and
     // how long the game had run; Enter loads one (another version's asked first; a damaged one can't), Delete removes one
     // (asked first). Not in network play.
-    auto confirm_page = [&](const char* title, const char* question, const char* yes, std::function<void()> act) {
+    auto confirm_page = [&](const std::string& title, const std::string& question, const std::string& yes, std::function<void()> act) {
         ui::MenuPage p{title, "", {}};
         p.items.push_back({question, "", {}, {}, {}, true});
         p.items.push_back({yes, "", {}, {}, std::move(act)});
@@ -7270,20 +6531,20 @@ int main(int argc, char** argv) {
     };
     std::function<ui::MenuPage()> saves_page = [&] {
         ui::MenuPage p{"Saves",
-                       menu.format("{} saves the game as it is. Enter: load ({} within 5 seconds goes back). Delete: remove.",
-                                   hotkey_text(tools::Hotkey::Save), hotkey_text(tools::Hotkey::Save)),
+                       hotkey_text(tools::Hotkey::Save) + " saves the game as it is. Enter: load (" + hotkey_text(tools::Hotkey::Save) +
+                           " within 5 seconds goes back). Delete: remove.",
                        {}};
         if (netgame) {
             p.items.push_back({"Saves are for single-player games", "Not in network play.", {}, {}, {}, true});
             return p;
         }
         const auto saves = list_saves();
-        if (saves.empty()) p.items.push_back({menu.format("No saves yet: {} saves the game as it is", hotkey_text(tools::Hotkey::Save)), "", {}, {}, {}, true});
+        if (saves.empty()) p.items.push_back({"No saves yet: " + hotkey_text(tools::Hotkey::Save) + " saves the game as it is", "", {}, {}, {}, true});
         for (const auto& [path, info] : saves) {
             // ("—": a save from before release 6, where unknown; outside play: the title, the demo, a player choosing)
-            std::string label = info.stage ? menu_playing_text(info.stage, info.area) : info.placed ? menu.translate("Not in play (title or demo)") : "\xE2\x80\x94";
+            std::string label = info.stage ? playing_text(info.stage, info.area) : info.placed ? "Not in play (title or demo)" : "\xE2\x80\x94";
             if (info.difficulty >= 1 && info.difficulty <= 5) // (as the join list says a room's)
-                label += std::string("  \xC2\xB7  ") + menu.translate(tools::ArcadeSettings::kDifficultyNames[info.difficulty - 1]);
+                label += std::string("  \xC2\xB7  ") + tools::ArcadeSettings::kDifficultyNames[info.difficulty - 1];
             // (when: the file's time, as this computer's clock says; how long: the game's frames from its start, as run)
             std::string when;
             {
@@ -7292,21 +6553,22 @@ int main(int argc, char** argv) {
                                                                          info.when - std::filesystem::file_time_type::clock::now());
                 const std::time_t t = std::chrono::system_clock::to_time_t(sys);
                 char text[64] = {};
-                if (const std::tm* tm = std::localtime(&t)) std::strftime(text, sizeof text, menu.translate("%d %b %Y %H:%M").c_str(), tm);
+                if (const std::tm* tm = std::localtime(&t)) std::strftime(text, sizeof text, "%d %b %Y %H:%M", tm);
                 when = text;
             }
             const uint64_t secs = static_cast<uint64_t>(static_cast<double>(info.frame) / 57.52);
             char played[32];
             std::snprintf(played, sizeof played, "%llu:%02llu:%02llu", static_cast<unsigned long long>(secs / 3600),
                           static_cast<unsigned long long>(secs / 60 % 60), static_cast<unsigned long long>(secs % 60));
-            const std::string what = menu.translate(info.damaged ? "DAMAGED" : info.other ? "OTHER VERSION" : "");
+            const std::string what = info.damaged ? "DAMAGED" : info.other ? "OTHER VERSION" : "";
             const std::string which = "THE STATE FROM FRAME " + std::to_string(info.frame);
             ui::MenuItem it{label,
-                            info.damaged ? menu.translate("This save is damaged: it can't be loaded. Delete (pad: Y) removes it.")
-                            : info.other ? menu.translate("Made by another version of the game: it may not load as it was. Enter "
+                            info.damaged ? std::string("This save is damaged: it can't be loaded. Delete (pad: Y) removes it.")
+                            : info.other ? std::string("Made by another version of the game: it may not load as it was. Enter "
                                                        "asks first; Delete (pad: Y) removes it.")
-                                         : menu.format("Enter loads it (the game as it is now is kept a few seconds: {} goes back). Delete (pad: Y) removes it, after asking.",
-                                                       hotkey_text(tools::Hotkey::Save)),
+                                         : "Enter loads it (the game as it is now is kept a few seconds: " +
+                                               hotkey_text(tools::Hotkey::Save) +
+                                               " goes back). Delete (pad: Y) removes it, after asking.",
                             what.empty() ? std::function<std::string()>() : [what] { return what; }, {},
                             [&, path, info, which] {
                                 if (info.damaged) return;
@@ -7346,7 +6608,7 @@ int main(int argc, char** argv) {
                                     menu.replace(saves_page());
                                 }));
                             }};
-            it.tall = true, it.dim = info.damaged, it.detail = when + (info.frame_known ? "  \xC2\xB7  " + menu.format("played {}", played) : "");
+            it.tall = true, it.dim = info.damaged, it.detail = when + (info.frame_known ? "  \xC2\xB7  played " + std::string(played) : "");
             if (std::error_code ec; std::filesystem::exists(tools::utf8_path(path.substr(0, path.size() - 6) + ".png"), ec))
                 it.image = path.substr(0, path.size() - 6) + ".png";
             p.items.push_back(std::move(it));
@@ -7357,30 +6619,29 @@ int main(int argc, char** argv) {
     auto update_page = [&] {
         using Stage = net::install::Download::Stage;
         const net::Release& r = *newer_version;
-        ui::MenuPage p{menu.format_title("Update to {}", r.version), menu.format("This is version {}.", net::kVersion), {}};
+        ui::MenuPage p{"Update to " + r.version, "This is version " + std::string(net::kVersion) + ".", {}};
         const auto mb = [](uint64_t bytes) {
             char text[32];
             std::snprintf(text, sizeof text, "%.1f", static_cast<double>(bytes) / 1e6);
             return std::string(text);
         };
-        const std::string kept = menu.format("Your settings, saves, rankings and the translated game are kept. A game in progress isn't: "
-                                             "Save state ({}) keeps your place first. The version before is kept too: Game > Go back.",
-                                             hotkey_text(tools::Hotkey::Save));
+        const std::string kept = "Your settings, saves, rankings and the translated game are kept. A game in progress isn't: "
+                                 "Save state (" + hotkey_text(tools::Hotkey::Save) + ") keeps your place first. The version before is kept too: Game > Go back.";
         std::string cant;
-        if (!net::install::Download::available() || update_install_off) cant = menu.translate("This build can't install updates itself.");
-        else if (r.download.empty()) cant = menu.translate("The release has no download for this computer.");
-        else if (!install_place) cant = menu.translate("The game can't find where its program is.");
-        else if (const std::string why = net::install::cant_install(*install_place); !why.empty()) cant = menu.format("Can't install here: {}.", menu.status_text(why));
+        if (!net::install::Download::available() || update_install_off) cant = "This build can't install updates itself.";
+        else if (r.download.empty()) cant = "The release has no download for this computer.";
+        else if (!install_place) cant = "The game can't find where its program is.";
+        else if (const std::string why = net::install::cant_install(*install_place); !why.empty()) cant = "Can't install here: " + why + ".";
         if (!cant.empty()) {
             p.items.push_back({cant, "", {}, {}, {}, true});
-        } else if (netgame || direct_room) {
+        } else if (netgame) {
             p.items.push_back({"Install it after the network game", "Restarting would take you out of the room.", {}, {}, {}, true});
         } else {
             switch (update_download.stage()) {
             case Stage::idle:
                 p.items.push_back({"Install now",
-                                   menu.format("Downloads version {} ({} MB), checks it, then restarts the game as it. {}",
-                                               r.version, mb(r.download_size), kept),
+                                   "Downloads version " + r.version + " (" + mb(r.download_size) +
+                                       " MB), checks it, then restarts the game as it. " + kept,
                                    {}, {}, [&] {
                                        update_download.start(*newer_version, install_place->work);
                                        menu.replace(update_page_made());
@@ -7388,7 +6649,7 @@ int main(int argc, char** argv) {
                 break;
             case Stage::downloading: {
                 ui::MenuItem it{"Downloading", "Enter stops it.", [&] {
-                                    return menu.format("{} of {} MB", mb(update_download.done()), mb(update_download.total()));
+                                    return mb(update_download.done()) + " of " + mb(update_download.total()) + " MB";
                                 },
                                 {}, [&] {
                                     update_download.cancel();
@@ -7404,8 +6665,8 @@ int main(int argc, char** argv) {
                                    {}, {}, [] {}});
                 break;
             case Stage::ready:
-                p.items.push_back({menu.format("Restart as version {}", r.version),
-                                   menu.format("Downloaded and checked. The game closes and starts again as version {}. {}", r.version, kept),
+                p.items.push_back({"Restart as version " + r.version,
+                                   "Downloaded and checked. The game closes and starts again as version " + r.version + ". " + kept,
                                    {}, {}, [&] {
                                        update_exit = UpdateExit::restart;
                                        menu.close();
@@ -7413,16 +6674,16 @@ int main(int argc, char** argv) {
                                    }});
                 break;
             case Stage::failed:
-                p.items.push_back({"Try again", menu.format("It failed: {}.", menu.status_text(update_download.error())), {}, {}, [&] {
+                p.items.push_back({"Try again", "It failed: " + update_download.error() + ".", {}, {}, [&] {
                                        update_download.start(*newer_version, install_place->work);
                                        menu.replace(update_page_made());
                                    }});
-                p.items.push_back({menu.format("Failed: {}", menu.status_text(update_download.error())), "", {}, {}, {}, true});
+                p.items.push_back({"Failed: " + update_download.error(), "", {}, {}, {}, true});
                 break;
             }
         }
         if (update_failed == r.version) // (this start came back from a failed try at this version: why, said here)
-            p.items.push_back({menu.format("Tried at the last start: {}", menu.status_text(update_why)), "", {}, {}, {}, true});
+            p.items.push_back({"Tried at the last start: " + update_why, "", {}, {}, {}, true});
         p.items.push_back({"What's new", "Opens its page on GitHub: what changed, and the downloads.", {}, {},
                            [&] { SDL_OpenURL(newer_version->page.c_str()); }});
         p.items.push_back(back_item());
@@ -7454,32 +6715,33 @@ int main(int argc, char** argv) {
                            [&] { menu.push(rom_page()); }});
         if (net::UpdateCheck::available())
             p.items.push_back({"Check for updates",
-                               menu.format("At each start, asks GitHub whether a newer version is out, and says so in this menu, where "
-                                           "it can be installed. This is version {}.", net::kVersion),
+                               "At each start, asks GitHub whether a newer version is out, and says so in this menu, where "
+                               "it can be installed. This is version " + std::string(net::kVersion) + ".",
                                [&] { return on_off(settings.check_updates); },
                                [&](int) {
                                    settings.check_updates = !settings.check_updates;
                                    changed();
                                }});
         // (the version an update replaced, kept beside the game until the next update: started again from here)
-        if (install_place && !netgame && !direct_room && !update_install_off && net::install::can_go_back(*install_place))
+        if (install_place && !netgame && !update_install_off && net::install::can_go_back(*install_place))
             if (const auto last = net::install::read_state(*install_place); last && !last->from.empty())
-                p.items.push_back({menu.format("Go back to version {}", last->from),
-                                   menu.format("The version before the last update, kept beside the game. The game closes and starts "
-                                               "again as it; version {} is deleted (the menu offers it again).", net::kVersion),
+                p.items.push_back({"Go back to version " + last->from,
+                                   "The version before the last update, kept beside the game. The game closes and starts "
+                                   "again as it; version " + std::string(net::kVersion) + " is deleted (the menu offers it again).",
                                    {}, {}, [&] {
                                        update_exit = UpdateExit::go_back;
                                        menu.close();
                                        running = false;
                                    }});
         p.items.push_back({"Report a problem",
-                           "Describe a problem, send it to DIY Game Lab's GitHub, or save a local ZIP.",
+                           "A bug report: what happened, the game's log and settings, this computer's details. Sent to the "
+                           "project's GitHub page, or saved as a zip.",
                            {}, {}, [&] { menu.push(report_page()); }});
         // (where everything is kept, said in the game itself (the owner, 2026-11-12): the data folder, opened in the
         // system's file manager)
         p.items.push_back({"Game folder",
-                           menu.format("Your settings, save states (saves), screenshots (screenshots), the logs, reports and the translated "
-                                       "game are kept in {}. Enter: open it.", report_folder),
+                           "Your settings, save states (saves), screenshots (screenshots), the logs, reports and the translated "
+                           "game are kept in " + report_folder + ". Enter: open it.",
                            {}, {}, [&] {
                                std::string url = "file://";
                                if (!report_folder.empty() && report_folder[0] != '/') url += '/';
@@ -7496,112 +6758,38 @@ int main(int argc, char** argv) {
                                if (!SDL_OpenURL(url.c_str())) std::printf("spikeout: can't open %s: %s\n", url.c_str(), SDL_GetError());
                            }});
         if (boards == 1) // (one cabinet's saves: F10 opens the same page)
-            p.items.push_back({"Saves", menu.format("Your save states ({} saves one, {} opens this list): load or delete one.",
-                                               hotkey_text(tools::Hotkey::Save), hotkey_text(tools::Hotkey::Load)), {}, {},
+            p.items.push_back({"Saves", "Your save states (" + hotkey_text(tools::Hotkey::Save) + " saves one, " + hotkey_text(tools::Hotkey::Load) + " opens this list): load or delete one.", {}, {},
                                [&] { menu.push(saves_page()); }});
-        if (net::report::support_available()) // DIY automatic communication-error delivery
+        if (net::report::available()) // (the same as Network play's: the question covers every problem since 2026-11-12)
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
                                [&](int) {
-                                   set_send_reports(settings.send_reports >= 1 ? 0 : 2);
+                                   settings.send_reports = settings.send_reports >= 1 ? 0 : 2;
+                                   changed();
                                }});
         p.items.push_back(back_item());
         return p;
     };
     // Network play: a game offered or joined, as it gathers its players.
     std::function<ui::MenuPage()> make_root; // (the main menu: root_page, below)
-    auto confirm_remove = [&](const std::string& name, uint8_t seat, const std::string& player_name,
-                              std::function<bool()> remove, bool network = false) {
-        ui::MenuPage confirm{"Remove player", menu.format("Remove {}P {} from this room?", seat + 1, name), {}};
-        confirm.items.push_back({"Cancel", "", {}, {}, [&] { menu.pop(); }});
-        confirm.items.push_back({"Remove from room", "Requires a signed-in Player Account.", {}, {}, [&, seat, name, player_name, remove, network] {
-            if (!require_player_sign_in()) return;
-            const bool preparing = network && netgame && netgame->running;
-            if (remove()) {
-                if (preparing) {
-                    shared.say("Preparing the cabinet before removing " + name, 5);
-                    std::printf("diy removal: preparing seat %u before removing its player\n", unsigned(seat + 1));
-                } else {
-#if defined(SPIKEOUT_TEAMMATES)
-                    bots.remove(seat, player_name, netgame && netgame->running && !direct_room);
-#endif
-                    shared.say(name + " removed from the room", 3);
-                }
-            } else {
-                shared.say("Player could not be removed. Check the room list.", 3);
-            }
-            menu.pop();
-            menu.pop();
-        }});
-        confirm.items.back().disabled_when = [&] { return !player_signed_in(); };
-        menu.push(std::move(confirm));
-    };
-
-    auto network_remove_page = [&] {
-        ui::MenuPage p{"Remove player", "Choose a player or Bot to remove from this room.", {}};
-        if (netgame && netgame->session().hosting()) {
-            const auto room = netgame->session().session_id();
-            const auto host = netgame->session().host_seat();
-            const auto players = netgame->session().damage_players();
-            const auto seats = netgame->session().seats();
-            for (uint8_t s = 0; s < players.size(); ++s) {
-                const auto& player = players[s];
-                if (s == host || !player.player) continue;
-                const auto name = seats[s].display_name.empty() ? tools::clean_name(player.name) : seats[s].display_name;
-                p.items.push_back({std::to_string(s + 1) + "P  " + name, "", {}, {},
-                    [&, room, s, name, player] {
-                        confirm_remove(name, s, player.name, [&, room, s, name, player] {
-                            if (!netgame || netgame->session().session_id() != room) return false;
-                            if (netgame->running)
-                                return shared.diy_removal.request({room, s, player.player, name, player.name});
-                            return netgame->session().remove_player(s, player.player);
-                        }, true);
-                    }});
-            }
-        }
-        p.items.push_back(back_item());
-        return p;
-    };
-
-    const auto can_remove_network_player = [&] {
-        return netgame && netgame->session().hosting() &&
-               (!netgame->running || netgame->session().authority_here());
-    };
-    // (a room on this network whose beacons reach no one: said in the room, its host waiting for players who can't see it)
-#ifdef SPIKEOUT_IOS
-    const char* const kUnannounced = "Not visible: check Wi-Fi and Local Network in Settings";
-#else
-    const char* const kUnannounced = "Others can't see this room: check your network";
-#endif
-    // The label names the first release with these fighter rules. The roster shows each player's build.
-    const auto room_access_label = [&](bool diy_only) {
-        return menu.translate(diy_only ? "DIY v0.2.108 only" : "All compatible versions");
-    };
     auto lobby_page = [&] {
         ui::MenuPage p{"Network game", "", {}};
-        p.items.push_back({"Status", "", [&] {
-                               if (!netgame) return menu.translate("Left the room");
-                               if (netgame->host && !netgame->internet && !netgame->running && netgame->session().unannounced())
-                                   return menu.translate(kUnannounced);
-                               return menu.status_text(netgame->get_status());
-                           },
-                           {}, {}, true});
+        p.items.push_back({"Status", "", [&] { return netgame ? netgame->get_status() : std::string("Left"); }, {}, {}, true});
         if (netgame && netgame->spectator) { // (watching: who plays, whose screen this is, and stopping)
             for (std::size_t s = 0; s < net::kMaxSeats; ++s)
-                p.items.push_back({menu.format("Seat {}", s + 1), "Left / Right change whose screen you watch.",
+                p.items.push_back({"Seat " + std::to_string(s + 1), "Left / Right (a pad's shoulders) change whose screen you watch.",
                                    [&, s] {
                                        if (!netgame) return std::string();
                                        const auto seats = netgame->session().seats();
                                        using State = net::Session::SeatView::State;
                                        if (seats[s].state == State::none) return std::string("-");
                                        const std::string who = seats[s].name.empty() ? std::string("(free)") : seats[s].name;
-                                       return who + (netgame->running && shared.spectating && shared.local == s ? menu.translate("  (watching)") : "");
+                                       return who + (netgame->running && shared.spectating && shared.local == s ? "  (watching)" : "");
                                    },
                                    {}, {}, true});
             p.items.push_back({"Stop watching", "Leave the game you watch.", {}, {}, [&] {
                                    net_leave();
                                    menu.open(make_root());
                                }});
-            p.items.push_back(back_item());
             return p;
         }
         if (netgame && netgame->internet)
@@ -7612,25 +6800,15 @@ int main(int argc, char** argv) {
                                },
                                {}, {}, true});
         for (std::size_t s = 0; s < net::kMaxSeats; ++s)
-            p.items.push_back({menu.format("Seat {}", s + 1), "Seat 1 is the host's cabinet, the link's master.",
+            p.items.push_back({"Seat " + std::to_string(s + 1), "Seat 1 is the host's cabinet, the link's master.",
                                [&, s] {
                                    if (!netgame) return std::string();
                                    const auto players = netgame->session().players();
                                    if (s >= players.size()) return std::string("-");
-                                   const auto seats = netgame->session().seats();
-                                   if (!seats[s].display_name.empty()) return seats[s].display_name;
-                                   return players[s].empty() ? menu.translate("(free)") : players[s];
+                                   return players[s].empty() ? std::string("(free)") : players[s];
                                },
                                {}, {}, true});
         const bool started = netgame && netgame->running;
-        // An internet host opens this page before its worker starts the session.
-        // Show the row from the host intent and check authority live when used.
-        if ((!started && netgame && netgame->host) || can_remove_network_player()) {
-            p.items.push_back({"Remove player", "Sign in under Player Account to remove a player or Bot. Other players stay in the game.",
-                               [&] { return menu.translate(can_remove_network_player() ? player_signed_in() ? "" : "Sign in required" : "Room not ready"); }, {},
-                               [&] { if (can_remove_network_player() && require_player_sign_in()) menu.push(network_remove_page()); }});
-            p.items.back().disabled_when = [&] { return !can_remove_network_player() || !player_signed_in(); };
-        }
         if (netgame && netgame->host && !started) // (once it has started, nothing to start)
             p.items.push_back({"Start game",
                                "Every cabinet from power-on, each player's from their own cabinet (the host's country). "
@@ -7653,7 +6831,6 @@ int main(int argc, char** argv) {
                                net_leave();
                                menu.open(make_root()); // (out of the room: the main menu as it is now)
                            }});
-        p.items.push_back(back_item());
         return p;
     };
     // Into a room (hosted or joined): its page straight over the main menu, so
@@ -7671,21 +6848,23 @@ int main(int argc, char** argv) {
         discovery = std::make_unique<net::Discovery>();
         if (!discovery->open()) std::printf("spikeout: can't look for games: %s\n", discovery->error().c_str());
     };
-    // A game's code: typed or pasted, or picked from an on-screen
+    // A game's code: typed (or pasted, Ctrl+V), or picked from an on-screen
     // keyboard with a pad or the mouse (ui::CodeInput). The lobby's codes
     // leave out I, O, 0 and 1 (too like each other).
     // (`watch`: to watch it, a spectator)
     auto code_page = [&](bool watch) {
         ui::MenuPage p{watch ? "Watch by code" : "Join by code",
-                       watch ? "Type the code the host's lobby page shows (Ctrl+V or Cmd+V pastes it), or pick its letters below. Backspace / Y: delete. Enter / Start: watch."
-                             : "Type the code the host's lobby page shows (Ctrl+V or Cmd+V pastes it), or pick its letters below. Backspace / Y: delete. Enter / Start: join.",
+                       std::string("Type the code the host's lobby page shows (Ctrl+V pastes it), or pick its letters below. "
+                                   "Backspace / Y: delete. Enter / Start: ") +
+                           (watch ? "watch." : "join."),
                        {}};
         p.code = std::make_shared<ui::CodeInput>();
         p.code->alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         p.code->length = 6;
         if (watch) p.code->done_label = "WATCH";
         p.code->done = [&, watch](const std::string& code) {
-            net_by_code(code, watch);
+            if (watch) net_watch_code(code);
+            else net_join_code(code);
             to_room();
         };
         return p;
@@ -7695,14 +6874,30 @@ int main(int argc, char** argv) {
                            std::function<void()> watch) {
         ui::MenuPage p{name, "", {}};
         if (can_join) p.items.push_back({"Join", "Play in this game: a free cabinet is yours.", {}, {}, [join] { join(); }});
-        else p.items.push_back({"Join", "", [] { return "Full"; }, {}, {}, true});
+        else p.items.push_back({"Join", "", [] { return std::string("Full"); }, {}, {}, true});
         if (can_watch)
             p.items.push_back({"Watch", "Watch the players, about 2 seconds behind them, any player's screen (Left / Right "
                                         "change it). Nobody waits for you.",
                                {}, {}, [watch] { watch(); }});
-        else p.items.push_back({"Watch", "", [&] { return menu.format("{} watching already", net::kMaxWatchers); }, {}, {}, true});
+        else p.items.push_back({"Watch", "", [] { return std::to_string(net::kMaxWatchers) + " watching already"; }, {}, {}, true});
         p.items.push_back(back_item());
         menu.push(std::move(p));
+    };
+    const auto join_nearby_room = [&](uint64_t session, bool watch) {
+        const auto rooms = discovery->poll();
+        const auto room = std::find_if(rooms.begin(), rooms.end(), [&](const net::GameInfo& candidate) {
+            return candidate.session == session && network_profile(candidate.build) < network_builds.size();
+        });
+        if (room == rooms.end()) {
+            shared.say(tools::kListedRoomGone, 6);
+            return;
+        }
+        const auto profile = network_profile(room->build);
+        std::printf("room list: Network Play LAN %s session=%s rules=%u\n",
+                    watch ? "watch" : "join", tools::hex64(session).c_str(), profile);
+        if (watch) net_watch_nearby(*room, profile);
+        else net_join_nearby(*room, profile);
+        to_room();
     };
     // Every game there is to join, in one list (the owner's choice): this
     // network's first (found by its broadcasts, no internet), then the
@@ -7712,157 +6907,111 @@ int main(int argc, char** argv) {
         ui::MenuPage p{"Join a game", "Games on this network and on the internet.", {}};
         look_nearby();
         nearby_games = discovery->poll();
-        // Same-Mac tests can exercise the internet row without it being hidden by the LAN duplicate.
-        if (std::getenv("SPIKEOUT_TEST_INTERNET_LIST")) nearby_games.clear();
+        poll_network_listings(std::chrono::steady_clock::now());
         const char* const kInProgress = "Join this game in progress: an empty cabinet is yours once you've caught up.";
-        const auto version_badge = [](const std::string& version) {
-            return version.empty() ? std::string() : " [DIY Game Lab " + version + "]";
-        };
         // (difficulty: the room's + 1, 0 not known: an older build's room)
-        auto label = [&](const std::string& name, int taken, int seats, const std::string& where, bool playing, int stage = 0, int area = 0,
+        auto label = [](const std::string& name, int taken, int seats, const std::string& where, bool playing, int stage = 0, int area = 0,
                         int difficulty = 0) {
-            const std::string level = difficulty >= 1 && difficulty <= 5 ? std::string(", ") + menu.translate(tools::ArcadeSettings::kDifficultyNames[difficulty - 1]) : "";
-            return name + "  (" + std::to_string(taken) + "/" + std::to_string(seats) + ", " + menu.translate(where) + level +
-                   (playing ? ", " + menu_playing_text(stage, area) + ")" : ")");
+            const std::string level = difficulty >= 1 && difficulty <= 5 ? std::string(", ") + tools::ArcadeSettings::kDifficultyNames[difficulty - 1] : "";
+            return name + "  (" + std::to_string(taken) + "/" + std::to_string(seats) + ", " + where + level +
+                   (playing ? ", " + playing_text(stage, area) + ")" : ")");
+        };
+        const auto listed_name = [&](const std::string& name, unsigned profile) {
+            return profile && profile < network_builds.size()
+                       ? name + " · " + menu.translate(room_rule_name(profile)) : name;
         };
         for (const net::GameInfo& g : nearby_games) {
-            const auto* rules = find_rules(g.build);
-            const std::string name = rules && rules->christmas ? g.name + " · " + menu.translate("Christmas course") : g.name;
+            const auto profile = network_profile(g.build);
+            const std::string name = listed_name(g.name, profile);
             const std::string text = label(name, g.taken, g.seats, "nearby", g.started, g.stage, g.area, g.difficulty);
-            if (!rules) {
-                ui::MenuItem it{text, g.voice_only ? net::kDiyRulesUpdate : "Another version or ROM set: players need compatible builds and ROMs.",
-                                [] { return std::string(); }, {}, {}, true};
-                constexpr uint64_t legacy_diy_mask = 0x4D696B6861696C0Bull;
-                if (g.build == (build ^ legacy_diy_mask))
-                    it.room_access_label = menu.translate("DIY v0.2.52 / v0.2.95 rules");
-#ifdef SPIKEOUT_TEST_COURSE
-                else if (g.build == (christmas_build ^ legacy_diy_mask))
-                    it.room_access_label = menu.translate("DIY v0.2.95 Christmas rules");
-#endif
-                if (!g.diy_version.empty())
-                    it.room_players.push_back(menu.translate("Host") + " · " + g.name + version_badge(g.diy_version));
-                p.items.push_back(std::move(it));
+            if (profile == network_builds.size()) {
+                p.items.push_back({text, "Another version of the game, or another ROM set: players need the same ones to play together.", [] { return std::string(); }, {}, {}, true});
             } else {
                 ui::MenuItem it{text, g.taken >= g.seats ? "Full: watch it." : g.started ? kInProgress : "Join or watch this game (on this network).",
-                                {}, {}, [&, g] {
-                                    game_choice(g.name, g.taken < g.seats, g.watchers < net::kMaxWatchers,
-                                                [&, g] { net_join_nearby(g), to_room(); },
-                                                [&, g] { net_watch_nearby(g), to_room(); });
+                                {}, {}, [&, g, name] {
+                                    game_choice(name, g.taken < g.seats, g.watchers < net::kMaxWatchers,
+                                                [&, session = g.session] { join_nearby_room(session, false); },
+                                                [&, session = g.session] { join_nearby_room(session, true); });
                                 }};
-                if (rules->mikhail || !g.diy_version.empty() || !g.roster.empty())
-                    it.room_access_label = room_access_label(rules->mikhail);
-                if (!g.diy_version.empty() || !g.roster.empty()) {
-                    const auto host = std::find_if(g.roster.begin(), g.roster.end(), [&](const auto& player) {
-                        return player.seat == g.host_seat;
-                    });
-                    const std::string& host_name = host == g.roster.end() ? g.name : host->name;
-                    it.room_players.push_back(menu.translate("Host") + " · " + host_name + version_badge(g.diy_version));
-                    for (const auto& player : g.roster) {
-                        if (player.seat == g.host_seat) continue;
-                        it.room_players.push_back(std::to_string(player.seat + 1) + "P · " + player.name +
-                                                  version_badge(player.diy_version));
-                    }
-                    if (std::getenv("SPIKEOUT_NET_DEBUG")) {
-                        std::printf("net: nearby room preview %s · %s\n", it.label.source.c_str(), it.room_access_label.c_str());
-                        for (const auto& player : it.room_players)
-                            std::printf("net: nearby player %s\n", player.c_str());
-                    }
-                }
+                it.selection_key = tools::hex64(g.session);
                 it.watchers = g.watchers; // (an eye and the count)
                 p.items.push_back(std::move(it));
             }
         }
+        int internet_total = 0;
+        int internet_others = network_listings.front().others;
+        bool all_pages_loaded = true;
         std::string lobby_note;
-        std::vector<tools::HostVersionPreviews::Room> preview_rooms;
-        host_version_previews.collect();
-        if (net::LobbyClient::available()) {
-            net::Json list = net::Json::object();
-            list.set("t", "list"), list.set("from", internet_from);
-            for (std::size_t i = 0; i < internet_rooms.size(); ++i) {
-                auto& room = internet_rooms[i];
-                if (!room.browser) {
-                    room.browser = std::make_unique<net::LobbyClient>();
-                    room.browser->connect(tools::hex64(network_rules[i].build), player_name(settings), lobby_url);
-                }
-                if (!join_refreshing) room.browser->send(list);
+        for (unsigned profile = 0; profile < network_listings.size(); ++profile) {
+            const auto& listing = network_listings[profile];
+            internet_total = std::max(internet_total, listing.total);
+            if (profile) internet_others -= listing.total;
+            if (listing.page != internet_from) {
+                all_pages_loaded = false;
+                if (lobby_note.empty()) lobby_note = listing.error;
+                continue;
             }
-            if (!join_refreshing)
-                for (auto& room : internet_rooms) take_internet_room_page(room, 3000);
-            internet_total = 0;
-            for (const auto& room : internet_rooms) internet_total = std::max(internet_total, room.total);
-            for (std::size_t i = 0; i < internet_rooms.size(); ++i) {
-                const auto& room = internet_rooms[i];
-                if (room.browser->failed()) lobby_note = menu.format("No internet lobby: {}", room.browser->error());
-                const auto* rules = &network_rules[i];
-                for (const net::Json& g : room.games) {
-                    std::string name = g["name"].as_string();
-                    if (rules->christmas) name += " · " + menu.translate("Christmas course");
-                    const std::string session = g["session"].as_string(); // (hex; none from an older lobby)
-                    if (!session.empty() && std::any_of(nearby_games.begin(), nearby_games.end(), [&](const net::GameInfo& n) {
-                            return tools::hex64(n.session) == session;
-                        }))
-                        continue; // (shown nearby)
-                    const std::string code = g["code"].as_string();
-                    const bool playing = g["started"].as_bool();
-                    std::string country = g["country"].as_string(); // (the host's, as Cloudflare sees it: its flag)
-                    for (char& c : country) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    const int taken = static_cast<int>(g["taken"].as_number()), seats = static_cast<int>(g["seats"].as_number());
-                    const int watchers = static_cast<int>(g["watchers"].as_number(0));
-                    ui::MenuItem it{label(name, taken, seats, "internet", playing, static_cast<int>(g["stage"].as_number(0)),
-                                          static_cast<int>(g["area"].as_number(0)), static_cast<int>(g["difficulty"].as_number(0))),
-                                    menu.translate(taken >= seats ? "Full: watch it." : playing ? kInProgress : "Join or watch this game (through the internet).") +
-                                        menu.translate(" The speed (~) is an estimate, from how far away its host is; the real one shows in the game."),
-                                    {}, {}, [&, code, name, taken, seats, watchers, rules] {
-                                        game_choice(name, taken < seats, watchers < static_cast<int>(net::kMaxWatchers),
-                                                    [&, code, rules] { net_by_code(code, false, rules), to_room(); },
-                                                    [&, code, rules] { net_by_code(code, true, rules), to_room(); });
-                                    }};
-                    const tools::HostVersionPreviews::Room preview{
-                        rules->build, std::strtoull(session.c_str(), nullptr, 16), code};
-                    preview_rooms.push_back(preview);
-                    if (rules->mikhail) it.room_access_label = room_access_label(true);
-                    if (const auto version = host_version_previews.version(preview); !version.empty()) {
-                        it.room_access_label = room_access_label(rules->mikhail);
-                        it.room_players.push_back(menu.translate("Host") + " ·" + version_badge(version));
-                        if (std::getenv("SPIKEOUT_NET_DEBUG"))
-                            std::printf("net: internet host version %s %s\n", name.c_str(), it.room_players.front().c_str());
-                    }
-                    it.country = country;
-                    it.watchers = watchers;
-                    it.estimate_ms = static_cast<int>(g["ms"].as_number(-1)); // (-1: the lobby doesn't know where one of you is)
-                    p.items.push_back(std::move(it));
-                }
+            for (const net::Json& g : listing.games) {
+                const std::string name = listed_name(g["name"].as_string(), profile);
+                const std::string session = g["session"].as_string(); // (hex; none from an older lobby)
+                if (!session.empty() && std::any_of(nearby_games.begin(), nearby_games.end(), [&](const net::GameInfo& n) {
+                        return n.build == network_builds[profile] && tools::hex64(n.session) == session;
+                    }))
+                    continue; // (shown nearby)
+                if (session.empty()) continue;
+                const tools::ListedRoom listed_room{session, {}};
+                const bool playing = g["started"].as_bool();
+                std::string country = g["country"].as_string(); // (the host's, as Cloudflare sees it: its flag)
+                for (char& c : country) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const int taken = static_cast<int>(g["taken"].as_number()), seats = static_cast<int>(g["seats"].as_number());
+                const int watchers = static_cast<int>(g["watchers"].as_number(0));
+                ui::MenuItem it{label(name, taken, seats, "internet", playing, static_cast<int>(g["stage"].as_number(0)),
+                                      static_cast<int>(g["area"].as_number(0)), static_cast<int>(g["difficulty"].as_number(0))),
+                                std::string(taken >= seats ? "Full: watch it." : playing ? kInProgress : "Join or watch this game (through the internet).") +
+                                    " The speed (~) is an estimate, from how far away its host is; the real one shows in the game.",
+                                {}, {}, [&, listed_room, profile, name, taken, seats, watchers] {
+                                    game_choice(name, taken < seats, watchers < static_cast<int>(net::kMaxWatchers),
+                                                [&, listed_room, profile] { net_by_code({}, false, profile, listed_room), to_room(); },
+                                                [&, listed_room, profile] { net_by_code({}, true, profile, listed_room), to_room(); });
+                                }};
+                it.selection_key = session;
+                it.country = country;
+                it.watchers = watchers;
+                it.estimate_ms = static_cast<int>(g["ms"].as_number(-1)); // (-1: the lobby doesn't know where one of you is)
+                p.items.push_back(std::move(it));
             }
         }
-        host_version_previews.refresh(preview_rooms, player_name(settings), lobby_url);
         if (p.items.empty()) p.items.push_back({"No games found yet", "", {}, {}, {}, true});
-        int internet_others = internet_rooms.front().other_builds;
-        for (std::size_t i = 1; i < internet_rooms.size(); ++i) internet_others -= internet_rooms[i].total;
-        if (internet_others > 0) {
+        if (all_pages_loaded && internet_others > 0) {
             // Games the lobby has on other versions: not listed, but said, so a player whose friends updated knows why.
-            std::string help = menu.format("Their players have another version of the game (this is {}): players need the same one to play together.",
-                                           net::kVersion);
-            if (newer_version) help += menu.format(" Version {} is out: Enter to install it.", newer_version->version);
-            p.items.push_back({menu.format(internet_others == 1 ? "{} game on another version" : "{} games on another version", internet_others),
+            std::string help = "Their players have another version of the game (this is " + std::string(net::kVersion) +
+                               "): players need the same one to play together.";
+            if (newer_version) help += " Version " + newer_version->version + " is out: Enter to install it.";
+            p.items.push_back({std::to_string(internet_others) + (internet_others == 1 ? " game" : " games") + " on another version",
                                help, {}, {}, [&] {
                                    if (newer_version) menu.push(update_page_made());
                                }});
         }
-        if (!lobby_note.empty()) p.items.push_back({lobby_note, "", {}, {}, {}, true});
+        if (!lobby_note.empty()) p.items.push_back({"No internet lobby: " + lobby_note, "", {}, {}, {}, true});
         constexpr int kPage = 50; // (the lobby's)
+        const auto request_list_update = [&] {
+            for (auto& listing : network_listings)
+                if (listing.requested < 0) listing.asked_at = {};
+            menu.pop();
+            menu.push(join_page());
+        };
         if (internet_from + kPage < internet_total)
-            p.items.push_back({menu.format("More games ({}-{} of {})", internet_from + kPage + 1,
-                                               std::min(internet_from + 2 * kPage, internet_total), internet_total),
-                               "The lobby's next games.", {}, {}, [&] {
+            p.items.push_back({"More games (" + std::to_string(internet_from + kPage + 1) + "-" +
+                                   std::to_string(std::min(internet_from + 2 * kPage, internet_total)) + " of " +
+                                   std::to_string(internet_total) + ")",
+                               "The lobby's next games.", {}, {}, [&, request_list_update] {
                                    internet_from += kPage;
-                                   menu.pop();
-                                   menu.push(join_page());
+                                   request_list_update();
                                }});
         if (internet_from > 0)
-            p.items.push_back({"Earlier games", "The lobby's games before these.", {}, {}, [&] {
+            p.items.push_back({"Earlier games", "The lobby's games before these.", {}, {}, [&, request_list_update] {
                                    internet_from = std::max(0, internet_from - kPage);
-                                   menu.pop();
-                                   menu.push(join_page());
+                                   request_list_update();
                                }});
         if (net::LobbyClient::available()) {
             p.items.push_back({"Join by code", "A private internet game, or one you were told the code of.", {}, {},
@@ -7870,25 +7019,15 @@ int main(int argc, char** argv) {
             p.items.push_back({"Watch by code", "Watch a private internet game, or one you were told the code of.", {}, {},
                                [&] { menu.push(code_page(true)); }});
         }
-        p.items.push_back({"Refresh", "Look again (a game nearby shows within a second or two).", {}, {}, [&] {
-                               menu.pop();
-                               menu.push(join_page());
-                           }});
+        p.items.push_back({"Refresh", "Look again (a game nearby shows within a second or two).", {}, {}, request_list_update});
         p.items.push_back(back_item());
+        for (auto& item : p.items)
+            if (!item.info && item.selection_key.empty()) item.selection_key = "action:" + item.label;
         return p;
     };
     // Offering a game: how many cabinets, and where (this network, or the
     // internet lobby: in its list, or only by its code).
-    auto who_can_join = [&](bool& diy_only) -> ui::MenuItem {
-        return {"Who can join",
-                "DIY rooms use the fighter rules introduced in DIY v0.2.108. Other DIY releases with the same rules can join.",
-                [&room_access_label, &diy_only] { return room_access_label(diy_only); },
-                [&diy_only](int) { diy_only = !diy_only; }};
-    };
     auto host_page = [&] {
-#ifdef SPIKEOUT_TEST_COURSE
-        net_christmas = cli_christmas_room;
-#endif
         ui::MenuPage p{"Host a game", "", {}};
         p.items.push_back({"Players", "How many cabinets your game has (one for each player).",
                            [&] { return std::to_string(net_seats); },
@@ -7898,16 +7037,10 @@ int main(int argc, char** argv) {
                                "This network: computers on your network find it (no internet needed). Internet (listed): in "
                                "the lobby's list for anyone. Internet (private): only by its code.",
                                [&] {
-                                   return menu.translate(net_where == 0 ? "This network" : net_where == 1 ? "Internet (listed)"
+                                   return std::string(net_where == 0 ? "This network" : net_where == 1 ? "Internet (listed)"
                                                                                                        : "Internet (private)");
                                },
                                [&](int d) { net_where = (net_where + d + 3) % 3; }});
-#ifdef SPIKEOUT_TEST_COURSE
-        p.items.push_back({"Course", "Christmas course requires players with matching Christmas course data.",
-                           [&] { return menu.translate(net_christmas ? "Christmas course" : "Original"); },
-                           [&](int) { net_christmas = !net_christmas; }});
-#endif
-        p.items.push_back(who_can_join(net_diy_only));
         p.items.push_back({"Start hosting", "Offer the game; it starts when you choose (players can also join it later).", {}, {},
                            [&] {
                                net_listed = net_where != 2;
@@ -7939,63 +7072,22 @@ int main(int argc, char** argv) {
         };
         return p;
     };
-
-    auto display_name_item = [&] {
-        ui::MenuItem item{"Display name (optional)",
-            "Sign in under Player Account to use a name in any language. Leave blank to use Player name.",
-            [&] { return player_signed_in() ? settings.player_display_name : "Sign in required"; }, {}, [&] {
-                if (!require_player_sign_in()) return;
-                ui::MenuPage page{"Display name",
-                    "Type or paste your name in any language. Up to 24 characters and 128 UTF-8 bytes. Enter / Start: save.",
-                    {}};
-                page.text = std::make_shared<ui::TextInput>();
-                page.text->text = settings.player_display_name;
-                page.text->max_bytes = net::kDisplayNameBytes;
-                page.text->validate = net::valid_display_name;
-                page.text->invalid_note = "Use up to 24 visible characters and no control characters. Or leave it blank.";
-                page.text->done = [&](const std::string& name) {
-                    if (!require_player_sign_in()) { menu.pop(); return; }
-                    const auto first = name.find_first_not_of(' ');
-                    settings.player_display_name = first == std::string::npos ? std::string{} :
-                        name.substr(first, name.find_last_not_of(' ') - first + 1);
-                    sync_display_name();
-                    changed();
-                    menu.pop();
-                };
-                menu.push(std::move(page));
-            }};
-        item.disabled_when = [&] { return !player_signed_in(); };
-        return item;
-    };
-
     // ---- Direct connect's pages (docs/direct-connect.md) ----
     // Out of the room: the game (if it had started) back to this computer's own, the room let go.
     auto direct_end = [&](const std::string& why) {
-        if (!direct_room) return;
-        if (direct_worker.joinable()) direct_worker.join(); // (going to the lobby: its answer first, some seconds at most)
-        direct_busy = false;
-        // (a room of ours: off this computer's own lists at once, as the others' (kClosed); the lobby's list here is from
-        // before, asked for again)
-        const bool ours = direct_room->view().my_seat == 0;
-        if (ours && direct_lobby && !direct_lobby->code.empty()) {
-            direct_closed_code = direct_lobby->code;
-            for (auto& list : direct_listed)
-                std::erase_if(list, [&](const net::Json& g) { return g["code"].as_string() == direct_closed_code; });
-            direct_list_at = {};
-        }
-        direct_lobby.reset(); // (the room's listing goes with the lobby's connection)
-        direct_voice.reset();
 #ifdef SPIKEOUT_TEAMMATES
         bots.leave();
 #endif
+        if (!direct_room) return;
+        if (direct_worker.joinable()) direct_worker.join(); // (going to the lobby: its answer first, some seconds at most)
+        direct_busy = false;
+        direct_lobby.reset(); // (the room's listing goes with the lobby's connection)
         direct_room->leave();
-        if (ours && direct_discovery) direct_discovery->closed(direct_room->session());
         if (direct_running)
             reset_game([&] {
                 shared.direct = nullptr;
-#ifdef SPIKEOUT_TEST_COURSE
-                shared.test_course = test_course;
-#endif
+                shared.saves_dir = data_folder + (shared.solo_christmas ? "test-course-saves/" : "saves/");
+                shared.room_mikhail = shared.room_christmas = false;
                 boards = own_boards;
                 shared.boards = boards;
                 focus = 0;
@@ -8005,19 +7097,21 @@ int main(int argc, char** argv) {
         direct_room.reset();
         if (!why.empty()) {
             std::string upper = why;
-            if (why != net::kDiyVersionRequired)
-                for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             shared.say(upper, 8);
         }
         std::printf("spikeout: direct: out of the room%s%s\n", why.empty() ? "" : ": ", why.c_str());
     };
     std::function<ui::MenuPage()> direct_room_page;
+    const auto make_direct_room = [&] {
+        return std::make_unique<net::DirectRoom>(direct_build,
+            [](const std::string& message) { std::printf("spikeout: %s\n", message.c_str()); },
+            (room_rules & 1) && net::LobbyClient::available());
+    };
     // An internet room: hosted (`code` empty: listed or private, direct_where) or joined by its code, through the lobby
     // on a thread of its own (some seconds); its room page meanwhile.
-    auto direct_internet = [&](const std::string& code, std::optional<uint64_t> listed_build = std::nullopt) {
-        const uint64_t room_build = code.empty() ? direct_host_build() : listed_build.value_or(direct_build);
-        direct_room = make_direct_room(room_build);
-        const bool use_mikhail = direct_room_mikhail;
+    auto direct_internet = [&](const std::string& code, std::optional<tools::ListedRoom> listed_room = std::nullopt) {
+        direct_room = make_direct_room();
         direct_lobby = std::make_unique<tools::DirectLobby>();
         {
             std::lock_guard guard(direct_failed_lock);
@@ -8027,25 +7121,24 @@ int main(int argc, char** argv) {
         const std::string name = player_name(settings);
         const auto seats = static_cast<uint8_t>(direct_seats);
         const bool listed = direct_where == 1;
-        direct_worker = std::thread([&, name, seats, listed, code, room_build, use_mikhail, listed_build] {
+        direct_worker = std::thread([&, name, seats, listed, code, listed_room] {
             std::string why;
-            uint64_t matched_build = room_build;
-            const bool ok = code.empty()
-                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, room_build, name, seats, listed, why, lobby_url, use_mikhail)
-                                : tools::direct_lobby_join(*direct_lobby, *direct_room, room_build, name, code, why, lobby_url, 0, {},
-                                                          listed_build ? std::span<const uint64_t>{} : std::span<const uint64_t>{direct_builds},
-                                                          &matched_build);
-            if (ok) set_direct_room_rules(matched_build);
+            const bool hosting = code.empty() && !listed_room;
+            const bool ok = hosting
+                                ? tools::direct_lobby_host(*direct_lobby, *direct_room, direct_build, name, seats, listed, why)
+                                : tools::direct_lobby_join(*direct_lobby, *direct_room, direct_build, name, code, why, net::kLobbyUrl,
+                                                           direct_builds, room_rules, listed_room ? &*listed_room : nullptr);
+            if (ok && hosting)
+                std::printf("room list: Arcade Link host session=%s code=%s\n",
+                            tools::direct_hex(direct_room->view().id).c_str(), direct_lobby->code.c_str());
             if (!ok) {
                 std::lock_guard guard(direct_failed_lock);
                 direct_failed = why.empty() ? "can't reach the lobby" : why;
             }
             direct_busy = false;
         });
-        if (menu_ready) {
-            menu.open(make_root());
-            menu.push(direct_room_page());
-        }
+        menu.open(make_root());
+        menu.push(direct_room_page());
     };
     // Leaving a game that has started ends it for everyone: asked first (the owner, 2026-11-17).
     auto direct_leave_page = [&] {
@@ -8067,43 +7160,21 @@ int main(int argc, char** argv) {
                            }});
         return p;
     };
-    auto direct_remove_page = [&] {
-        ui::MenuPage p{"Remove player", "Choose a player or Bot to remove before starting Arcade Link. If an older client loses its link to a new player, ask it to rejoin.", {}};
-        if (direct_room) {
-            const auto room = direct_room->view();
-            if (room.my_seat == 0 && !room.started)
-                for (uint8_t s = 1; s < room.seats; ++s) {
-                    const auto& seat = room.seat[s];
-                    if (!seat.present || !seat.admission) continue;
-                    const auto name = seat.display_name.empty() ? tools::clean_name(seat.name) : seat.display_name;
-                    p.items.push_back({std::to_string(s + 1) + "P  " + name, "", {}, {},
-                        [&, id = room.id, s, name, seat] {
-                            confirm_remove(name, s, seat.name, [&, id, s, admission = seat.admission] {
-                                return direct_room && direct_room->view().id == id && direct_room->remove_player(s, admission);
-                            });
-                        }});
-                }
-        }
-        p.items.push_back(back_item());
-        return p;
-    };
-
     direct_room_page = [&] {
         ui::MenuPage p{"Arcade link room", "", {}};
         if (!direct_room) return p;
         const net::DirectRoom::View v = direct_room->view();
         const bool host = v.my_seat == 0;
         p.items.push_back({"Status", "", [&] {
-                               if (!direct_room) return menu.translate("Left the room");
-                               if (direct_busy) return menu.translate("Going to the lobby...");
+                               if (!direct_room) return std::string("Left");
+                               if (direct_busy) return std::string("Going to the lobby...");
                                const auto w = direct_room->view();
-                               if (!w.ended.empty()) return menu.status_text(w.ended);
-                               if (w.my_seat == 0xFF) return menu.translate("Joining...");
-                               if (w.started) return menu.translate("Playing");
-                               if (!direct_lobby && direct_room->unannounced()) return menu.translate(kUnannounced);
+                               if (!w.ended.empty()) return w.ended;
+                               if (w.my_seat == 0xFF) return std::string("Joining...");
+                               if (w.started) return std::string("Playing");
                                std::string why;
-                               if (w.my_seat == 0) return direct_room->can_start(&why) ? menu.translate("Everyone is ready") : menu.status_text(why);
-                               return menu.translate(w.seat[w.my_seat].ready ? "Ready: waiting for the host" : "Not ready");
+                               if (w.my_seat == 0) return direct_room->can_start(&why) ? std::string("Everyone is ready") : why;
+                               return std::string(w.seat[w.my_seat].ready ? "Ready: waiting for the host" : "Not ready");
                            },
                            {}, {}, true});
         if (direct_lobby && host)
@@ -8129,24 +7200,23 @@ int main(int argc, char** argv) {
         for (uint8_t s = 0; s < v.seats; ++s) {
             const auto& seat = v.seat[s];
             const bool me = s == v.my_seat;
-            const auto name = seat.display_name.empty() ? upper(seat.name) : seat.display_name;
-            ui::MenuItem it{std::to_string(s + 1) + "P  " + (seat.present ? name + (me ? " " + menu.translate("(YOU)") : "") : menu.translate("(FREE)"))};
+            ui::MenuItem it{std::to_string(s + 1) + "P  " + (seat.present ? upper(seat.name) + (me ? " (YOU)" : "") : "(FREE)")};
             // (its words: this seat's links to every other one, the slowest named)
             std::string words, slowest;
             float worst = -1;
             for (uint8_t o = 0; o < v.seats; ++o)
                 if (o != s && seat.present && v.seat[o].present) {
                     const auto& l = v.links[s][o];
-                    const std::string who = o == v.my_seat ? menu.translate("you") : v.seat[o].name;
-                    words += (words.empty() ? "" : ", ") +
-                             menu.format("{} to {}", l.direct && l.one_way_ms >= 0 ? said(l.one_way_ms) : menu.translate("not yet"), who);
+                    const std::string who = o == v.my_seat ? std::string("you") : v.seat[o].name;
+                    words += (words.empty() ? "" : ", ") + (l.direct && l.one_way_ms >= 0 ? said(l.one_way_ms) : std::string("not yet")) +
+                             " to " + who;
                     if (l.one_way_ms > worst) worst = l.one_way_ms, slowest = who;
                 }
-            it.help = !seat.present ? menu.translate("A free seat: waiting for a player.")
-                      : words.empty() ? menu.translate("Waiting for the others.")
-                                      : (me ? menu.format("Your links: {}", words) : seat.name + ": " + words) + "." +
-                                            (worst > tools::kFarOneWayMs    ? menu.format(" The link to {} is too far for the arcade's link.", slowest)
-                                             : worst > tools::kGoodOneWayMs ? menu.format(" The link to {} may slow the game now and then.", slowest)
+            it.help = !seat.present ? "A free seat: waiting for a player."
+                      : words.empty() ? std::string("Waiting for the others.")
+                                      : (me ? std::string("Your links: ") : seat.name + ": ") + words + "." +
+                                            (worst > tools::kFarOneWayMs    ? " The link to " + slowest + " is too far for the arcade's link."
+                                             : worst > tools::kGoodOneWayMs ? " The link to " + slowest + " may slow the game now and then."
                                                                             : "");
             if (!me && seat.present && v.my_seat < v.seats) {
                 const auto& l = v.links[v.my_seat][s];
@@ -8154,18 +7224,18 @@ int main(int argc, char** argv) {
                 if (l.direct && l.one_way_ms >= 0) { // (the glossy bar, full for a short link: tools::link_bar)
                     it.progress = tools::link_bar(l);
                     it.progress_look = g == tools::LinkGrade::good ? 'g' : g == tools::LinkGrade::warn ? 0 : 'r';
-                    const std::string t = g == tools::LinkGrade::too_far ? menu.translate("TOO FAR") : said(l.one_way_ms);
+                    const std::string t = g == tools::LinkGrade::too_far ? "TOO FAR" : said(l.one_way_ms);
                     it.value = [t] { return t; };
                 } else {
-                    it.value = [g] { return g == tools::LinkGrade::none ? "NO LINK" : "..."; };
+                    it.value = [g] { return std::string(g == tools::LinkGrade::none ? "NO LINK" : "..."); };
                 }
             }
             if (seat.present) it.badge = seat.ready ? "READY" : "WAITING", it.badge_look = seat.ready ? 'g' : 0;
             if (me && !v.started) { // (our own row is our Ready (the owner's choice): its pill says to press it)
                 it.badge = seat.ready ? "READY" : "SET READY", it.badge_look = seat.ready ? 'g' : 'o';
-                it.help = menu.translate(seat.ready ? "You're ready (Enter / A or a click: not ready). "
-                                                    : "Enter / A or a click: ready. The host starts the game once everyone is. ") +
-                          it.help.source;
+                it.help = (seat.ready ? std::string("You're ready (Enter / A or a click: not ready). ")
+                                      : std::string("Enter / A or a click: ready. The host starts the game once everyone is. ")) +
+                          it.help;
                 it.activate = [&] {
                     if (!direct_room) return;
                     const auto w = direct_room->view();
@@ -8208,8 +7278,8 @@ int main(int argc, char** argv) {
                 // (the reason it can't start yet is the Status row's and the description's: on the button it ran past
                 // its pill, "START · ALEX AND SAM CAN'T CONNECT DIRECTLY")
                 ui::MenuItem start_button{"START",
-                                          can ? menu.translate("Every cabinet from power-on together.")
-                                              : menu.format("Not yet: {}. Once everyone is ready, every cabinet starts from power-on together.", menu.status_text(why)),
+                                          can ? "Every cabinet from power-on together."
+                                              : "Not yet: " + why + ". Once everyone is ready, every cabinet starts from power-on together.",
                                           {}, {}, [&, upper] {
                                               std::string not_yet;
                                               if (!direct_room) return;
@@ -8220,23 +7290,17 @@ int main(int argc, char** argv) {
             } else { // (a joiner: where the host has Start, what the room is waiting for: a pill, not selectable)
                 std::string waiting_for;
                 for (uint8_t s = 0; s < v.seats; ++s)
-                    if (!v.seat[s].present) waiting_for = menu.translate("WAITING FOR PLAYERS");
+                    if (!v.seat[s].present) waiting_for = "PLAYERS";
                 if (waiting_for.empty())
                     for (uint8_t s = 0; s < v.seats; ++s)
                         if (!v.seat[s].ready) {
-                            waiting_for = menu.format("WAITING FOR {} TO BE READY", s == v.my_seat ? menu.translate("YOU") : upper(v.seat[s].name));
+                            waiting_for = (s == v.my_seat ? std::string("YOU") : upper(v.seat[s].name)) + " TO BE READY";
                             break;
                         }
-                if (waiting_for.empty()) waiting_for = menu.format("WAITING FOR {} TO START", upper(v.seat[0].name));
-                ui::MenuItem waiting{waiting_for};
+                if (waiting_for.empty()) waiting_for = upper(v.seat[0].name) + " TO START";
+                ui::MenuItem waiting{"WAITING FOR " + waiting_for};
                 waiting.button = true, waiting.dim = true, waiting.info = true;
                 p.items.push_back(std::move(waiting));
-            }
-            if (host) {
-                p.items.push_back({"Remove player", "Sign in under Player Account to remove a player or Bot before starting.",
-                                   [&] { return player_signed_in() ? "" : "Sign in required"; }, {},
-                                   [&] { if (require_player_sign_in()) menu.push(direct_remove_page()); }});
-                p.items.back().disabled_when = [&] { return !player_signed_in(); };
             }
             p.items.push_back({host ? "Close room" : "Leave room", host ? "Close the room." : "Leave the room.", {}, {}, [&] {
                                    direct_end("");
@@ -8246,7 +7310,6 @@ int main(int argc, char** argv) {
             p.items.push_back({"Leave game", "Leaving ends the game for everyone in the room.", {}, {},
                                [&] { menu.push(direct_leave_page()); }});
         }
-        p.items.push_back(back_item());
         return p;
     };
     auto direct_host_page = [&] {
@@ -8258,20 +7321,14 @@ int main(int argc, char** argv) {
                                "This network: computers on your network find it (no internet needed). Internet (listed): in "
                                "the lobby's Arcade link list. Internet (private): only by its code.",
                                [&] {
-                                   return menu.translate(direct_where == 0 ? "This network" : direct_where == 1 ? "Internet (listed)"
+                                   return std::string(direct_where == 0 ? "This network" : direct_where == 1 ? "Internet (listed)"
                                                                                                              : "Internet (private)");
                                },
                                [&](int d) { direct_where = (direct_where + d + 3) % 3; }});
-#ifdef SPIKEOUT_TEST_COURSE
-        p.items.push_back({"Course", "Christmas course requires players with matching Christmas course data.",
-                           [&] { return menu.translate(direct_christmas ? "Christmas course" : "Original"); },
-                           [&](int) { direct_christmas = !direct_christmas; }});
-#endif
-        p.items.push_back(who_can_join(direct_diy_only));
         p.items.push_back({"Start hosting", "Open the room; the others find it in Arcade link.", {}, {}, [&] {
                                if (direct_where != 0 && net::LobbyClient::available()) return direct_internet("");
-                               direct_room = make_direct_room(direct_host_build());
-                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_diy_only)) {
+                               direct_room = make_direct_room();
+                               if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats))) {
                                    shared.say("CAN'T HOST: " + direct_room->error(), 5);
                                    direct_room.reset();
                                    return;
@@ -8285,7 +7342,7 @@ int main(int argc, char** argv) {
     // Join by code: typed or picked (ui::CodeInput, as network play's).
     auto direct_code_page = [&] {
         ui::MenuPage p{"Join by code",
-                       "Type the code the host's room page shows (Ctrl+V or Cmd+V pastes it), or pick its letters below. Backspace / Y: "
+                       "Type the code the host's room page shows (Ctrl+V pastes it), or pick its letters below. Backspace / Y: "
                        "delete. Enter / Start: join.",
                        {}};
         p.code = std::make_shared<ui::CodeInput>();
@@ -8302,22 +7359,17 @@ int main(int argc, char** argv) {
                        {}};
         if (direct_room) {
             p.items.push_back({"Your room", "The room you're in.", {}, {}, [&] { menu.push(direct_room_page()); }});
-            p.items.push_back({"Player name", "", [&] { return player_name(settings); }, {}, [&] { menu.push(name_page()); }});
-            p.items.push_back(display_name_item());
             p.items.push_back(back_item());
             return p;
         }
         if (!direct_discovery) {
-            direct_discovery = std::make_unique<net::DirectDiscovery>(direct_builds);
+            direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build);
             if (!direct_discovery->open()) std::printf("spikeout: can't look for arcade link rooms: %s\n", direct_discovery->error().c_str());
         }
-        if (net::LobbyClient::available()) {
-            for (std::size_t i = 0; i < direct_browsers.size(); ++i) {
-                if (direct_browsers[i]) continue;
-                direct_browsers[i] = std::make_unique<net::LobbyClient>();
-                direct_browsers[i]->connect(tools::direct_hex(direct_builds[i]),
-                                            player_name(settings), lobby_url, "direct");
-            }
+        if (!direct_browser && net::LobbyClient::available()) { // (the lobby's listed rooms: asked while this page is open)
+            direct_browser = std::make_unique<net::LobbyClient>();
+            direct_browser->connect(tools::direct_hex(direct_build), player_name(settings), net::kLobbyUrl, "direct");
+            direct_listed.clear(), direct_list_asked = false;
         }
         p.items.push_back({"Host a room", "Open a room for your friends, on this network or on the internet.", {}, {},
                            [&] { menu.push(direct_host_page()); }});
@@ -8325,34 +7377,39 @@ int main(int argc, char** argv) {
             p.items.push_back({"Join by code", "A room on the internet, by the code its host gives you.", {}, {},
                                [&] { menu.push(direct_code_page()); }});
         const auto rooms = direct_discovery->poll();
-        if (rooms.empty() && std::all_of(direct_listed.begin(), direct_listed.end(), [](const auto& list) { return list.empty(); })) p.items.push_back({"No rooms open yet", "", {}, {}, {}, true});
-        for (std::size_t i = 0; i < direct_listed.size(); ++i) {
-            const bool use_mikhail = (i % 2) != 0;
-            const uint64_t listed_build = direct_builds[i];
-            for (const net::Json& g : direct_listed[i]) { // (the internet's listed rooms)
-                const std::string code = g["code"].as_string();
-                const int seats = static_cast<int>(g["seats"].as_number()), taken = static_cast<int>(g["taken"].as_number());
-                const bool started = g["started"].as_bool();
-                ui::MenuItem item{menu.format(i >= 2 ? "{}'s Christmas room  " : "{}'s room  ", g["name"].as_string()) + std::to_string(taken) + "/" + std::to_string(seats) +
-                                      (started ? "  " + menu.translate("PLAYING") : ""),
-                                  started ? "This room's game has started." : "Join this room on the internet.", {}, {},
-                                  [&, code, started, taken, seats, listed_build] {
-                                      if (!started && taken < seats) direct_internet(code, listed_build);
-                                  }};
-                if (use_mikhail) item.detail = room_access_label(true);
-                item.country = g["country"].as_string();
-                item.estimate_ms = static_cast<int>(g["ms"].as_number(-1));
-                p.items.push_back(std::move(item));
-            }
+        if (rooms.empty() && direct_listed.empty()) p.items.push_back({"No rooms open yet", "", {}, {}, {}, true});
+        for (const net::Json& g : direct_listed) { // (the internet's listed rooms)
+            const std::string session = g["session"].as_string();
+            const tools::ListedRoom listed_room{session, session.empty() ? g["code"].as_string() : std::string()};
+            if (session.empty() && listed_room.legacy_code.empty()) continue;
+            const int seats = static_cast<int>(g["seats"].as_number()), taken = static_cast<int>(g["taken"].as_number());
+            const bool started = g["started"].as_bool();
+            ui::MenuItem item{g["name"].as_string() + "'s room  " + std::to_string(taken) + "/" + std::to_string(seats) +
+                                  (started ? "  PLAYING" : ""),
+                              started ? "This room's game has started." : "Join this room on the internet.", {}, {},
+                              [&, listed_room, started, taken, seats] {
+                                  if (!started && taken < seats) direct_internet({}, listed_room);
+                              }};
+            item.selection_key = session.empty() ? "legacy:" + listed_room.legacy_code : "internet:" + session;
+            item.country = g["country"].as_string();
+            item.estimate_ms = static_cast<int>(g["ms"].as_number(-1));
+            p.items.push_back(std::move(item));
         }
         for (const net::DirectRoomInfo& r : rooms) {
-            const bool christmas = r.build != direct_builds[0] && r.build != direct_builds[1];
-            const std::string label = menu.format(christmas ? "{}'s Christmas room  " : "{}'s room  ", r.name) + std::to_string(r.taken) + "/" + std::to_string(r.seats) +
-                                      (r.started ? "  " + menu.translate("PLAYING") : "");
-            p.items.push_back({label, r.started ? "This room's game has started." : "Join this room.", {}, {}, [&, r] {
-                                   if (r.started || r.taken >= r.seats) return;
-                                   direct_room = make_direct_room(r.build);
-                                   if (!direct_room->join(r.host, player_name(settings))) {
+            const std::string label = r.name + "'s room  " + std::to_string(r.taken) + "/" + std::to_string(r.seats) +
+                                      (r.started ? "  PLAYING" : "");
+            p.items.push_back({label, r.started ? "This room's game has started." : "Join this room.", {}, {}, [&, session = r.session] {
+                                   const auto latest = direct_discovery->poll();
+                                   const auto room = std::find_if(latest.begin(), latest.end(), [&](const net::DirectRoomInfo& info) {
+                                       return info.session == session;
+                                   });
+                                   if (room == latest.end()) {
+                                       shared.say(tools::kListedRoomGone, 6);
+                                       return;
+                                   }
+                                   if (room->started || room->taken >= room->seats) return;
+                                   direct_room = make_direct_room();
+                                   if (!direct_room->join(room->host, player_name(settings), session)) {
                                        shared.say("CAN'T JOIN: " + direct_room->error(), 5);
                                        direct_room.reset();
                                        return;
@@ -8360,10 +7417,11 @@ int main(int argc, char** argv) {
                                    menu.open(make_root());
                                    menu.push(direct_room_page());
                                }});
+            p.items.back().selection_key = "nearby:" + tools::direct_hex(r.session);
         }
-        p.items.push_back({"Player name", "", [&] { return player_name(settings); }, {}, [&] { menu.push(name_page()); }});
-        p.items.push_back(display_name_item());
         p.items.push_back(back_item());
+        for (auto& item : p.items)
+            if (!item.info && item.selection_key.empty()) item.selection_key = "action:" + item.label;
         return p;
     };
     auto network_page = [&] {
@@ -8388,14 +7446,39 @@ int main(int argc, char** argv) {
                                         "The arcade's link, for friends very close (a LAN, or a few ms apart): each computer "
                                         "runs only its own cabinet.",
                                         {}, {}, [&] { menu.push(direct_page()); }});
+#ifdef SPIKEOUT_LOBBY
+        p.items.push_back({"Display name (optional)", "DIY players can see a multilingual match name.", [&] { return settings.display_name; },
+                           {}, [&] {
+                               if (player_account.access_token().empty()) {
+                                   shared.say("Sign in under Player account");
+                                   return;
+                               }
+                               ui::MenuPage page{"Display name (optional)", "Leave blank to use Player name.", {}};
+                               page.text = std::make_shared<ui::TextInput>();
+                               page.text->max_bytes = net::kDisplayNameBytes;
+                               page.text->text = settings.display_name;
+                               page.text->done = [&](const std::string& typed) {
+                                   if (!net::valid_display_name(typed)) {
+                                       shared.say("Invalid display name");
+                                       return;
+                                   }
+                                   settings.display_name = typed;
+                                   changed();
+                                   menu.pop();
+                               };
+                               menu.push(std::move(page));
+                           }});
+#endif
+        p.items.push_back({"Course and fighters", "Use matching rules in Network Play and Arcade Link.",
+                           [&, room_rule_name] { return std::string(room_rule_name(room_rules)); },
+                           [&, select_room_rules](int direction) { select_room_rules(direction); }});
         p.items.push_back({"Player name", "The name the other players see. Enter: change it.", [&] { return player_name(settings); },
                            {}, [&] { menu.push(name_page()); }});
-        p.items.push_back(display_name_item());
-
-        if (net::report::support_available())
+        if (net::report::available())
             p.items.push_back({"Send reports", kSendReportsText, [&] { return on_off(settings.send_reports >= 1); },
                                [&](int) {
-                                   set_send_reports(settings.send_reports >= 1 ? 0 : 2);
+                                   settings.send_reports = settings.send_reports >= 1 ? 0 : 2;
+                                   changed();
                                }});
         // (no input delay, board mode or rollback to set: chosen by themselves, net_begin; the owner's choice)
         p.items.push_back(back_item());
@@ -8408,507 +7491,127 @@ int main(int argc, char** argv) {
     auto ask_reports_page = [&] {
         ui::MenuPage p{"Help improve the game?", kSendReportsText, {}};
         auto answer = [&](int yes) {
-            set_send_reports(yes);
+            settings.send_reports = yes;
+            changed();
             std::printf("settings: reports: %s\n", yes ? "yes (sent by the game)" : "no");
             menu.close();
         };
-        p.items.push_back({"Yes, send them", "Network Play communication errors can be sent during the match. You can change this in Game or Network play.", {},
+        p.items.push_back({"Yes, send them", "Sent between games, never during a network game. You can change this in Game or Network play.", {},
                            {}, [answer] { answer(2); }});
         p.items.push_back({"No", "Nothing is sent. Problems are still saved here, for Report a problem.", {}, {}, [answer] { answer(0); }});
         return p;
     };
 #ifdef SPIKEOUT_TEAMMATES
-    auto bot_page = [&] {
-        ui::MenuPage p{"Bot settings", "Bots use room seats. Open them before starting Arcade Link. Delete or Y clears a shortcut.", {}};
-        p.items.push_back({"Open Bot", "Choose a fighter or resume a removed Bot's seat.", {}, {}, [&] {
-            ui::MenuPage fighters{"Open Bot", "", {}};
-            if (netgame && netgame->running && netgame->session().hosting()) {
-                const auto room = netgame->session().session_id();
-                const auto seats = netgame->session().seats();
-                for (uint8_t seat = 0; seat < net::kMaxSeats; ++seat) {
-                    const auto& previous = bots.replacements()[seat];
-                    if (!previous || seats[seat].state != net::Session::SeatView::State::gone || seats[seat].retiring ||
-                        seats[seat].name != previous->previous_name) continue;
-                    fighters.items.push_back({menu.format("Resume {}P Bot", seat + 1),
-                        "Sign in under Player Account to resume this Bot's fighter and game state.",
-                        [&] { return player_signed_in() ? "" : "Sign in required"; }, {},
-                        [&, room, seat, previous = *previous] {
-                            if (!require_player_sign_in()) return;
-                            if (!netgame || netgame->session().session_id() != room || !replace_bot(seat, previous)) {
-                                shared.say("BOT SEAT IS NOT AVAILABLE YET");
-                                return;
-                            }
-                            menu.pop();
-                        }});
-                    fighters.items.back().disabled_when = [&] { return !player_signed_in(); };
-                }
-            }
-            for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
-                const auto fighter = static_cast<tools::spikebot::Fighter>(i);
-                const bool mikhail = fighter == tools::spikebot::Fighter::mikhail;
-                fighters.items.push_back({tools::spikebot::kFighterNames[i], mikhail ? "Available in DIY Game Lab rooms with extra fighters." : "", {}, {}, [&, fighter, mikhail] {
-                    const bool mikhail_account = voice_account.has_valid_session();
-                    if (mikhail && !mikhail_account) {
-                        shared.say("SIGN IN UNDER PLAYER ACCOUNT TO USE MIKHAIL");
-                        return;
-                    }
-                    if (mikhail && ((netgame && !netgame->mikhail) || (direct_room && (direct_busy || !direct_room_mikhail)))) {
-                        shared.say("MIKHAIL BOTS NEED A DIY GAME LAB ROOM WITH EXTRA FIGHTERS");
-                        return;
-                    }
-                    if (direct_room && direct_room->started()) {
-                        shared.say("ADD ARCADE LINK BOTS BEFORE STARTING THE ROOM");
-                        return;
-                    }
-                    const bool in_progress = netgame && netgame->running;
-                    if (netgame && (netgame->spectator || in_progress != netgame->session().running())) {
-                        shared.say("BOTS NEED A PLAYER IN THE ROOM");
-                        return;
-                    }
-                    if (in_progress) {
-                        auto& session = netgame->session();
-                        const auto seats = session.seats();
-                        bool available = false;
-                        for (uint8_t seat = 0; seat < net::kMaxSeats; ++seat)
-                            if (seats[seat].state == net::Session::SeatView::State::open && session.fresh_cabinet(seat))
-                                available = true;
-                        if (!available) {
-                            const bool retiring = std::any_of(seats.begin(), seats.end(), [](const auto& seat) { return seat.retiring; });
-                            shared.say(retiring ? "WAIT FOR THE REMOVED FIGHTER TO LEAVE" : "NO OPEN CABINET FOR A BOT");
-                            return;
-                        }
-                    }
-                    bots.set_mikhail_account(mikhail_account);
-                    if (!bot_program || !bots.open(fighter, in_progress)) {
-                        shared.say(bot_program ? "UP TO THREE LOCAL BOTS" : "COULD NOT FIND THE GAME PROGRAM");
-                        return;
-                    }
-                    if (mikhail && !netgame && !direct_room) net_diy_only = direct_diy_only = true;
-                    menu.pop();
-                    tick_bots();
-                }});
-            }
-            fighters.items.push_back(back_item());
-            menu.push(std::move(fighters));
-        }});
-        for (std::size_t i = 0; i < tools::BotProcesses::kCount; ++i)
-            p.items.push_back({menu.translate("Bot ") + std::to_string(i + 1), "", [&, i] {
-                const auto& bot = bots.bots()[i];
-                std::string state;
-                if (bot.state == tools::BotProcesses::State::seated) state = menu.format("Seated (P{})", bot.seat + 1);
-                else if (bot.state == tools::BotProcesses::State::closed && !bot.reason.empty())
-                    state = menu.format("Closed. {}", menu.translate(bot.reason));
-                else state = menu.translate(tools::BotProcesses::status(bot));
-                if (bot.state == tools::BotProcesses::State::closed) return state;
-                return menu.translate(tools::spikebot::kFighterNames[static_cast<std::size_t>(bot.fighter)]) + " · " + state;
-            }, {}, {}, true});
-        for (std::size_t i = 0; i < tools::kBotBindingNames.size(); ++i) {
-            p.items.push_back({tools::kBotBindingNames[i], "Bind a keyboard key or a button on your controller.",
-                [&, i] {
-                    const int key = settings.bot_keys[i], button = settings.bot_buttons[i];
-                    std::string value = key ? diy_binding_name({tools::BindingKind::bot, false, 0, i}, key) : "";
-                    if (button || settings.invalid_bot_buttons[i]) {
-                        if (!value.empty()) value += " / ";
-                        if (settings.invalid_bot_buttons[i])
-                            value += menu.translate("None") + " (" + menu.translate("invalid input") + ")";
-                        else value += diy_binding_name({tools::BindingKind::bot, true, 0, i}, button, player_pads()[0]);
-                    }
-                    return value.empty() ? menu.translate("None") : value;
-                }, {}, [&, i] {
-                    capture_binding({tools::BindingKind::bot, false, 0, i}, 0, true);
-                }, false, [&, i] {
-                    auto next = settings;
-                    tools::write_binding(next, {tools::BindingKind::bot, diy_clear_controller, 0, i}, 0);
-                    commit_binding_edit(std::move(next));
-                }});
+    const auto arcade_names = [](const net::DirectRoom::View& room) {
+        std::vector<std::string> names(room.seats);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            if (room.seat[i].present) names[i] = room.seat[i].name;
+        return names;
+    };
+    const auto tick_bots = [&] {
+        bots.poll();
+        bots.set_mikhail_account(shared.mikhail_account);
+        if (!bot_program || (!bots.has_waiting() && !bots.has_joining())) return;
+        std::vector<std::string> extra{"--input-delay", "auto"};
+        if (direct_room && !direct_busy) {
+            const auto room = direct_room->view();
+            const auto profile = direct_profile(room.build);
+            if (profile & 2) extra.push_back("--test-course");
+            if (room.my_seat >= room.seats || !room.ended.empty() || room.started) return;
+            const std::string code = direct_lobby ? direct_lobby->code : std::string{};
+            bots.launch(path_utf8(bot_program->program), rom_in_use, room.id, room.my_seat, room.host, room.seats,
+                        code, net::kLobbyUrl, 0, false, extra, true, (profile & 1) != 0);
+            bots.update_arcade_seats(arcade_names(room));
+            return;
         }
-        p.items.push_back({"train Bots", "Uses completed Network Play recordings to train bots.",
-            [&] { return on_off(settings.train_bots); }, {}, [&] {
-                settings.train_bots = !settings.train_bots;
-                shared.training->set_enabled(settings.train_bots != 0 && (!test_run || training_test));
-                shared.network_copies->set_enabled(settings.train_bots != 0 && (!test_run || training_test));
-                changed();
-                if (!test_run) tools::save_settings(settings_path, settings);
-            }});
-        p.items.push_back({"Single train Bots", "Uses single-player gameplay data to train bots.",
-            [&] { return on_off(settings.single_train_bots); }, {}, [&] {
-                settings.single_train_bots = !settings.single_train_bots;
-                shared.training->set_single_enabled(settings.single_train_bots != 0 && (!test_run || training_test));
-                if (!test_run) tools::save_settings(settings_path, settings);
-                menu.refresh();
-            }});
-        p.items.push_back({"Network training uploads", "Previous launch only. Held copies wait for host information; failed uploads remain pending.",
-                           [&] { const auto counts = shared.training->network_counts(); return menu.format("Pending {} / Held {} / Sent {}", counts[0], counts[1], counts[2]); }, {}, {}, true});
-        p.items.push_back(back_item());
-        return p;
+        if (!netgame || !netgame->ready || netgame->failed || netgame->spectator || !netgame->session().greeted() ||
+            netgame->running != netgame->session().running()) return;
+        auto& session = netgame->session();
+        if (netgame->room_rules & 2) extra.push_back("--test-course");
+        const bool in_progress = netgame->running;
+        if (in_progress && !netgame->host) return;
+        const auto seats = session.seats();
+        using Seat = net::Session::SeatView::State;
+        const auto me = std::find_if(seats.begin(), seats.end(), [](const auto& seat) { return seat.state == Seat::me; });
+        if (me == seats.end()) return;
+        const auto address = netgame->host ? net::Address{0x7F000001u, session.port()} : session.host_address();
+        const auto count = static_cast<uint8_t>(session.players().size());
+        std::string code;
+        if (!in_progress) { std::lock_guard guard(netgame->lock); code = netgame->code; }
+        if (!real_netboard) extra.insert(extra.end(), {"--netboard", "sim"});
+        if (old_link) extra.push_back("--net-old-link");
+        if (net_delay >= 0) extra.insert(extra.end(), {"--input-delay", std::to_string(net_delay)});
+        if (!test_state_file.empty()) extra.insert(extra.end(), {"--load-state", test_net_state});
+        const uint64_t rollback = net_rollback_forced ? net_rollback : netgame->internet ? kAutoRollback : 0;
+        bots.launch(path_utf8(bot_program->program), rom_in_use, session.session_id(),
+                    static_cast<std::size_t>(me - seats.begin()), address, count, code, net::kLobbyUrl,
+                    rollback, in_progress, extra, false, (netgame->room_rules & 1) != 0);
+        bots.update_seats(seats);
+    };
+    const auto bot_page = [&] {
+        ui::MenuPage page{"Bot teammates", "Add a teammate to an unused cabinet.", {}};
+        const bool waiting = (direct_room && !direct_busy && !direct_running) ||
+            (netgame && netgame->ready && !netgame->running && !netgame->spectator);
+        if (waiting || (netgame && netgame->host && netgame->running && netgame->session().has_unused_cabinet())) {
+            const auto profile = direct_room ? direct_profile(direct_room->view().build) : netgame->room_rules;
+            for (std::size_t i = 0; i < tools::spikebot::kFighterNames.size(); ++i) {
+                if (i == 4 && (!(profile & 1) || !shared.mikhail_account)) continue;
+                page.items.push_back({std::string("Add ") + tools::spikebot::kFighterNames[i], "", {}, {}, [&, i] {
+                    const bool in_progress = netgame && netgame->running;
+                    if (in_progress && (!netgame->host || !netgame->session().has_unused_cabinet())) return;
+                    if (direct_running) return;
+                    if (bots.open(static_cast<tools::spikebot::Fighter>(i), in_progress)) tick_bots();
+                    else shared.say("NO BOT SLOT AVAILABLE", 4);
+                }});
+            }
+        }
+        for (const auto& bot : bots.bots()) {
+            if (!bot.name.empty())
+                page.items.push_back({bot.name, tools::BotProcesses::status(bot), {}, {}, {}});
+        }
+        if (direct_running || (netgame && netgame->running)) {
+            for (std::size_t i = 0; i < tools::spikebot::kOrderNames.size(); ++i)
+                page.items.push_back({tools::spikebot::kOrderNames[i], "", {}, {}, [&, i] { bots.shortcut(i); }});
+        }
+        page.items.push_back(back_item());
+        return page;
     };
 #endif
-    enum class LiveCheck { reserve, start, heartbeat, finish };
-    std::future<net::voice_service::Result> live_request;
-    LiveCheck live_check = LiveCheck::reserve;
-    std::string live_token, live_id, live_status;
-    bool live_recorded = false;
-    net::DirectRoom::LivePreviews direct_previews;
-    std::array<std::chrono::steady_clock::time_point, net::kDirectSeats> direct_preview_at{};
-    std::array<bool, net::kDirectSeats> direct_preview_dirty{};
-    uint64_t direct_preview_room = 0;
-    tools::LiveSettings live_session_settings;
-    auto save_live_settings = [&](tools::LiveSettings next) {
-        if (!next.save(live_settings_file)) {
-            shared.say("COULD NOT SAVE LIVE SETTINGS", 5);
-            return false;
+    const auto damage_history_path = tools::utf8_path(data_folder + "friendly-fire.tsv");
+    std::array<tools::FriendlyFireTotals, net::kMaxSeats> damage_taken{}, damage_dealt{};
+    uint64_t damage_match = 0;
+    const auto damage_history_page = [&] {
+        ui::MenuPage page{"Friendly fire history", "Confirmed damage involving your cabinet.", {}};
+        std::ifstream file(damage_history_path);
+        std::deque<std::string> rows;
+        for (std::string row; std::getline(file, row);) {
+            if (rows.size() == 70) rows.pop_front();
+            rows.push_back(std::move(row));
         }
-        live_settings = std::move(next);
-        shared.live.set_mix(live_settings.mix);
-        shared.live.set_joystick(live_settings.joystick);
-        return true;
-    };
-    shared.live.set_mix(live_settings.mix);
-    shared.live.set_joystick(live_settings.joystick);
-
-    struct LiveMusicPicker {
-        std::mutex mutex;
-        bool open = false;
-        std::optional<std::string> path;
-
-        static void SDLCALL picked(void* data, const char* const* files, int) {
-            std::unique_ptr<std::shared_ptr<LiveMusicPicker>> holder(
-                static_cast<std::shared_ptr<LiveMusicPicker>*>(data));
-            auto& result = **holder;
-            std::lock_guard guard(result.mutex);
-            if (files && files[0]) result.path = files[0];
-            result.open = false;
-        }
-    };
-    auto live_music_picker = std::make_shared<LiveMusicPicker>();
-    std::future<std::shared_ptr<const tools::LiveMusicSamples>> live_music_decode;
-    std::string live_music_candidate, live_music_status;
-    bool live_music_selected = false;
-    auto load_live_music_file = [&](std::string path, bool selected) {
-        live_music_selected = selected;
-        live_music_candidate = std::move(path);
-        live_music_status = "Loading music...";
-        live_music_decode = std::async(std::launch::async, tools::load_live_music,
-                                       utf8_path(live_music_candidate), tools::LiveStream::kAudioRate);
-    };
-    if (!live_settings.music_file.empty()) load_live_music_file(live_settings.music_file, false);
-
-    std::future<std::shared_ptr<tools::LiveArt>> live_art_reload;
-    auto last_art_profiles = settings.live_art;
-    bool live_ending = false;
-    bool live_failure_reported = false;
-    auto live_next_report = std::chrono::steady_clock::now();
-    auto source_wait = [&]() -> std::string {
-        if (direct_room) {
-            if (!direct_running) return "Waiting for the Arcade Link game";
-            const auto room = direct_room->view();
-            if (room.my_seat != 0) return "Only the Arcade Link host can stream all player views";
-            const auto now = std::chrono::steady_clock::now();
-            if (!shared.live_single_ready || room.seats < 2 || room.id != direct_preview_room ||
-                std::any_of(direct_preview_at.begin() + 1, direct_preview_at.begin() + room.seats,
-                            [&](auto at) { return now - at > std::chrono::seconds(3); }))
-                return "Waiting for Arcade Link player views";
-            return {};
-        }
-        if (netgame) {
-            if (!netgame->running || (shared.catching_up && !shared.watching) || shared.to_seat)
-                return netgame->spectator ? "Waiting for the spectator view" : "Waiting for the network game";
-            if (!netgame->spectator && shared.one_board_frame != ~0ull)
-                return "All room views are required";
-            const auto board_mask = shared.one_board_frame == ~0ull ? (1u << shared.boards) - 1 : (1u << shared.watched);
-            if ((shared.live_ready_boards & board_mask) != board_mask) return "Waiting for game pictures";
-            return {};
-        }
-        return shared.live_single_ready ? std::string{} : "Waiting for the single-player game";
-    };
-    auto finish_live_record = [&] {
-        auto token = std::move(live_token), id = std::move(live_id);
-        live_token.clear();
-        live_id.clear();
-        live_recorded = false;
-        live_ending = true;
-        live_check = LiveCheck::finish;
-        live_request = std::async(std::launch::async, [token = std::move(token), id = std::move(id)] {
-            net::voice_service::live_request("stop", id, token);
-            return net::voice_service::live_request("cancel", id, token);
-        });
-    };
-    const auto clear_live_watching_link = [&] {
-        if (live_settings.watch_url == live_session_settings.watch_url && !live_settings.watch_url.empty()) {
-            auto next = live_settings;
-            next.watch_url.clear();
-            save_live_settings(std::move(next));
-        }
-    };
-    const auto stop_live_from_menu = [&] {
-        if (!shared.live.running()) return;
-        shared.live.stop();
-        clear_live_watching_link();
-        menu.refresh();
-    };
-    auto live_audio_page = [&] {
-        ui::MenuPage page{"Stream audio", "Changes take effect on the broadcast immediately.", {}};
-        const auto toggle = [&](const char* label, const char* help, bool tools::LiveMix::* field) {
-            page.items.push_back({label, help, [&, field] { return live_settings.mix.*field ? "On" : "Off"; },
-                [&, field](int) {
-                    auto next = live_settings;
-                    next.mix.*field = !(next.mix.*field);
-                    save_live_settings(std::move(next));
-                }});
-        };
-        const auto slider = [&](const char* label, const char* help, int tools::LiveMix::* field, int maximum) {
-            const auto apply = [&, field, maximum](int level) {
-                auto next = live_settings;
-                next.mix.*field = std::clamp(level, 0, maximum);
-                if (next.mix != live_settings.mix) save_live_settings(std::move(next));
-            };
-            ui::MenuItem item{label, help, [&, field] { return std::to_string(live_settings.mix.*field) + "%"; },
-                [&, field, apply](int step) { apply(live_settings.mix.*field + step * 10); }};
-            item.slider_max = maximum;
-            item.slider_mark = maximum > 100 ? 100 : -1;
-            item.level = [&, field] { return live_settings.mix.*field; };
-            item.set = [apply](int level) { apply((level + 2) / 5 * 5); };
-            page.items.push_back(std::move(item));
-        };
-        toggle("Game effects and character voices", "Hits, voices and other arcade sound effects.",
-               &tools::LiveMix::effects);
-        slider("Game effects volume", "Volume of arcade effects and character voices.",
-               &tools::LiveMix::effects_volume, 200);
-        page.items.push_back({"Background music", "Original arcade music, silence or a local audio file.",
-            [&] { return menu.translate(tools::kLiveMusicLabels[static_cast<std::size_t>(live_settings.mix.music)]); },
-            [&](int step) {
-                auto next = live_settings;
-                const auto mode = static_cast<int>(next.mix.music);
-                next.mix.music = static_cast<tools::LiveMusic>((mode + (step < 0 ? 2 : 1)) % 3);
-                save_live_settings(std::move(next));
-            }});
-        page.items.push_back({"Choose custom music", "Select a local MP3 or WAV. The current track plays until the new file is ready.",
-            [&] {
-                if (!live_music_status.empty()) return menu.translate(live_music_status);
-                return live_settings.music_file.empty() ? menu.translate("No file selected")
-                    : path_utf8(utf8_path(live_settings.music_file).filename());
-            }, {}, [&] {
-                auto& picker = *live_music_picker;
-                {
-                    std::lock_guard guard(picker.mutex);
-                    if (picker.open || live_music_decode.valid()) return;
-                    picker.open = true;
-                }
-                static constexpr SDL_DialogFileFilter filters[] = {{"Music files", "mp3;wav"}};
-                auto* callback_state = new std::shared_ptr<LiveMusicPicker>(live_music_picker);
-                static constexpr SDL_DialogFileFilter chinese_filters[] = {{"音樂檔案", "mp3;wav"}};
-                SDL_ShowOpenFileDialog(&LiveMusicPicker::picked, callback_state, window,
-                                       menu.language() == ui::MenuLanguage::traditional_chinese ? chinese_filters : filters,
-                                       1, nullptr, false);
-            }});
-        slider("Custom music volume", "Volume of the selected MP3 or WAV.",
-               &tools::LiveMix::music_volume, 100);
-        toggle("Include room voice", "Lets viewers hear the other players in the room.", &tools::LiveMix::room_voice);
-        toggle("Include my microphone", "Lets viewers hear your microphone when you transmit in the room.", &tools::LiveMix::microphone);
-        page.items.push_back(back_item());
-        return page;
-    };
-    auto live_options_page = [&] {
-        ui::MenuPage page{"Live settings", live_settings.needs_reentry
-            ? "Live stream service provided by DIY Game Lab. Re-enter settings from the earlier encrypted format."
-            : "Live stream service provided by DIY Game Lab. YouTube settings are saved to youtube-live.ini on this device.", {}};
-        if (voice_account.access_token().empty()) {
-            page.items.push_back({"Sign in under Player account", "", {}, {}, {}, true});
-            page.items.push_back(back_item());
-            return page;
-        }
-        if (shared.live.running()) {
-            ui::MenuItem stop{"Stop live stream", "Stops the broadcast and clears the saved watching link.", {}, {}, stop_live_from_menu};
-            stop.disabled_when = [&] { return !shared.live.running(); };
-            page.items.push_back(std::move(stop));
-        }
-        page.items.push_back({"YouTube", "", {}, {}, {}, true});
-        auto field = [&](const char* name, std::string tools::LiveSettings::* member, bool secret) {
-            ui::MenuItem item{name, "Changes take effect the next time you start a broadcast.", [&, member, secret] {
-                const auto& value = live_settings.*member;
-                return secret && !value.empty() ? menu.translate("From saved key") : value;
-            }, {}, [&, name, member, secret] {
-                if (voice_account.access_token().empty()) return;
-                ui::MenuPage input{name, "", {}};
-                input.text = std::make_shared<ui::TextInput>();
-                input.text->password = secret;
-                input.text->max_bytes = secret ? 256 : 2000;
-                if (!secret) input.text->text = live_settings.*member;
-                input.text->done = [&, member](const std::string& value) {
-                    if (voice_account.access_token().empty()) { menu.pop(); return; }
-                    auto next = live_settings;
-                    next.*member = value;
-                    save_live_settings(std::move(next));
-                    menu.pop();
-                };
-                menu.push(std::move(input));
-            }};
-            item.disabled_when = [&] { return voice_account.access_token().empty(); };
-            page.items.push_back(std::move(item));
-        };
-        field("Stream URL", &tools::LiveSettings::url, false);
-        field("Stream key", &tools::LiveSettings::key, true);
-        field("Watching link", &tools::LiveSettings::watch_url, false);
-        ui::MenuItem resolution{"Stream resolution", "Output resolution for the next broadcast.",
-            [&] { return std::string(tools::kLiveQualities[static_cast<std::size_t>(live_settings.quality)]); },
-            {}, [&] {
-                if (voice_account.access_token().empty()) return;
-                ui::MenuPage resolutions{"Stream resolution", "Choose the resolution for your next broadcast.", {}};
-                for (std::size_t q = 0; q < tools::kLiveQualities.size(); ++q)
-                    resolutions.items.push_back({tools::kLiveQualities[q], "", {}, {}, [&, q] {
-                        if (voice_account.access_token().empty()) { menu.pop(); return; }
-                        auto next = live_settings;
-                        next.quality = static_cast<tools::LiveQuality>(q);
-                        save_live_settings(std::move(next));
-                        menu.pop();
-                    }});
-                resolutions.items.push_back(back_item());
-                menu.push(std::move(resolutions));
-            }};
-        resolution.disabled_when = [&] { return voice_account.access_token().empty(); };
-        page.items.push_back(std::move(resolution));
-        page.items.push_back({"Stream layout", "The game view changes immediately. Multiplayer room views keep their grid.",
-            [&] { return live_settings.wide ? "Follow game widescreen" : "Arcade"; }, [&](int) {
-                auto next = live_settings;
-                next.wide = !next.wide;
-                save_live_settings(std::move(next));
-            }});
-        page.items.push_back({"Show virtual joystick", "Overlay the joystick and button presses on the broadcast.",
-            [&] { return live_settings.joystick ? "On" : "Off"; }, [&](int) {
-                auto next = live_settings;
-                next.joystick = !next.joystick;
-                save_live_settings(std::move(next));
-            }});
-        page.items.push_back({"Stream audio", "Choose what the audience hears.", {}, {},
-                              [&] { menu.push(live_audio_page()); }});
-        for (std::size_t index = 0; index < settings.live_art.size(); ++index) {
-            page.items.push_back({tools::kLiveArtLabels[index], "Choose artwork for this position.", {}, {}, [&, index] {
-                if (voice_account.access_token().empty()) return;
-                const auto make_page = [&, index](auto self) -> ui::MenuPage {
-                    auto page = tools::live_art_settings_page(settings.live_art[index], changed,
-                        [&, self] { menu.replace(self(self)); },
-                        [&](int seconds) { return menu.format("{} s", seconds); });
-                    page.name = tools::kLiveArtLabels[index];
-                    for (auto& item : page.items)
-                        item.disabled_when = [&] { return voice_account.access_token().empty(); };
-                    return page;
-                };
-                menu.push(make_page(make_page));
-            }});
+        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+            std::istringstream fields(*it);
+            uint64_t date{}, room{}, frame{};
+            int hp{}, ko{}, dealt{};
+            std::string other;
+            if (!(fields >> date >> room >> frame >> hp >> ko >> dealt >> std::quoted(other))) continue;
+            page.items.push_back({(dealt ? "Dealt to " : "Taken from ") + other,
+                std::to_string(hp) + (ko ? " HP · KO · frame " : " HP · frame ") + std::to_string(frame), {}, {}, {}});
         }
         page.items.push_back(back_item());
         return page;
-    };
-    auto live_confirm_reason = [&] {
-        std::string reason;
-        const auto append = [&](const char* text) {
-            if (!reason.empty()) reason += "  ";
-            reason += menu.translate(text);
-        };
-        if (voice_account.access_token().empty()) append("Sign in under Player account.");
-        if (!live_settings.valid_url()) append(live_settings.url.empty() ? "Enter the Stream URL." : "Stream URL must use rtmps://.");
-        if (!live_settings.valid_key()) append(live_settings.key.empty() ? "Enter the Stream key." : "Check the Stream key format.");
-        if (live_settings.watch_url.empty()) append("Enter a Watching link.");
-        if (live_request.valid() || shared.live.state() == tools::LiveStream::State::stopping)
-            append("Wait for the current broadcast request to finish.");
-        return reason;
-    };
-    auto start_live = [&] {
-        if (!live_confirm_reason().empty() || shared.live.running()) return;
-        live_session_settings = live_settings;
-        live_token = voice_account.access_token();
-        live_failure_reported = false;
-        live_status = "Checking watching link";
-        live_check = LiveCheck::reserve;
-        live_request = std::async(std::launch::async, net::voice_service::live_request,
-                                  "reserve", live_session_settings.watch_url, live_token);
-        menu.pop();
-        menu.refresh();
-    };
-    std::string shown_live_reason;
-    auto live_confirm_page = [&] {
-        auto page = tools::confirm_live_stream(start_live, [&] { menu.pop(); });
-        shown_live_reason = live_confirm_reason();
-        if (!shown_live_reason.empty()) {
-            page.note = shown_live_reason;
-            page.items.front().help = shown_live_reason;
-            page.items.back().help = shown_live_reason;
-        }
-        page.items.front().disabled_when = [&] { return !live_confirm_reason().empty(); };
-        return page;
-    };
-    auto tick_live = [&](std::chrono::steady_clock::time_point now) {
-        const bool signed_out = voice_account.access_token() != live_token;
-        if (!live_id.empty() && signed_out && shared.live.running()) shared.live.stop();
-        if (live_request.valid() && live_request.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            const auto result = live_request.get();
-            if (live_check == LiveCheck::reserve) {
-                live_status.clear();
-                if (!result.ok()) {
-                    if (result.http_status == 409) clear_live_watching_link();
-                    live_status = "Could not start broadcast";
-                    shared.say(result.error, 5);
-                } else {
-                    live_id = result.room_id;
-                    if (signed_out) finish_live_record();
-                    else {
-                        shared.live_direct_views = 0;
-                        direct_preview_dirty.fill(true);
-                        live_next_report = now;
-                        last_art_profiles = settings.live_art;
-                        shared.live.start(live_session_settings.destination(), live_session_settings.quality, live_art_directory, settings.live_art);
-                    }
-                }
-            } else if (live_check == LiveCheck::finish) {
-                live_ending = false;
-            } else {
-                if (result.ok()) live_recorded = true;
-                else if (result.http_status == 401 || result.http_status == 403 || result.http_status == 409) {
-                    shared.live.stop();
-                    shared.say(result.error, 5);
-                }
-            }
-        }
-        if (shared.live.state() == tools::LiveStream::State::failed && !live_failure_reported) {
-            live_failure_reported = true;
-            shared.say("LIVE ENCODER OR STREAM CONNECTION FAILED", 5);
-        }
-        if (live_id.empty() || live_request.valid()) return;
-        const auto state = shared.live.state();
-        if (state == tools::LiveStream::State::idle || state == tools::LiveStream::State::failed) {
-            finish_live_record();
-        } else if (state == tools::LiveStream::State::streaming && now >= live_next_report) {
-            live_next_report = now + std::chrono::seconds(live_recorded ? 20 : 5);
-            live_check = live_recorded ? LiveCheck::heartbeat : LiveCheck::start;
-            live_request = std::async(std::launch::async, net::voice_service::live_request,
-                                      live_recorded ? "heartbeat" : "start", live_id, live_token);
-        }
     };
     auto root_page = [&] {
         ui::MenuPage p{"", "", {}};
-        p.items.push_back({"Language / 語言", "Choose the menu language.",
-                           [&] {
-                               return std::string(settings.menu_language == ui::MenuLanguage::english ? "English" : "繁體中文");
-                           },
-                           [&](int) {
-                               settings.menu_language = settings.menu_language == ui::MenuLanguage::english
-                                   ? ui::MenuLanguage::traditional_chinese : ui::MenuLanguage::english;
-                               menu.set_language(settings.menu_language);
-                               settings_changed = true;
-                               if (!test_run && !tools::save_settings(settings_path, settings))
-                                   std::fprintf(stderr, "spikeout: could not save menu language\n");
-                           }});
-        // When in a room, Enter still takes the player back to it.
-        if (netgame) {
-            p.initial_selection = 1;
+        // In a room (the menu closed with Esc doesn't leave it): first, and
+        // selected when the menu opens, so Enter goes back to it.
+        if (netgame)
             p.items.push_back({"Your room",
                                "You're still in this network game's room: Enter goes back to it (to start the game, or leave).",
                                [&] {
                                    if (!netgame) return std::string();
                                    if (netgame->spectator)
-                                       return netgame->running && shared.spectating
-                                           ? menu.translate("Watching ") + std::to_string(shared.local + 1) + "P"
-                                           : menu.translate("Watching");
+                                       return netgame->running && shared.spectating ? "Watching " + std::to_string(shared.local + 1) + "P"
+                                                                                    : std::string("Watching");
                                    std::size_t taken = 0;
                                    const auto players = netgame->session().players();
                                    for (const std::string& name : players) taken += name.empty() ? 0 : 1;
@@ -8917,27 +7620,23 @@ int main(int argc, char** argv) {
                                        const auto seats = netgame->session().seats();
                                        for (std::size_t s = 0; s < seats.size(); ++s)
                                            if (seats[s].state == net::Session::SeatView::State::me)
-                                               return menu.translate("Playing as ") + std::to_string(s + 1) + "P";
-                                       return menu.translate("Playing");
+                                               return "Playing as " + std::to_string(s + 1) + "P";
+                                       return std::string("Playing");
                                    }
-                                   return menu.translate(netgame->host ? "Hosting, " : "Joined, ") + count;
+                                   return std::string(netgame->host ? "Hosting, " : "Joined, ") + count;
                                },
                                {}, [&] { menu.push(lobby_page()); }});
-        }
         p.items.push_back({"Resume", "Back to the game.", {}, {}, [&] { menu.close(); }});
-        if (netgame && netgame->running)
-            p.items.push_back({"Report a problem", "Describe what happened or save a report ZIP.",
-                               {}, {}, [&] { menu.push(report_page()); }});
         if (newer_version)
-            p.items.push_back({menu.format("Version {} is out", newer_version->version),
-                               menu.format("This is version {}. Install it from here, or see what's new. Players need the same version to play together.",
-                                           net::kVersion),
+            p.items.push_back({"Version " + newer_version->version + " is out",
+                               "This is version " + std::string(net::kVersion) +
+                                   ". Install it from here, or see what's new. Players need the same version to play together.",
                                [&] { // (how its download is going, on the right)
                                    using Stage = net::install::Download::Stage;
                                    const auto s = update_download.stage();
                                    if (s == Stage::downloading && update_download.total())
                                        return std::to_string(update_download.done() * 100 / update_download.total()) + "%";
-                                   return menu.translate(s == Stage::checking ? "Checking" : s == Stage::ready ? "Ready"
+                                   return std::string(s == Stage::checking ? "Checking" : s == Stage::ready ? "Ready"
                                                       : s == Stage::failed ? "Failed" : "");
                                },
                                {}, [&] { menu.push(update_page()); }});
@@ -8947,70 +7646,49 @@ int main(int argc, char** argv) {
                            }});
         p.items.push_back({"Display", "Fullscreen, the picture's shape, the widescreen HUD, the frame rate and the network status.",
                            {}, {}, [&] { menu.push(display_page()); }});
-        p.items.push_back({"Decorations", "Show or hide seasonal decorations.", {}, {}, [&] { menu.push(decorations_page()); }});
         p.items.push_back({"Graphics", "How sharp the 3D is: render scale, antialiasing, quads, the 3D renderer, smooth motion.",
                            {}, {}, [&] { menu.push(graphics_page()); }});
         p.items.push_back({"Filters", "The arcade picture's look: CRT colours, the screen filter, the 2D's scaling and softness.",
                            {}, {}, [&] { menu.push(filters_page()); }});
-        p.items.push_back({"Player account", "Player account service provided by DIY Game Lab. Sign in, sign up and choose name visibility. Your account name is fixed.", {}, {}, [&] { player_social.command("state");menu.push(player_account_page()); }});
-        p.items.push_back({"Friends", "Friends service provided by DIY Game Lab. Add friends by fixed account name, view recently played players and manage online notifications.", {}, {}, [&] { player_social.command("state");menu.push(friends_page()); }});
-        p.items.push_back({"Friendly fire", "Friendly Fire service provided by DIY Game Lab. Requires a signed-in Player Account.", {}, {}, [&] {
-            const auto identity = voice_account.sign_in();
-            if (identity.token.empty() || identity.name.empty()) return;
-            local_history_account = identity.name;
-            menu.push(local_history_page(identity.name));
-        }});
-        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
-        p.items.push_back({"Live stream",
-                           "Live stream service provided by DIY Game Lab. Start a broadcast, or stop it and clear its watching link.",
-                           [&] {
-                               using State = tools::LiveStream::State;
-                               if (!live_status.empty()) return menu.translate(live_status);
-                               if (live_ending) return menu.translate("Stopping");
-                               switch (shared.live.state()) {
-                               case State::connecting: return menu.translate("Connecting");
-                               case State::streaming: return menu.translate("Live");
-                               case State::stopping: return menu.translate("Stopping");
-                               case State::failed: return menu.translate("Failed");
-                               case State::idle:
-                                   return !live_confirm_reason().empty()
-                                       ? menu.translate("Open Live settings") : menu.translate("Off");
-                               }
-                               return std::string{};
-                           }, {}, [&] {
-                               if (shared.live.running()) {
-                                   ui::MenuPage page{"Live stream", "Live stream service provided by DIY Game Lab.",
-                                       {{"Stop live stream", "Stop the broadcast and clear the watching link.", {}, {}, [&] {
-                                           if (!voice_account.access_token().empty()) stop_live_from_menu();
-                                           menu.pop();
-                                       }}, back_item()}};
-                                   page.initial_selection = 1;
-                                   menu.push(std::move(page));
-                               } else {
-                                   menu.push(live_confirm_page());
-                               }
-                           }});
-        p.items.push_back({"Live settings", "Live stream service provided by DIY Game Lab. Set YouTube details, stream resolution and broadcast artwork.", {}, {},
-                           [&] { if (!voice_account.access_token().empty()) menu.push(live_options_page()); }});
-        p.items.back().disabled_when = [&] { return voice_account.access_token().empty(); };
         p.items.push_back({"Sound", "The volumes, and the speakers: stereo, or the cabinet's front and rear apart.", {}, {}, [&] { menu.push(sound_page()); }});
+        const auto toggle_language = [&] {
+            settings.traditional_chinese = !settings.traditional_chinese;
+            changed();
+            menu.set_traditional_chinese(settings.traditional_chinese);
+        };
+        p.items.push_back({"Language / 語言", "Change the menu language.",
+                           [&] { return settings.traditional_chinese ? "繁體中文" : "English"; },
+                           [toggle_language](int) { toggle_language(); }, toggle_language});
+#ifdef SPIKEOUT_LOBBY
+        p.items.push_back({"Player account", "Sign in with your verified DIY Game Lab account.", {}, {},
+                           [&] { menu.push(player_account_page()); }});
+        p.items.push_back({"Live stream", "Configure or control your broadcast.", {}, {}, [&] { menu.push(live_page()); }});
+        p.items.push_back({"Team voice", "Set up optional voice in a room.", {}, {}, [&] { menu.push(team_voice_page()); }});
+        p.items.push_back({"Friends", "Manage invitations and friend notifications.", {}, {}, [&] {
+            player_social.command("state");
+            menu.push(friends_page());
+        }});
+#endif
+        p.items.push_back({"Decorations", "Seasonal decorations.", {}, {}, [&] {
+            ui::MenuPage decorations{"Decorations", "", {}};
+            decorations.items.push_back({"Christmas Decorations", "Show Santa hats on the fighters.",
+                [&] { return on_off(settings.christmas_decorations); }, [&](int) {
+                    settings.christmas_decorations = !settings.christmas_decorations;
+                    shared.christmas_decorations = settings.christmas_decorations;
+                    changed();
+                }});
+            decorations.items.push_back(back_item());
+            menu.push(std::move(decorations));
+        }});
+#ifdef SPIKEOUT_TEAMMATES
+        if (netgame || direct_room)
+            p.items.push_back({"Bot teammates", "Add teammates and give orders.", {}, {}, [&] { menu.push(bot_page()); }});
+#endif
+        p.items.push_back({"Friendly fire history", "Review confirmed damage from network games.", {}, {},
+                           [&] { menu.push(damage_history_page()); }});
         p.items.push_back({"Controls", "Your keys or pad buttons.", {}, {}, [&] { menu.push(controls_page(0)); }});
         if (!(netgame && netgame->running)) // (not in a network game: the same for everyone)
             p.items.push_back({"Game", "Reset, the arcade's test menu, a service credit.", {}, {}, [&] { menu.push(game_page()); }});
-#ifdef SPIKEOUT_TEAMMATES
-        p.items.push_back({"Bot settings", "Open teammates and assign shortcuts.", {}, {}, [&] { menu.push(bot_page()); }});
-#endif
-        p.items.push_back({"Prepare game again",
-#ifdef SPIKEOUT_JIT
-                           "Closes the game, clears this ROM set's saved translation, and repeats the first-start preparation. The ROM set stays selected.",
-#else
-                           "Requires a build that prepares the game from your ROM set at first start.",
-#endif
-                           {}, {}, [&] {
-                               prepare_again = true;
-                               menu.close();
-                               running = false;
-                           }, !can_prepare_again});
         p.items.push_back({"Quit", "Saves the settings and closes the game.", {}, {}, [&] {
                                menu.close();
                                running = false;
@@ -9144,7 +7822,7 @@ int main(int argc, char** argv) {
                     SDL_DelayPrecise(static_cast<Uint64>(wait));
                     SDL_PumpEvents();
                     const auto at = std::chrono::steady_clock::now();
-                    read_inputs(shared, focus, settings, gameplay_pads(), at < test_until, at < service_until, pairing_pending());
+                    read_inputs(shared, focus, settings, player_pads(), at < test_until, at < service_until);
                 }
             }
             std::unique_lock<std::mutex> guard(shared.lock);
@@ -9159,7 +7837,7 @@ int main(int argc, char** argv) {
             static bool asked = false;
             if (!asked && shown_number[0] >= 300) {
                 asked = true;
-                net_by_code(test_join, false);
+                net_join_code(test_join);
                 to_room();
             }
         }
@@ -9168,47 +7846,8 @@ int main(int argc, char** argv) {
             static bool asked = false;
             if (!asked && shown_number[0] >= 300) {
                 asked = true;
-                net_by_code(test_watch, true);
+                net_watch_code(test_watch);
                 to_room();
-            }
-        }
-        // Tests: SPIKEOUT_TEST_TAPS=SECOND:X:Y,... taps the window there as a finger does (SDL's mouse made from it: moved
-        // there, down, up 120 ms later), each at that second from the game's frame 300 (X and Y of the window, 0-1): the
-        // menu's touches checked with no touch screen (nothing is sent to the system).
-        if (static const char* test_taps = std::getenv("SPIKEOUT_TEST_TAPS"); test_taps && *test_taps && shown_number[0] >= 300) {
-            static const auto from = std::chrono::steady_clock::now();
-            static const char* at = test_taps;
-            static bool down = false;
-            float sec = 0, x = 0, y = 0;
-            int used = 0;
-            if (*at && std::sscanf(at, "%f:%f:%f%n", &sec, &x, &y, &used) == 3) {
-                const float gone = std::chrono::duration<float>(std::chrono::steady_clock::now() - from).count();
-                int ww = 0, wh = 0;
-                SDL_GetWindowSize(window, &ww, &wh);
-                auto mouse = [&](SDL_EventType type) {
-                    SDL_Event m{};
-                    m.type = type;
-                    const float mx = x * static_cast<float>(ww), my = y * static_cast<float>(wh);
-                    if (type == SDL_EVENT_MOUSE_MOTION) {
-                        m.motion.windowID = SDL_GetWindowID(window), m.motion.which = SDL_TOUCH_MOUSEID, m.motion.x = mx, m.motion.y = my;
-                    } else {
-                        m.button.windowID = SDL_GetWindowID(window), m.button.which = SDL_TOUCH_MOUSEID;
-                        m.button.button = SDL_BUTTON_LEFT, m.button.down = type == SDL_EVENT_MOUSE_BUTTON_DOWN, m.button.clicks = 1;
-                        m.button.x = mx, m.button.y = my;
-                    }
-                    SDL_PushEvent(&m);
-                };
-                if (!down && gone >= sec) {
-                    down = true;
-                    mouse(SDL_EVENT_MOUSE_MOTION), mouse(SDL_EVENT_MOUSE_BUTTON_DOWN);
-                } else if (down && gone >= sec + 0.12f) {
-                    down = false;
-                    mouse(SDL_EVENT_MOUSE_BUTTON_UP);
-                    at += used;
-                    if (*at == ',') ++at;
-                    std::printf("test tap: %.2f,%.2f on %s\n", x, y, menu.is_open() ? menu.top_name().c_str() : "the game");
-                    std::fflush(stdout);
-                }
             }
         }
         // Tests: SPIKEOUT_TEST_HOST=SEATS offers a private internet game of that many cabinets from frame 300 and starts
@@ -9219,27 +7858,13 @@ int main(int argc, char** argv) {
             if (step == 0 && !netgame && shown_number[0] >= 300) {
                 step = 1;
                 net_seats = std::clamp(std::atoi(test_host), 2, 4), net_listed = false;
-                net_diy_only = cli_mikhail || std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 net_host(!std::getenv("SPIKEOUT_TEST_HOST_LAN"));
-                if (menu_ready) to_room();
+                to_room();
             } else if (step == 1 && netgame && netgame->ready && (!netgame->code.empty() || !netgame->internet)) {
-                bool start_room = true;
-#ifdef SPIKEOUT_TEAMMATES
-                if (test_teammates && !test_late_bot) {
-                    static bool opened = false;
-                    if (!opened) {
-                        opened = true;
-                        for (int n = 1; n < net_seats; ++n) bots.open(tools::spikebot::Fighter::spike, false);
-                    }
-                    start_room = netgame->session().all_seats_taken();
-                }
-#endif
-                if (start_room) {
-                    step = 2;
-                    std::printf("spikeout: test room %s\n", netgame->code.empty() ? "(LAN)" : netgame->code.c_str());
-                    std::fflush(stdout);
-                    net_start();
-                }
+                step = 2;
+                std::printf("spikeout: test room %s\n", netgame->code.empty() ? "(LAN)" : netgame->code.c_str());
+                std::fflush(stdout);
+                net_start();
             } else if (static const char* leave_at = std::getenv("SPIKEOUT_TEST_LEAVE_AT"); // (and SPIKEOUT_TEST_LEAVE_AT=FRAME:
                        step == 2 && leave_at && netgame && netgame->running &&          // the room left at that frame)
                        shown_number[shared.local] >= std::strtoull(leave_at, nullptr, 0)) {
@@ -9274,24 +7899,8 @@ int main(int argc, char** argv) {
             test_key_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         lap("tests");
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-        static tools::BotPressOrder bot_press_order;
-        const auto observe_bot_controller = [&] {
-            auto* pad = player_pads()[0];
-            bot_press_order.player_pad(pad ? SDL_GetGamepadID(pad) : 0);
-        };
-#endif
-        bool voice_focus_lost = false;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == SDL_GetWindowID(window))
-                voice_focus_lost = true;
-            controller_mappings.observe(e);
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
-                e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) observe_bot_controller();
-            bot_press_order.observe(e, kAxisPressed);
-#endif
 #ifdef SPIKEOUT_GPU
             if (e.type == SDL_EVENT_QUIT && direct_running && menu_ready) { // (a direct game: closing ends it for everyone:
                                                                             // asked first, as Leave game)
@@ -9310,13 +7919,14 @@ int main(int argc, char** argv) {
 #endif
                 for (auto it = gamepads.begin(); it != gamepads.end(); ++it)
                     if (SDL_GetGamepadID(*it) == e.gdevice.which) {
+                        for (auto& selected : selected_pad_ids)
+                            if (selected == e.gdevice.which) selected = 0;
                         if (*it == pairing.paired()) {
                             pairing.reset();
-                            pad_waiting_for_neutral = false;
-                            pairing_detail = "Controller disconnected. Select this window to pair again.";
+                            pairing_title("Controller disconnected. Select this window to pair again.");
 #ifdef SPIKEOUT_GPU
                             controls_device = 0;
-                            if (menu_ready && menu.is_open()) menu.close();
+                            if (menu_ready && menu.is_open()) menu.refresh();
 #endif
                         }
                         SDL_CloseGamepad(*it);
@@ -9324,28 +7934,21 @@ int main(int argc, char** argv) {
                         break;
                     }
             }
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED)
-                observe_bot_controller();
-#endif
             if (instance_id) {
-                const SDL_JoystickID id = tools::controller_input_id(e);
-                if (id && pairing_pending()) {
-                    if (!pairing.paired() && SDL_GetKeyboardFocus() == window &&
-                        (e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
-                        SDL_Gamepad* pad = SDL_GetGamepadFromID(id);
-                        if (pad && SDL_GamepadConnected(pad)) {
-                            using Claim = tools::ControllerPairing::Claim;
-                            const Claim result = pairing.claim(pad, tools::controller_key(pad), controller_lock_file);
-                            pairing_detail = result == Claim::acquired ? "Release the controller buttons to continue."
-                                           : result == Claim::busy ? "This controller is in use. Press a button on another one."
-                                           : result == Claim::unsupported ? "This controller could not be identified. Try another one."
-                                           : "The controller could not be reserved. Try again.";
-                        }
+                const auto id = tools::controller_input_id(e);
+                if (id && !pairing.paired() && SDL_GetKeyboardFocus() == window &&
+                    (e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+                    if (auto* pad = SDL_GetGamepadFromID(id); pad && SDL_GamepadConnected(pad)) {
+                        using Claim = tools::ControllerPairing::Claim;
+                        const auto claim = pairing.claim(pad, tools::controller_key(pad), controller_lock_file);
+                        pairing_title(claim == Claim::acquired ? "Release the controller buttons"
+                            : claim == Claim::busy ? "Controller already in use"
+                            : claim == Claim::unsupported ? "Controller could not be identified"
+                            : "Could not reserve the controller");
                     }
-                    continue;
                 }
-                if (id && (!pairing.active() || SDL_GetGamepadID(pairing.active()) != id)) continue;
+                const auto active = pairing.active();
+                if (id && (!active || SDL_GetGamepadID(active) != id)) continue;
             }
 #ifdef SPIKEOUT_GPU
             // (the Controls page open: what each controller sends, as it changes, in the log: the controller's own
@@ -9388,7 +7991,11 @@ int main(int argc, char** argv) {
                     menu_button_held_by = 0;
                     continue;
                 }
-                if (pad_shortcut_available(id, settings.pad_menu_button)) {
+                // (any player's pad; a pad no player has is left to the menu's usual handling)
+                bool players = false;
+                for (SDL_Gamepad* pad : player_pads())
+                    if (pad && SDL_GetGamepadID(pad) == id) players = true;
+                if (players) {
                     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || menu_button_held_by == id) continue;
                     if (!menu.capturing()) {
                         menu_button_held_by = id;
@@ -9398,8 +8005,6 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
-                diy_clear_controller = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
             if (menu_ready && menu.handle_event(e)) continue;
             if (menu_ready && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
@@ -9449,9 +8054,9 @@ int main(int argc, char** argv) {
                     }
                 } else if (boards == 1 && now_key < undo_until) {
                     undo_until = {};
-                    reset_game([&] { shared.load_path = undo_state; });
+                    reset_game([&] { shared.load_path = undo_state_path(); });
                     shared.say("BACK TO THE GAME BEFORE THE LOAD");
-                    std::printf("spikeout: back to the game before the load (%s)\n", undo_state.c_str());
+                    std::printf("spikeout: back to the game before the load (%s)\n", undo_state_path().c_str());
                 } else if (boards == 1) {
 #ifdef SPIKEOUT_GPU
                     // (its small picture for the Saves page, the picture's shape, 160 wide: as the save is made; not while
@@ -9562,6 +8167,13 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (pairing.finish_press()) {
+            SDL_SetWindowTitle(window, window_title.c_str());
+#ifdef SPIKEOUT_GPU
+            controls_device = SDL_GetGamepadID(pairing.active());
+            if (menu_ready && menu.is_open()) menu.refresh();
+#endif
+        }
 #ifdef SPIKEOUT_GPU
         lap("tests, keys, events");
         // The menu pauses the game (not a network game: the others play on);
@@ -9578,7 +8190,7 @@ int main(int argc, char** argv) {
                 if (why.empty()) {
                     settings.rom_path = path_utf8(p);
                     changed();
-                    rom_pick.status = menu.format("{}, from the next start", path_utf8(p.filename()));
+                    rom_pick.status = path_utf8(p.filename()) + ", from the next start";
                 } else {
                     rom_pick.status = why;
                 }
@@ -9594,61 +8206,27 @@ int main(int argc, char** argv) {
             if (folder && !folder->empty()) {
                 settings.jit_cache = *folder;
                 changed();
-                rom_pick.jit_status = menu.format("{}, from the next start", path_utf8(utf8_path(*folder).filename()));
+                rom_pick.jit_status = path_utf8(utf8_path(*folder).filename()) + ", from the next start";
                 std::printf("spikeout: the translation's folder chosen: %s\n", folder->c_str());
                 if (menu_ready && menu.is_open()) menu.refresh();
             }
 #endif
         }
-        if (pairing.finish_press()) {
-            pairing_detail.clear();
-#ifdef SPIKEOUT_GPU
-            controls_device = SDL_GetGamepadID(pairing.active());
-            if (menu_ready && menu.is_open()) menu.refresh();
-#endif
-        }
-        const bool waiting_for_pad = pairing_pending();
-        shared.mikhail_account = voice_account.has_valid_session();
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-        if (test_teammates) {
-            static bool opened_late = false, ordered = false;
-            if (test_late_bot && !opened_late && netgame && netgame->running && shown_number[shared.local] >= 220)
-                opened_late = bots.open(tools::spikebot::Fighter::spike, true);
-            if (!ordered && (direct_running || (netgame && netgame->running)))
-                ordered = bots.shortcut(1);
-        }
-        tick_bots();
-#endif
         const bool menu_open = menu_ready && menu.is_open();
-        // Network completion belongs to the worker; UI rebuilding stays on the window thread.
-        const bool voice_account_changed=voice_account.changed.exchange(false);
-        if (voice_account_changed) sync_display_name();
-        const bool player_social_changed=player_social.changed.exchange(false);
-        if (menu_open && (voice_account_changed || player_social_changed)) {
-            if (menu.top_name() == "Player account") menu.replace(player_account_page());
-            else if (menu.top_name() == "Voice access") menu.replace(voice_access_page());
-            else if (menu.top_name() == "Friends") menu.replace(friends_page());
-            else if (menu.top_name() == "Recently played") menu.replace(recent_players_page());
-            else if (menu.top_name().starts_with("Friendly fire")) {
-                const auto identity = voice_account.sign_in();
-                if (identity.token.empty() || identity.name != local_history_account) {
-                    while (menu.top_name().starts_with("Friendly fire")) menu.pop();
-                    local_history_account.clear();
-                }
-            }
-            else menu.refresh();
-        }
-        shared.paused = menu_open || (waiting_for_pad && !shared.netplay);
+#ifdef SPIKEOUT_LOBBY
+        const auto now_media = std::chrono::steady_clock::now();
+        tick_live(now_media, menu_open);
+        if (team_voice_enabled || voice_room || voice_pending.valid() || !voice_cleanup.empty())
+            tick_voice(now_media, menu_open);
+#endif
         if (menu_open != menu_was_open) {
-            if (menu_open)
-                for (Screen& screen : shared.screens) screen.cancel_appeal = true;
-            if (!menu_open && instance_id) pad_waiting_for_neutral = true;
             {
                 const std::size_t board = shared.netplay ? shared.local : 0;
                 std::printf("spikeout: menu %s (board %zu at frame %llu)\n", menu_open ? "opened" : "closed", board + 1,
                             static_cast<unsigned long long>(shared.screens[board].frame_number));
                 std::fflush(stdout);
             }
+            shared.paused = menu_open;
             // (closing it always plays the sound again: a network game started from the menu was paused before it began)
             if (sound && (!menu_open || !shared.netplay)) sound->pause(menu_open);
             // (the log: what the player changed in the menu, a line each; the arcade's own settings as they go in. A
@@ -9672,7 +8250,7 @@ int main(int argc, char** argv) {
                 settings_changed = false;
                 // (each player's pad set by hand: its layout kept to send, once per new choice, if the player said yes;
                 // sent with the reports at the next start or network game's end: pad_layout_json)
-                if (net::report::available() && settings.send_reports >= 1)
+                if (settings.send_reports >= 1)
                     for (std::size_t p = 0; p < 2; ++p)
                         for (SDL_Gamepad* pad : gamepads)
                             if (tools::pads::guid_text(SDL_GetJoystickGUID(SDL_GetGamepadJoystick(pad))) == settings.pads[p])
@@ -9692,411 +8270,62 @@ int main(int argc, char** argv) {
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
+#ifdef SPIKEOUT_TEAMMATES
+        tick_bots();
+#endif
         lap("menu");
-        net::VoiceRoomLink direct_link;
-        if (direct_room && !direct_busy) direct_link = direct_room->voice_link();
-        if (direct_voice && direct_voice->id != direct_link.id) direct_voice.reset();
-        if (direct_link.id) {
-            if (!direct_voice) direct_voice = std::make_unique<DirectVoice>(direct_link.id);
-            direct_voice->transport.update_voice_link(direct_link, [&](uint8_t seat, std::span<const uint8_t> data) {
-                direct_room->send_voice_control(seat, data);
-            });
-        }
-        auto* room_voice = active_voice();
-        auto* voice_session = voice_transport();
-        if (room_voice && room_voice->voice_started && (!settings.voice_chat || mute)) room_voice->pause_voice();
-        if (room_voice && settings.voice_chat && !mute && !room_voice->voice_started &&
-            !net::voice_service::base_url().empty() && !voice_account.access_token().empty() && voice_session->session_id()) {
-            uint8_t seat = direct_link.local_seat;
-            bool host = seat == 0;
-            std::string code;
-            if (direct_voice) {
-                if (direct_lobby) code = direct_lobby->code;
-            } else {
-                host = netgame->host;
-                const auto seats = voice_session->seats();
-                for (uint8_t s = 0; s < net::kMaxSeats; ++s)
-                    if (seats[s].state == net::Session::SeatView::State::me) { seat = s; break; }
-                std::lock_guard guard(netgame->lock);
-                code = netgame->code;
-            }
-            const auto secret = voice_session->voice_room_secret();
-            if (seat < net::kMaxSeats && (host || !secret.empty())) {
-                if (code.empty()) code = direct_voice ? "ARCLAN" : "LOCAL0";
-                room_voice->start_voice(*voice_session, host, voice_account,
-                    tools::hex64(voice_session->session_id()), secret, code, seat);
-            }
-        }
-        // Commands and voice read the same current keyboard/pad state as game controls.
-#ifdef SPIKEOUT_GPU
-        const bool diy_menu_open = menu_open;
-#else
-        constexpr bool diy_menu_open = false;
-#endif
-        const bool shortcuts_available = !pairing_pending();
-        const auto shortcut_pads = player_pads();
-        const auto* shortcut_keys = SDL_GetKeyboardState(nullptr);
-        const auto shortcut_held = [&](tools::Binding target) {
-            const int code = tools::binding_value(settings, target);
-            const bool held = target.controller
-                ? !pad_waiting_for_neutral && pad_input_held(shortcut_pads[target.player], code)
-                : code > 0 && shortcut_keys[code];
-            return held && tools::allowed_binding(settings, target, code) &&
-                tools::diy_binding_problem(settings, target, code).empty();
-        };
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-        const bool bot_commands = !diy_menu_open && shortcuts_available &&
-            ((netgame && netgame->running && !netgame->spectator) || direct_running);
-        bot_press_order.dispatch(settings, shortcut_pads[0] ? SDL_GetGamepadID(shortcut_pads[0]) : 0,
-            bot_commands, shortcut_held, [&](std::size_t i) { bots.shortcut(i); });
-#endif
-        static tools::VoiceShortcut voice_shortcut;
-        const bool voice_allowed = shortcuts_available && !mute && SDL_GetKeyboardFocus() == window && room_voice && settings.voice_chat &&
-            !voice_account.access_token().empty();
-        const auto voice_pad_player = static_cast<std::size_t>(settings.voice_pad_player);
-        const tools::Binding voice_key{tools::BindingKind::voice, false};
-        const tools::Binding voice_pad{tools::BindingKind::voice, true, voice_pad_player};
-        const bool voice_key_assigned = tools::allowed_binding(settings, voice_key, settings.voice_key) &&
-            tools::diy_binding_problem(settings, voice_key, settings.voice_key).empty();
-        auto* voice_controller = shortcut_pads[voice_pad_player];
-        const bool voice_pad_connected = voice_controller && SDL_GamepadConnected(voice_controller) &&
-            tools::allowed_binding(settings, voice_pad, settings.voice_button) &&
-            tools::diy_binding_problem(settings, voice_pad, settings.voice_button).empty();
-        const auto voice_id = voice_pad_connected ? SDL_GetGamepadID(voice_controller) : 0;
-        const auto voice_source = std::tuple{voice_key_assigned ? settings.voice_key : 0, voice_id,
-            voice_pad_connected ? settings.voice_button : 0, controller_mappings.for_device(voice_id)};
-        static auto last_voice_source = voice_source;
-        const bool voice_interrupted = voice_focus_lost || voice_source != last_voice_source;
-        last_voice_source = voice_source;
-        const auto voice_sample = tools::voice_binding_sample(voice_key_assigned,
-            voice_key_assigned && shortcut_keys[settings.voice_key], voice_pad_connected,
-            voice_pad_connected && !pad_waiting_for_neutral ?
-                std::optional{pad_input_held(voice_controller, settings.voice_button)} : std::nullopt);
-        const bool talk = voice_shortcut.update(voice_allowed, voice_sample, settings.voice_toggle,
-            voice_session ? voice_session->session_id() : 0, diy_menu_open, voice_interrupted);
-#ifdef SPIKEOUT_GPU
-        const bool testing_voice = menu_open && menu.top_name() == "Microphone test";
-        const auto status = tools::update_microphone_test(voice_test_mic, testing_voice, mute, now);
-        if (testing_voice) {
-            if (voice_test_status != status) {
-                voice_test_status = status;
-                menu.refresh();
-            }
-        }
-#endif
-        if (room_voice) {
-            const bool enabled = settings.voice_chat && !mute;
-            const std::string name = settings.speakers == 0 ? std::string{} : settings.front_output;
-            if (voice_output_name != name) {
-                voice_output_name = name;
-                voice_output = audio_device(name);
-            }
-            tools::VoiceChat::PcmSink live_voice;
-            if (shared.live.running() && enabled) {
-                live_voice = [&](std::size_t seat, const auto& pcm) {
-                    if (seat == net::kMaxSeats)
-                        shared.live.microphone(pcm, tools::VoiceMicrophone::signal_level(pcm));
-                    else
-                        shared.live.voice(seat, pcm);
-                };
-            }
-            room_voice->voice.update(*voice_session, enabled, talk, voice_output, settings.voice_volume, live_voice);
-        }
-        if (shared.live.running() && (!room_voice || !settings.voice_chat || mute))
-            shared.live.clear_room_voice();
-#ifdef SPIKEOUT_GPU
-        std::optional<std::string> picked_music;
+        read_inputs(shared, focus, settings, player_pads(), now < test_until, now < service_until);
+        const bool direct_match = direct_room && direct_running;
+        const uint64_t match = direct_match ? direct_room->view().id
+            : netgame && netgame->running ? netgame->session().session_id() : 0;
+        std::vector<tools::FriendlyFireHit> damage_events;
         {
-            std::lock_guard guard(live_music_picker->mutex);
-            picked_music.swap(live_music_picker->path);
+            std::lock_guard guard(shared.damage_lock);
+            damage_events.swap(shared.damage_events);
         }
-        if (picked_music && !live_music_decode.valid()) load_live_music_file(std::move(*picked_music), true);
-        if (live_music_decode.valid() && live_music_decode.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            auto track = live_music_decode.get();
-            if (track) {
-                auto next = live_settings;
-                if (live_music_selected) next.mix.music = tools::LiveMusic::custom;
-                next.music_file = live_music_candidate;
-                if ((next.music_file == live_settings.music_file && next.mix == live_settings.mix) ||
-                    save_live_settings(std::move(next))) {
-                    shared.live.set_music(std::move(track));
-                    live_music_status.clear();
-                } else live_music_status = "Could not save music selection";
-            } else {
-                live_music_status = "Could not load MP3 or WAV";
-                if (shared.live.running()) shared.say("COULD NOT LOAD CUSTOM STREAM MUSIC", 5);
-            }
-            if (menu.top_name() == "Stream audio") menu.refresh();
+        if (match != damage_match) {
+            damage_taken = {}, damage_dealt = {};
+            damage_match = match;
         }
-        if (live_art_reload.valid() && live_art_reload.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-            shared.live.set_art(live_art_reload.get());
-        if (shared.live.running() && !live_art_reload.valid() && last_art_profiles != settings.live_art) {
-            last_art_profiles = settings.live_art;
-            live_art_reload = std::async(std::launch::async, [live_art_directory, profiles = last_art_profiles] {
-                return std::make_shared<tools::LiveArt>(live_art_directory, profiles);
-            });
-        }
-        if (!live_test_port) {
-            if (direct_running && direct_room) {
-                const auto room = direct_room->view();
-                const bool requested = room.my_seat == 0 && shared.live.running();
-                if (room.id != direct_preview_room || !requested) {
-                    direct_previews = {};
-                    direct_preview_at = {};
-                    direct_preview_dirty = {};
-                    direct_preview_room = room.id;
+        if (match && !damage_events.empty()) {
+            std::ofstream history;
+            if (!test_run) history.open(damage_history_path, std::ios::app);
+            const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            for (const auto& hit : damage_events) {
+                const auto seat = static_cast<std::size_t>(hit.dealt ? hit.victim : hit.attacker);
+                (hit.dealt ? damage_dealt : damage_taken)[seat].add(hit);
+                if (!history) continue;
+                std::string other;
+                if (direct_match) {
+                    const auto row = direct_room->view().seat[seat];
+                    other = row.display_name.empty() ? row.name : row.display_name;
+                } else if (netgame) {
+                    const auto row = netgame->session().seats()[seat];
+                    other = row.display_name.empty() ? row.name : row.display_name;
                 }
-                direct_room->request_live_previews(requested && !voice_account.access_token().empty());
-                auto received = direct_room->take_live_previews();
-                for (std::size_t seat = 1; seat < room.seats; ++seat) {
-                    if (!received[seat].empty()) {
-                        direct_previews[seat] = std::move(received[seat]);
-                        direct_preview_at[seat] = now;
-                        direct_preview_dirty[seat] = true;
-                    }
-                }
-                const auto views = requested && source_wait().empty() ? static_cast<std::size_t>(room.seats) : 0;
-                if (shared.live_direct_views.exchange(views) != views) {
-                    shared.live.reset_pictures();
-                    direct_preview_dirty.fill(true);
-                }
-                for (std::size_t seat = 1; seat < views; ++seat) {
-                    const auto& preview = direct_previews[seat];
-                    if (!direct_preview_dirty[seat] || preview.empty()) continue;
-                    std::vector<uint32_t> pixels(kWidth * kHeight);
-                    for (int y = 0; y < kHeight; ++y) for (int x = 0; x < kWidth; ++x) {
-                        const auto pixel = preview[3 + (y / 2) * (kWidth / 2) + x / 2];
-                        pixels[y * kWidth + x] = 0xff000000u | (((pixel >> 5) * 255u / 7) << 16) |
-                            ((((pixel >> 2) & 7) * 255u / 7) << 8) | ((pixel & 3) * 85u);
-                    }
-                    const auto fighter = preview[0] < tools::kLiveFighterFolders.size()
-                        ? static_cast<tools::LiveFighter>(preview[0]) : tools::LiveFighter::none;
-                    shared.live.direct_picture(seat, 0, pixels, room.seats, {preview[1], preview[2]}, fighter);
-                    direct_preview_dirty[seat] = false;
-                }
+                if (other.empty()) other = "P" + std::to_string(seat + 1);
+                history << stamp << '\t' << match << '\t' << hit.frame << '\t' << hit.hp
+                        << '\t' << hit.ko << '\t' << hit.dealt << '\t' << std::quoted(other) << '\n';
             }
-            tick_live(now);
-            if (menu.top_name() == "Start live stream?" && shown_live_reason != live_confirm_reason())
-                menu.replace(live_confirm_page());
-
-            static auto previous_live_state = tools::LiveStream::State::idle;
-            static std::string previous_live_status;
-            static bool previous_live_ending = false;
-            const auto state = shared.live.state();
-            if (state != previous_live_state || live_status != previous_live_status || live_ending != previous_live_ending) {
-                previous_live_state = state;
-                previous_live_status = live_status;
-                previous_live_ending = live_ending;
-                if (menu.top_name() == "Live settings") menu.replace(live_options_page());
-                else if (menu.is_open() && menu.depth() == 1) menu.refresh();
-            }
-        }
-#endif
-        if (live_test_port && shown_number[0] >= 120) {
-            static bool started = false;
-            if (!started) {
-                started = true;
-                shared.live.start(live_test_destination, live_settings.quality, live_art_directory, settings.live_art);
-            }
-        }
-#ifdef SPIKEOUT_GPU
-        static auto hud_refresh_at = now;
-        if (now >= hud_refresh_at) {
-            hud_refresh_at = now + std::chrono::milliseconds(50);
-            std::array<ui::HudPlayer, net::kMaxSeats> players{};
-            ui::HudTeammateNames teammate_names;
-            using Activity = tools::VoiceChat::Activity;
-            const bool voice_enabled = room_voice && settings.voice_chat && !mute;
-            const auto show_voice = [&](ui::HudPlayer& player, std::size_t s) {
-                player.voice_visible = voice_enabled && player.local;
-                if (!room_voice) return;
-                if (player.local && settings.voice_chat && !mute) {
-                    const auto error = room_voice->voice_status();
-                    if (voice_account.access_token().empty()) {
-                        const auto status = voice_account.display();
-                        if (voice_account.busy) player.voice_status = "Signing in...";
-                        else if (status == "Sign in for voice") player.voice_status = "Sign in for voice";
-                        else if (status.find("Verify your email") != std::string::npos)
-                            player.voice_status = "Confirm email\nSee Player\naccount";
-                        else if (status.find("connection failed") != std::string::npos || status.find("Network unavailable") != std::string::npos)
-                            player.voice_status = "Service offline\nCheck network";
-                        else player.voice_status = "Sign-in failed\nSee Player\naccount";
-                    } else if (error.find("another game") != std::string::npos) {
-                        player.voice_status = "Voice in use\nSound /\nVoice access";
-                    } else if (error.find("being revoked") != std::string::npos ||
-                               error.find("expiry safety wait") != std::string::npos) {
-                        player.voice_status = "Releasing voice\nPlease wait\nAuto retry...";
-                    } else if (error.find("connection failed") != std::string::npos ||
-                               error.find("Network unavailable") != std::string::npos) {
-                        player.voice_status = "Service offline\nCheck network";
-                    } else if (!error.empty()) {
-                        player.voice_status = "Voice blocked\nSound /\nVoice access";
-                    } else if (!room_voice->voice.error().empty() && room_voice->voice.error() != "Waiting for approved voice relay") {
-                        player.voice_status = "Microphone\nunavailable\nSee Sound";
-                    } else if (!voice_session->voice_relay_ready()) {
-                        player.voice_status = "Connecting\nvoice...";
-                    } else {
-                        player.voice_status = talk ? "Voice armed\nSpeech only" : "Mic off";
-                    }
-                }
-                if (voice_enabled) {
-                    const auto activity = player.local ? room_voice->voice.local_activity(true, now)
-                        : room_voice->voice.peer_activity(s, true, now);
-                    player.speaking = activity == Activity::speaking;
-                    player.voice_armed = player.local &&
-                        (activity == Activity::listening || activity == Activity::speaking);
-                }
-            };
-            const bool network_playing = netgame && netgame->running;
-            if (netgame && netgame->running) {
-                using State = net::Session::SeatView::State;
-                const auto seats = netgame->session().seats();
-                for (std::size_t s = 0; s < seats.size(); ++s) {
-                    const auto& seat = seats[s];
-                    if (seat.state != State::me && seat.state != State::playing && seat.state != State::joining) continue;
-                    const bool local = seat.state == State::me;
-                    teammate_names[s] = seat.display_name.empty()
-                        ? (local ? player_name(settings) : tools::clean_name(seat.name))
-                        : seat.display_name;
-                    if (!shared.hud_playing[s]) continue;
-                    players[s].local = local;
-                    players[s].name = teammate_names[s];
-                    show_voice(players[s], s);
-                }
-            }
-            const std::size_t shown_seat = network_playing ? (shared.spectating ? shared.watched.load() : shared.local) : 0;
-            if (direct_running && direct_room) {
-                const auto view = direct_room->view();
-                if (view.my_seat < view.seats) {
-                    auto& player = players[0];
-                    player.local = true;
-                    const auto& seat = view.seat[view.my_seat];
-                    player.name = seat.display_name.empty() ? seat.name : seat.display_name;
-                    if (direct_voice) show_voice(player, view.my_seat);
-                }
-            }
-            const int hud_extend = shared.gpu_3d ? shared.extend.load() : 0;
-            menu.set_play_hud(network_playing || direct_running, hud_extend, shared.hud_by.load(), players[shown_seat],
-                              teammate_names);
-            if (shared.live.running() && !network_playing && !direct_running) {
-                players[0].name = player_name(settings);
-                players[0].local = true;
-                if (live_test_inputs) {
-                    // Exercise the normal broadcast HUD using named seats and known microphone states.
-                    players[0].voice_visible = true;
-                    players[0].voice_status = "Mic off";
-                    if (shared.boards > 1) {
-                        players[1].name = "QA Voice";
-                        players[1].speaking = shown_number[0] >= 2000;
-                    }
-                    if (shared.boards > 2) players[2].name = "QA Third";
-                    if (shared.boards > 3) players[3].name = "QA Fourth";
-                }
-            }
-            if (shared.live.running() && direct_running && direct_room) {
-                const auto room = direct_room->view();
-                for (std::size_t s = 0; s < room.seats; ++s) {
-                    const auto& seat = room.seat[s];
-                    players[s].local = s == room.my_seat;
-                    players[s].name = seat.display_name.empty() ? tools::clean_name(seat.name) : seat.display_name;
-                    show_voice(players[s], s);
-                }
-            }
-            static std::array<ui::HudPlayer, net::kMaxSeats> last_players;
-            static std::size_t last_views = 0, last_shown = 0;
-            if (shared.live.running() && menu_ready) {
-                const auto size = tools::LiveStream::output(live_test_port ? live_settings.quality : live_session_settings.quality);
-                const std::size_t views = direct_running ? std::max<std::size_t>(1, shared.live_direct_views.load()) :
-                    (shared.one_board_frame == ~0ull ? shared.boards : 1);
-                if (views != last_views || shown_seat != last_shown || players != last_players) {
-                    std::array<ui::HudViewport, net::kMaxSeats> layout{};
-                    for (std::size_t tile = 0; tile < views; ++tile) {
-                        const auto rect = tools::LiveStream::viewport(size, views, tile);
-                        const auto seat = views == 1 ? shown_seat : tile;
-                        auto& view = layout[tile];
-                        view = {rect.x, rect.y, rect.w, rect.h, players[seat], static_cast<int>(seat)};
-                        if (views == 2) {
-                            view.name_x = rect.x;
-                            view.name_width = rect.w;
-                            view.name_y = std::max(0, rect.y - ui::kBroadcastNameHeaderAt720 * size.height / 720);
-                        } else if (views > 2 || (!network_playing && !direct_running)) {
-                            const auto rail = tools::LiveStream::side_viewport(size, views, tile);
-                            view.name_x = rail.x;
-                            view.name_width = rail.w;
-                        }
-                        if (direct_running && views == 1) layout[tile].seat = static_cast<int>(direct_link.local_seat);
-                    }
-                    std::vector<ui::HudPixel> pixels;
-                    if (menu.capture_play_hud(size.width, size.height, {layout.data(), views}, net::kVersion, pixels)) {
-                        shared.live.set_hud(std::move(pixels));
-                        last_players = players;
-                        last_views = views;
-                        last_shown = shown_seat;
-                    }
-                }
-            } else {
-                last_views = 0;
-            }
-        }
-#endif
-        if (live_test_inputs && !netgame && !direct_running) {
-            // Feed the real local cabinet inputs during the bounded loopback test.
-            constexpr uint8_t directions[] = {0xa0, 0x40, 0x50, 0x80};
-            for (std::size_t seat = 0; seat < boards; ++seat) {
-                const auto frame = shown_number[seat];
-                Screen::InputBytes input;
-                if (frame >= 720 && frame < 2000) {
-                    const auto phase = frame % 116;
-                    if (phase < 12) input.bank0 &= ~0x01u; // coin
-                    if (phase >= 26 && phase < 40) input.bank0 &= ~0x10u; // start
-                    if (phase >= 54 && phase < 66) input.controls &= ~0x01u; // select / Beat
-                }
-                if (frame >= 2000) {
-                    const auto phase = frame % 96;
-                    if (phase < 48)
-                        input.controls = static_cast<uint8_t>(~(directions[seat] | (1u << seat)));
-                    else if (phase < 72)
-                        input.controls = static_cast<uint8_t>(~(1u << seat));
-                }
-                shared.screens[seat].set_input(input);
-            }
-        } else {
-            read_inputs(shared, focus, settings, gameplay_pads(), now < test_until, now < service_until, waiting_for_pad);
         }
         lap("inputs read");
         // Network play: the game, as it gathers its players, starts; the
         // lobby told of players joining; the menu's lobby page kept up to
         // date; the controls let go while the menu is open (the game goes on).
         static auto net_refreshed = now;
-        *shared.automatic_idle = !net_game_on && !direct_running && !shared.solo_in_play;
-        if (automatic_idle() && !support.status->busy && !automatic_support.status->busy) {
-            if (std::exchange(retry_automatic_reports, false)) collect_communication_retries();
-            if (!send_communication_report(automatic_support)) retry_communication_report();
-        }
-#ifdef SPIKEOUT_GPU
-        static std::optional<std::chrono::steady_clock::time_point> report_sent_until;
-        if (menu_ready) {
-            if (report_sent_until) {
-                if (now >= *report_sent_until) {
-                    menu.set_report_sent(false);
-                    report_sent_until.reset();
-                }
-            } else if (automatic_support.take_automatic_confirmation()) {
-                menu.set_report_sent(true);
-                report_sent_until = now + std::chrono::seconds(4);
+#ifdef SPIKEOUT_LOBBY
+        if (const bool social_changed = player_social.changed.exchange(false); player_account.take_changed() || social_changed) {
+            shared.mikhail_account = !player_account.access_token().empty();
+            if (menu_ready && menu.is_open()) {
+            if (menu.top_name() == "Player account") menu.replace(player_account_page());
+                if (menu.top_name() == "Friends") menu.replace(friends_page());
             }
         }
+        if (private_report.changed.exchange(false) && menu_ready && menu.is_open() && menu.top_name() == "Report delivery")
+            menu.refresh();
 #endif
         // A report sent, or a GitHub login moving on (their threads): the menu's page up to date
-        const bool automatic_changed = automatic_support.status->changed.exchange(false);
-        if ((support.status->changed.exchange(false) || automatic_changed) && menu_ready && menu.is_open()) {
-            support_refresh_needed = true;
-            if (menu.top_name() == "Report delivery") menu.refresh();
-        }
-        if (support_refresh_needed && menu_ready && menu.is_open() && menu.top_name() == "Send a problem report") {
-            support_refresh_needed = false;
-            menu.replace(support_page());
-        }
         if (report_state->changed.exchange(false) && menu_ready && menu.is_open()) {
             bool logged_in = false;
             std::string failed;
@@ -10166,14 +8395,11 @@ int main(int argc, char** argv) {
         }
         // The host closed the room before the game started: out of it, and told.
         // A spectator's game ended (its host gone, no new one): out of it too.
-        if (netgame && !netgame->host && netgame->session().room_closed() &&
-            (!netgame->running || shared.spectating || netgame->session().removed_by_host())) {
-            const bool removed = netgame->session().removed_by_host();
+        if (netgame && (!netgame->running || shared.spectating) && !netgame->host && netgame->session().room_closed()) {
             const bool watched = shared.spectating;
             const bool watch_waiting = !watched && netgame->spectator; // (let in, the game not here yet: issue #9)
-            net_leave(removed ? "removed by the host" : "the host closed the room");
-            net_notice = removed ? "REMOVED FROM THE ROOM BY THE HOST"
-                         : watched ? "THE GAME YOU WATCHED ENDED"
+            net_leave("the host closed the room");
+            net_notice = watched ? "THE GAME YOU WATCHED ENDED"
                          : watch_waiting ? "COULDN'T WATCH: THE HOST STOPPED ANSWERING"
                                          : "THE HOST CLOSED THE ROOM";
             net_notice_until = now + std::chrono::seconds(6);
@@ -10192,34 +8418,32 @@ int main(int argc, char** argv) {
         static bool test_direct_done = false;
         static auto test_direct_all_in = now;
         static bool test_direct_counting = false;
-        if (!test_direct.empty() && !test_direct_done && (menu_ready || std::getenv("SPIKEOUT_TEST_TEAMMATES"))) {
+        if (!test_direct.empty() && !test_direct_done && menu_ready) {
             if (!direct_room && test_direct.rfind("host:", 0) == 0) {
                 direct_seats = std::clamp(std::atoi(test_direct.c_str() + 5), 2, static_cast<int>(net::kDirectSeats));
-                direct_diy_only = cli_mikhail || std::getenv("SPIKEOUT_TEST_TEAMMATES_VOICE_ONLY") != nullptr;
                 if (test_direct.find(":internet") != std::string::npos) { // (host:N:internet: by its code, the lobby's)
                     direct_where = 2;
                     direct_internet("");
                 } else {
-                    direct_room = make_direct_room(direct_host_build());
-                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats), 0, direct_diy_only))
-                        direct_room.reset();
+                    direct_room = make_direct_room();
+                    if (!direct_room->host(player_name(settings), static_cast<uint8_t>(direct_seats))) direct_room.reset();
                 }
             } else if (!direct_room && test_direct.rfind("code:", 0) == 0) { // (code:CODE: joined through the lobby)
                 direct_internet(test_direct.substr(5));
             } else if (!direct_room && test_direct == "join") {
                 if (!direct_discovery) {
-                    direct_discovery = std::make_unique<net::DirectDiscovery>(direct_builds);
+                    direct_discovery = std::make_unique<net::DirectDiscovery>(direct_build);
                     direct_discovery->open();
                 }
                 for (const net::DirectRoomInfo& r : direct_discovery->poll())
                     if (!direct_room && !r.started && r.taken < r.seats) {
-                        direct_room = make_direct_room(r.build);
+                        direct_room = make_direct_room();
                         if (!direct_room->join(r.host, player_name(settings))) direct_room.reset();
                     }
             }
             if (direct_room && !direct_busy) {
                 static bool page_shown = false; // (SPIKEOUT_TEST_DIRECT_SHOW=1: the room's page open, for pictures of it)
-                if (menu_ready && !page_shown && std::getenv("SPIKEOUT_TEST_DIRECT_SHOW") && direct_room->view().my_seat != 0xFF) {
+                if (!page_shown && std::getenv("SPIKEOUT_TEST_DIRECT_SHOW") && direct_room->view().my_seat != 0xFF) {
                     page_shown = true;
                     menu.open(make_root());
                     menu.push(direct_room_page());
@@ -10228,15 +8452,6 @@ int main(int argc, char** argv) {
                 if (direct_lobby && !direct_lobby->code.empty() && !code_said)
                     code_said = true, std::printf("spikeout: direct: the room's code: %s\n", direct_lobby->code.c_str()), std::fflush(stdout);
                 direct_room->set_ready(true);
-#ifdef SPIKEOUT_TEAMMATES
-                if (std::getenv("SPIKEOUT_TEST_TEAMMATES") && direct_room->view().my_seat == 0) {
-                    static bool opened = false;
-                    if (!opened) {
-                        opened = true;
-                        for (int n = 1; n < direct_seats; ++n) bots.open(tools::spikebot::Fighter::spike, false);
-                    }
-                }
-#endif
                 if (direct_room->view().my_seat != 0) test_direct_done = direct_room->view().my_seat != 0xFF;
                 else if (direct_room->can_start()) {
                     if (!test_direct_counting) test_direct_counting = true, test_direct_all_in = now;
@@ -10272,19 +8487,19 @@ int main(int argc, char** argv) {
             if (!v.ended.empty()) {
                 direct_end(v.ended);
                 if (menu_ready && menu.is_open()) menu.open(make_root());
-            } else if (v.started && !direct_running && !direct_busy) {
-#ifdef SPIKEOUT_TEAMMATES
-                bots.start(arcade_seat_names(v));
-#endif
-                *shared.automatic_idle = false;
+            } else if (v.started && !direct_running) {
                 direct_running = true;
+#ifdef SPIKEOUT_TEAMMATES
+                bots.start(arcade_names(v));
+#endif
                 std::printf("spikeout: direct: the game starts, seat %u of %u\n", v.my_seat + 1, v.seats);
                 reset_game([&] {
                     shared.direct = direct_room.get();
-                    shared.room_mikhail = direct_room_mikhail;
-#ifdef SPIKEOUT_TEST_COURSE
-                    shared.test_course = direct_room_christmas;
-#endif
+                    const unsigned rules = direct_profile(v.build);
+                    shared.room_mikhail = (rules & 1) != 0;
+                    shared.room_christmas = (rules & 2) != 0;
+                    shared.saves_dir = data_folder + (shared.room_christmas ? "test-course-saves/" : "saves/");
+                    SDL_CreateDirectory(shared.saves_dir.c_str());
                     shared.direct_seat = v.my_seat;
                     boards = 1;
                     shared.boards = 1;
@@ -10309,65 +8524,39 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // The rooms and games on this network, read all the time (a beacon counts as heard when it is read); one come or
-        // gone: its list made again now, not at its next turn.
         static auto direct_refreshed = now;
-        {
-            auto changed_ids = [](const auto& list, std::vector<uint64_t>& ids) {
-                std::vector<uint64_t> now_ids;
-                for (const auto& g : list) now_ids.push_back(g.session);
-                std::sort(now_ids.begin(), now_ids.end());
-                return std::exchange(ids, now_ids) != now_ids;
-            };
-            static std::vector<uint64_t> direct_ids, nearby_ids;
-            if (direct_discovery && changed_ids(direct_discovery->poll(), direct_ids)) direct_refreshed = {};
-            if (discovery && changed_ids(discovery->poll(), nearby_ids)) join_refreshed = {};
-        }
         if (menu_ready && menu.is_open() && now - direct_refreshed >= std::chrono::milliseconds(250)) {
             if (menu.top_name() == "Arcade link room") {
                 direct_refreshed = now;
                 menu.replace(direct_room_page()); // (its rows as they are now: the links' bars, READY, the ring; the selected row kept)
             } else if (menu.top_name() == "Arcade link" && now - direct_refreshed >= std::chrono::seconds(1)) {
                 direct_refreshed = now;
-                const bool request = now - direct_list_at > std::chrono::seconds(5);
-                for (std::size_t i = 0; i < direct_browsers.size(); ++i) {
-                    auto& browser = direct_browsers[i];
-                    if (!browser || !browser->connected()) continue;
-                    if (auto page = browser->wait_for("games", 0); page && (*page)["t"].as_string() == "games") {
-                        direct_listed[i] = (*page)["games"].items();
-                        if (!direct_closed_code.empty())
-                            std::erase_if(direct_listed[i], [&](const net::Json& g) { return g["code"].as_string() == direct_closed_code; });
+                if (direct_browser && direct_browser->connected()) { // (the lobby's list: asked every 5 s, its answer taken)
+                    if (auto answer = direct_browser->wait_for("games", 0); answer && (*answer)["t"].as_string() == "games") {
+                        direct_listed = (*answer)["games"].items();
+                        direct_list_asked = false;
                     }
-                    if (request) {
+                    if (!direct_list_asked && now - direct_list_at > std::chrono::seconds(5)) {
+                        direct_list_asked = true, direct_list_at = now;
                         net::Json m = net::Json::object();
                         m.set("t", "list");
-                        browser->send(m);
+                        direct_browser->send(m);
                     }
                 }
-                if (request) direct_list_at = now;
                 menu.replace(direct_page()); // (the rooms as they are now)
             }
         }
-        if (!menu_ready || !menu.is_open() || menu.top_name() != "Join a game")
-            host_version_previews.cancel();
-        // The Join list open: made again every 3 s (the nearby games as they are now; the internet's as the lobby last
-        // sent them, asked again every 10 s without waiting: its answer taken on a later turn), the selected row kept.
-        if (menu_ready && menu.is_open() && menu.top_name() == "Join a game" && now - join_refreshed >= std::chrono::seconds(3)) {
-            join_refreshed = now;
-            if (internet_rooms[0].browser) {
-                if (join_list_asked) {
-                    for (auto& room : internet_rooms) take_internet_room_page(room, 0);
-                    if (now - join_asked_at >= std::chrono::seconds(10)) join_list_asked = false;
-                } else {
-                    net::Json list = net::Json::object();
-                    list.set("t", "list"), list.set("from", internet_from);
-                    for (auto& room : internet_rooms) room.browser->send(list);
-                    join_list_asked = true, join_asked_at = now;
+        // Query the lobby only while browsing. LAN rows still refresh every three seconds.
+        if (menu_ready && menu.is_open() && menu.top_name() == "Join a game") {
+            if (now - join_last_poll >= std::chrono::milliseconds(200)) {
+                join_last_poll = now;
+                if (poll_network_listings(now) || now - join_refreshed >= std::chrono::seconds(3)) {
+                    join_refreshed = now;
+                    menu.replace(join_page());
                 }
             }
-            join_refreshing = true;
-            menu.replace(join_page());
-            join_refreshing = false;
+        } else if (browsing_network_rooms) {
+            close_network_listings();
         }
 #endif
         // The hang watchdog in a game alone too (the owner, 2026-11-12: any freeze reported, not only network play's):
@@ -10391,11 +8580,6 @@ int main(int argc, char** argv) {
                 watchdog.set_alone(true);
                 watchdog.arm(solo_armed = want);
             }
-        }
-        if (netgame && !netgame->failed) {
-            const auto refusal = netgame->session().join_refusal();
-            if (!refusal.empty())
-                netgame->fail(refusal == net::kDiyVersionRequired ? refusal : "Cannot join: " + refusal);
         }
         // Joining or watching, no answer from the host's machine (issue 18: a second room's watch waited for ever, its
         // log silent): how long, every 15 s; given up after kNoAnswer, said why.
@@ -10492,7 +8676,6 @@ int main(int argc, char** argv) {
                     const auto seats = static_cast<uint8_t>(g->session().players().size());
                     // (listed or not as it was, if the lobby takes it over; else by its new code only)
                     const auto again = tools::lobby_offer(g->lobby, g->session(), name, seats, false, code);
-                    g->session().allow_host_version_preview(g->from_public_list && again && *again == code);
                     {
                         std::lock_guard guard(g->lock);
                         g->code = again ? *again : std::string();
@@ -10504,38 +8687,11 @@ int main(int argc, char** argv) {
             }
         }
         lap("reports, updates, rooms, watchdog, delay");
-        // DIY kick completion: stop a Bot only after its cabinet was prepared
-        // and the original drop agreement completed on the game's thread.
-        if (!netgame || !netgame->running) shared.diy_removal.room_ended();
-        if (auto result = shared.diy_removal.take_result()) {
-            std::printf("diy removal: seat %u: %s\n", unsigned(result->request.seat + 1),
-                        result->removed ? "removed after cabinet preparation" : result->reason.c_str());
-            if (result->removed) {
-#if defined(SPIKEOUT_GPU) && defined(SPIKEOUT_TEAMMATES)
-                if (netgame && netgame->session().session_id() == result->request.room)
-                    bots.remove(result->request.seat, result->request.player_name, true);
-#endif
-                shared.say(result->request.name + " removed from the room", 3);
-            } else {
-                shared.say(result->reason, 5);
-            }
-        }
         if (netgame) {
             if (netgame->host && netgame->internet && netgame->ready) { // (a game in progress too: players join it)
                 tools::lobby_pump(netgame->lobby, netgame->session());
-                if (const auto code = netgame->lobby.take_relisted_code()) {
-                    {
-                        std::lock_guard guard(netgame->lock);
-                        netgame->code = *code;
-                    }
-                    netgame->set_status("Lobby connection restored: room registered again");
-                }
                 std::size_t taken = 0;
-                for (const auto& seat : netgame->session().seats()) {
-                    using State = net::Session::SeatView::State;
-                    if (seat.retiring || seat.state == State::me || seat.state == State::joining || seat.state == State::playing)
-                        ++taken;
-                }
+                for (const std::string& name : netgame->session().players()) taken += name.empty() ? 0 : 1;
                 // (and the game's stage and area, the owner's "which stage the game is in": stage_of, area_of)
                 const int stage = netgame->running ? shared.room_stage.load() : 0, area = netgame->running ? shared.room_area.load() : 0;
                 const int difficulty = shared.room_difficulty.load(); // (the room's, + 1: a coloured pill in the lists)
@@ -10574,6 +8730,8 @@ int main(int argc, char** argv) {
             }
         }
         lap("the room, the lobby");
+        if (discovery) discovery->poll(); // (games heard of, for the nearby list)
+        lap("nearby games");
 #ifdef SPIKEOUT_GPU
         // The log (player reports): each other player's link as it is first known or changes (on this network, direct
         // over the internet, or through the relay; the round trip), and a line a minute: each seat's link, round trip
@@ -10619,8 +8777,8 @@ int main(int argc, char** argv) {
                 slowed_before = slowed, sooner_before = sooner;
             }
         }
-        // Network status (Settings::show_net): update four times a second and
-        // as soon as the local microphone state changes. Each seat is under the frame rate. A seat's news (joined, left) shows in its
+        // Network status (Settings::show_net), 4 times a second: each seat
+        // under the frame rate. A seat's news (joined, left) shows in its
         // row for a few seconds in place of its connection. In a room whose
         // game hasn't started, a line above them says so (and its code): the
         // menu can be closed without leaving the room, so it's always shown.
@@ -10628,35 +8786,16 @@ int main(int argc, char** argv) {
         static std::array<net::Session::SeatView::State, net::kMaxSeats> seat_was{};
         static std::array<std::chrono::steady_clock::time_point, net::kMaxSeats> seat_news{};
         lap("links logged");
-        using VoiceActivity = tools::VoiceChat::Activity;
-        static auto local_voice_was = VoiceActivity::off;
-        const auto local_voice = netgame && !netgame->spectator
-                                     ? netgame->voice.local_activity(settings.voice_chat && !mute, now)
-                                     : VoiceActivity::off;
-        if (menu_ready && (local_voice != local_voice_was || now - net_status_at > std::chrono::milliseconds(250))) {
-            local_voice_was = local_voice;
+        if (menu_ready && now - net_status_at > std::chrono::milliseconds(250)) {
             net_status_at = now;
-            if(!netgame)player_social.context(0,-1,{});
-            menu.set_net_brand(netgame ? net::kVersion : "");
+#ifdef SPIKEOUT_LOBBY
+            const auto display_name = shared.mikhail_account.load() ? settings.display_name : std::string{};
+            if (netgame) netgame->session().set_display_name(display_name);
+            if (direct_room) direct_room->set_display_name(display_name);
+#endif
             std::vector<ui::NetRow> net_rows;
             std::string net_header = !netgame && now < net_notice_until ? net_notice : std::string();
             ui::NetPills net_pills;
-            const auto auth = voice_account.sign_in();
-            const uint64_t room = netgame && netgame->running && !shared.spectating ? netgame->session().session_id() : 0;
-            flush_damage(now);
-            if (auth.token != damage_token || room != damage_room) {
-                damage_token = auth.token;
-                damage_account = !room || auth.token.empty() ? std::string() : auth.name;
-                damage_room = room;
-                ++damage_generation;
-                shared.friendly_fire_account = damage_account.empty() ? 0 : damage_generation;
-                damage_received.clear();
-                damage_pending_identity.clear();
-                damage_record.clear();
-                damage_inflicted = {};
-            }
-            const auto damage_players = room && !damage_account.empty() && settings.show_friendly_fire
-                ? std::optional(netgame->session().damage_players()) : std::nullopt;
             using State = net::Session::SeatView::State;
             using Status = net::Session::Status;
             // (each machine's platform and how it plays, for the others' lists: sent only as it changes, and repeated)
@@ -10721,15 +8860,12 @@ int main(int argc, char** argv) {
                     // ("HOST DON · ROOM ABCD": who hosts now (host migration: not the game's own name then), YOU if
                     // this machine; a game on the LAN has no room code)
                     const uint8_t host = netgame->session().host_seat();
-
                     const std::string host_name = netgame->session().hosting() ? std::string("YOU")
                                                   : host < seats.size() && !seats[host].name.empty() ? tools::clean_name(seats[host].name)
                                                   : tools::clean_name(netgame->session().game_name());
                     net_header = "HOST " + host_name + (code.empty() ? std::string(" \xC2\xB7 LAN") : " \xC2\xB7 ROOM " + code);
                     if (shared.spectating) net_header = "WATCHING \xC2\xB7 " + net_header;
                 }
-                if (netgame->running)
-                    netgame->training_host_changed |= netgame->session().host_seat() != netgame->initial_training_host;
                 const bool hosting = netgame->session().hosting();
                 // (a joiner too slow to meet the room, watching it, its seat kept: told on screen to the host and the
                 // room as it starts and as it takes the seat, and to that player itself (the owner's rule, 2026-11-23;
@@ -10757,9 +8893,15 @@ int main(int argc, char** argv) {
                     if (shared.watching) me_watched = true;
                     else if (!shared.catching_up) me_watched = false;
                 }
-                int player_seat=-1;for(std::size_t s=0;s<seats.size();++s)if(seats[s].state==State::me)player_seat=static_cast<int>(s);
-                player_social.context(netgame->session().session_id(), player_seat, netgame->session().player_tickets());
+#ifdef SPIKEOUT_LOBBY
+                int my_seat = -1;
+                if (!netgame->spectator) {
+                    for (std::size_t seat = 0; seat < seats.size(); ++seat)
+                        if (seats[seat].state == State::me) my_seat = static_cast<int>(seat);
+                }
+                player_social.context(netgame->session().session_id(), my_seat, netgame->session().player_tickets());
                 netgame->session().set_player_ticket(player_social.ticket());
+#endif
                 for (std::size_t s = 0; s < seats.size(); ++s) {
                     const auto& v = seats[s];
                     if (v.state == State::none) continue;
@@ -10771,36 +8913,18 @@ int main(int argc, char** argv) {
                     const bool news = now < seat_news[s];
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
-                    r.account_name = player_social.name(static_cast<int>(s)); // verified account names retain case and all 32 characters
-                    r.name = v.display_name.empty() ? tools::clean_name(v.name) : v.display_name;
-                    if (damage_players && v.state == State::me) {
-                        r.friendly_fire = ui::NetRow::FriendlyFire{damage_inflicted.hits, damage_inflicted.ko};
-                    } else if (damage_players && v.state == State::playing) {
-                        const auto& opponent = (*damage_players)[s];
-                        const auto key = std::pair{opponent.player, opponent.player ? -1 : static_cast<int>(s)};
-                        const auto found = damage_received.find(key);
-                        r.friendly_fire = found == damage_received.end() ? ui::NetRow::FriendlyFire{0, 0}
-                            : ui::NetRow::FriendlyFire{found->second.hits, found->second.ko};
-                    }
-                    if (!netgame->spectator && (v.state == State::me || v.state == State::playing || v.state == State::joining)) {
-                        const auto activity = v.state == State::me ? local_voice
-                            : netgame->voice.peer_activity(s, settings.voice_chat && !mute, now);
-                        switch (activity) {
-                        case VoiceActivity::off: r.voice = ui::NetRow::Voice::off; break;
-                        case VoiceActivity::idle: r.voice = ui::NetRow::Voice::idle; break;
-                        case VoiceActivity::listening: r.voice = ui::NetRow::Voice::listening; break;
-                        case VoiceActivity::speaking: r.voice = ui::NetRow::Voice::speaking; break;
-                        }
-                    }
+                    r.name = v.display_name.empty() ? tools::clean_name(v.name) : v.display_name; // (as ours: what the menu's font has)
+#ifdef SPIKEOUT_LOBBY
+                    if (const std::string username = player_social.name(static_cast<int>(s)); !username.empty())
+                        r.name = username;
+#endif
                     r.country = v.country;
                     // (tests: SPIKEOUT_TEST_FLAGS=gb,jp,... each seat's flag as if the lobby had said its country: a LAN
                     // game's list seen as an internet one's)
                     if (static const char* flags = std::getenv("SPIKEOUT_TEST_FLAGS"); flags && std::strlen(flags) >= 3 * s + 2)
                         r.country = std::string(flags + 3 * s, 2);
-                    if (v.state == State::me || v.state == State::playing || v.state == State::joining) {
+                    if (v.state == State::me || v.state == State::playing || v.state == State::joining)
                         r.platform = platform_icon(v.status), r.mode = mode_tag(v.status);
-                        if(!v.diy_version.empty())r.edition="DIY Game Lab "+v.diy_version;
-                    }
                     // (how this machine reaches each other player, first in its tag: the owner's ask, 2026-11-05)
                     using Link = net::Session::SeatView::Link;
                     // (ours to tell: shown too when that machine has said nothing of itself yet (an older build, a test's
@@ -10813,7 +8937,7 @@ int main(int argc, char** argv) {
                         r.rollbacks = static_cast<int>(shared.inputs->wrongs_since(s, lately));
                     switch (v.state) {
                     case State::me: r.name = "YOU", r.look = ui::NetRow::Look::you; break;
-                    case State::open: r.status = hosting && !netgame->running ? "WAITING" : "OPEN", r.look = ui::NetRow::Look::dim; break;
+                    case State::open: r.status = hosting ? "WAITING" : "OPEN", r.look = ui::NetRow::Look::dim; break;
                     case State::joining: // (as far as the host knows it: its state received, then its catching up)
                         using Joining = net::Session::SeatView::Joining;
                         r.status = v.joining == Joining::receiving     ? "RECEIVING " + std::to_string(v.progress) + "%"
@@ -10824,7 +8948,7 @@ int main(int argc, char** argv) {
                         r.look = ui::NetRow::Look::fresh;
                         break;
                     case State::gone:
-                        r.status = v.retiring ? "CLEARING" : !v.left ? "IDLE" : news ? "LEFT" : hosting ? "WAITING" : "OPEN";
+                        r.status = !v.left ? "IDLE" : news ? "LEFT" : hosting ? "WAITING" : "OPEN";
                         if (v.left && !news) r.name.clear();
                         r.look = ui::NetRow::Look::dim;
                         break;
@@ -10920,10 +9044,6 @@ int main(int argc, char** argv) {
             { // (a save state's notice, at the bottom a few seconds: over a spectator's banner)
                 std::lock_guard<std::mutex> guard(shared.lock);
                 if (now < shared.notice_until) menu.set_watch_banner({}, shared.notice);
-#ifdef SPIKEOUT_TEAMMATES
-                else if ((netgame && netgame->running && !netgame->spectator) || direct_running)
-                    menu.set_watch_banner({}, bots.banner());
-#endif
                 else if (!netgame) menu.set_watch_banner("");
             }
             // (a game joined in progress: a loading screen through each step, the game's picture not real until the
@@ -10949,9 +9069,7 @@ int main(int argc, char** argv) {
                     joining_said = now_why;
                 }
             }
-            if (waiting_for_pad && !menu_open) {
-                menu.set_loading(pairing_title, -1, pairing_detail.empty() ? "Select this window first." : pairing_detail);
-            } else if (join.stage == Stage::receiving || seating || catching || to_seat) {
+            if (join.stage == Stage::receiving || seating || catching || to_seat) {
                 if (join.stage == Stage::receiving && !join_shown) { // (once: the room page closed for the screen)
                     join_shown = true;
                     if (menu_ready && menu.is_open()) menu.close();
@@ -10966,15 +9084,15 @@ int main(int argc, char** argv) {
                 std::size_t players = 0;
                 for (const auto& v : seats) players += v.state == State::me || v.state == State::playing || v.state == State::joining;
                 std::string sub;
-                if (host < seats.size() && !seats[host].name.empty()) sub = menu.format("HOST {}", tools::clean_name(seats[host].name)) + " · ";
-                if (players) sub += menu.format("{} PLAYERS", players); // (a spectator not told the seats yet: none said)
+                if (host < seats.size() && !seats[host].name.empty()) sub = "HOST " + tools::clean_name(seats[host].name) + " \xC2\xB7 ";
+                if (players) sub += std::to_string(players) + " PLAYERS"; // (a spectator not told the seats yet: none said)
                 else if (sub.size() >= 4) sub.resize(sub.size() - 4);   // (the host's name alone: its " · " off)
                 if (host < seats.size()) {
                     using Link = net::Session::SeatView::Link;
                     const Link l = seats[host].link;
-                    if (l != Link::none) sub += " · " + menu.translate(l == Link::relay ? "THROUGH THE RELAY" : l == Link::lan ? "ON THIS NETWORK" : "DIRECT");
+                    if (l != Link::none) sub += l == Link::relay ? " \xC2\xB7 THROUGH THE RELAY" : l == Link::lan ? " \xC2\xB7 ON THIS NETWORK" : " \xC2\xB7 DIRECT";
                 }
-                const std::string title = watcher ? menu.translate("WATCHING THE GAME") : code.empty() ? menu.translate("JOINING THE GAME") : menu.format("JOINING ROOM {}", code);
+                const std::string title = watcher ? "WATCHING THE GAME" : code.empty() ? "JOINING THE GAME" : "JOINING ROOM " + code;
                 static const std::vector<std::string> kSteps = {"JOINED", "RECEIVING THE GAME", "CATCHING UP", "YOUR CABINET"};
                 const auto mb = [](std::size_t b) {
                     char t[16];
@@ -10996,13 +9114,13 @@ int main(int argc, char** argv) {
                         bytes_seen = join.bytes, grew_at = now;
                     drawn_at = now;
                     const bool stuck = now - grew_at > std::chrono::seconds(30);
-                    std::string detail = join.total   ? menu.format("Receiving the game: {} of {} MB", mb(join.bytes), mb(join.total))
-                                         : join.bytes ? menu.format("Receiving the game: {} MB so far", mb(join.bytes))
+                    std::string detail = join.total   ? "Receiving the game: " + mb(join.bytes) + " of " + mb(join.total) + " MB"
+                                         : join.bytes ? "Receiving the game: " + mb(join.bytes) + " MB so far"
                                                       : std::string("Waiting for the game...");
                     if (stuck) detail = "The host's connection is too slow or busy to send the game";
                     // (a spectator: how to give up, as it can't be seen here: the menu over this screen, Your room, Stop watching)
                     std::string hint = sub;
-                    if (watcher) hint += std::string(hint.empty() ? "" : " \xC2\xB7 ") + menu.translate("ESC: THE MENU, TO STOP WATCHING");
+                    if (watcher) hint += std::string(hint.empty() ? "" : " \xC2\xB7 ") + "ESC: THE MENU, TO STOP WATCHING";
                     menu.set_loading(title, percent, detail, hint, watcher ? std::vector<std::string>{} : kSteps, 1);
                 } else {
                     menu.set_loading(title, 100, "Taking your cabinet", sub, kSteps, 3);
@@ -11027,20 +9145,7 @@ int main(int argc, char** argv) {
                 for (uint8_t s = 0; s < v.seats; ++s) {
                     ui::NetRow r;
                     r.seat = std::to_string(s + 1) + "P";
-                    r.name = v.seat[s].display_name.empty()
-                        ? (s == v.my_seat ? "YOU" : upper(v.seat[s].name))
-                        : v.seat[s].display_name;
-                    if (direct_voice && settings.voice_chat && !mute) {
-                        const auto& voice = direct_voice->room.voice;
-                        using Activity = tools::VoiceChat::Activity;
-                        const auto activity = s == v.my_seat ? voice.local_activity(true, now) : voice.peer_activity(s, true, now);
-                        switch (activity) {
-                        case Activity::off: if (s == v.my_seat) r.voice = ui::NetRow::Voice::off; break;
-                        case Activity::idle: r.voice = ui::NetRow::Voice::idle; break;
-                        case Activity::listening: r.voice = ui::NetRow::Voice::listening; break;
-                        case Activity::speaking: r.voice = ui::NetRow::Voice::speaking; break;
-                        }
-                    }
+                    r.name = s == v.my_seat ? "YOU" : v.seat[s].display_name.empty() ? upper(v.seat[s].name) : v.seat[s].display_name;
                     if (s == v.my_seat) {
                         r.look = ui::NetRow::Look::you;
                     } else if (waiting_seat == s && waiting_ms > 1000) {
@@ -11090,20 +9195,22 @@ int main(int argc, char** argv) {
                     net_pills.speed_pct = shown_pct, net_pills.speed_look = shown_pct >= 80 ? 'y' : 'r';
                 }
             }
-            if (!settings.show_net) {
-                net_pills = {};
-                std::erase_if(net_rows, [](const ui::NetRow& row) { return !row.friendly_fire; });
-                for (auto& row : net_rows) {
-                    ui::NetRow compact;
-                    compact.seat = std::move(row.seat);
-                    compact.name = std::move(row.name);
-                    compact.account_name = std::move(row.account_name);
-                    compact.look = row.look;
-                    compact.friendly_fire = row.friendly_fire;
-                    row = std::move(compact);
+            // (Network status off: the seats left out, the room's line still shown)
+            teammate_names = {};
+            for (auto& row : net_rows) {
+                if (row.seat.empty() || row.name == "YOU") continue;
+                const auto seat = static_cast<std::size_t>(row.seat.front() - '1');
+                if (seat >= damage_taken.size()) continue;
+                teammate_names[seat] = row.name;
+                const auto& taken = damage_taken[seat];
+                const auto& dealt = damage_dealt[seat];
+                if (taken.hits || dealt.hits) {
+                    if (!row.mode.empty()) row.mode += " · ";
+                    row.mode += "FF " + std::to_string(dealt.hp) + "/" + std::to_string(taken.hp) + " HP";
                 }
             }
-            menu.set_net(net_rows, net_header, net_pills);
+            menu.set_net(settings.show_net ? net_rows : std::vector<ui::NetRow>(), net_header,
+                         settings.show_net ? net_pills : ui::NetPills{});
             // (tests: SPIKEOUT_TEST_BARS=PERCENT shows the joining screen's bar at that share with no network game,
             // PERCENT,seat a joining seat's in the seat list: their look checked)
             if (test_bars >= 0 && !netgame) {
@@ -11121,11 +9228,7 @@ int main(int argc, char** argv) {
         }
         if (menu_open && now - net_refreshed > std::chrono::milliseconds(250)) {
             net_refreshed = now;
-#ifdef SPIKEOUT_TEAMMATES
-            if (netgame || direct_room || menu.top_name() == "Bot settings") menu.refresh();
-#else
-            if (netgame || direct_room) menu.refresh();
-#endif
+            if (netgame) menu.refresh();
         }
 #endif
         {
@@ -11135,10 +9238,11 @@ int main(int argc, char** argv) {
                 Screen& s = shared.screens[b];
                 if (s.frame_number != shown_number[b]) {
                     place(shared.netplay ? 0 : b, s.frame);
-#ifdef SPIKEOUT_GPU
-                    if (shared.netplay) shown_teammate_bars = s.teammate_bars;
-#endif
                     if (b == (shared.netplay ? shared.local : 0)) {
+#ifdef SPIKEOUT_GPU
+                        shown_bars = s.teammate_bars;
+                        shown_wide_bars = s.wide_teammate_bars;
+#endif
                         fps_frames += s.frame_number - shown_number[b];
                         ++frames_shown;
                         if (!first_picture) { // (the start's end: the watchdog's start steps over)
@@ -11160,6 +9264,7 @@ int main(int argc, char** argv) {
 #ifdef SPIKEOUT_GPU
             // A newer frame for the GPU to draw (the swap leaves the older one
             // in its place, for the game thread to fill next).
+            menu.set_teammate_hud(shown_bars, teammate_names, 0);
             lap("events, screens");
             const bool remade = shared.gpu_frame.number == gpu_frame.number && shared.gpu_frame.version > gpu_frame.version;
             if (shared.gpu_3d && (shared.gpu_frame.number > gpu_frame.number || remade)) {
@@ -11212,14 +9317,14 @@ int main(int argc, char** argv) {
         if (!reported && now - fps_start >= std::chrono::seconds(1)) {
             const double secs = std::chrono::duration<double>(now - fps_start).count();
             char title[96];
-            std::snprintf(title, sizeof title, "%s  (%.1f fps)", window_title.c_str(), static_cast<double>(fps_frames) / secs);
+            std::snprintf(title, sizeof title, "Spikeout: Final Edition  (%.1f fps)", static_cast<double>(fps_frames) / secs);
             static const bool shown_debug = std::getenv("SPIKEOUT_NET_DEBUG") != nullptr; // (tests: frames run and shown a second)
             if (shown_debug) {
                 std::printf("spikeout: %.1f frames run, %.1f shown a second\n", static_cast<double>(fps_frames) / secs,
                             static_cast<double>(frames_shown) / secs);
                 std::fflush(stdout);
             }
-            SDL_SetWindowTitle(window, !menu_ready && waiting_for_pad ? pairing_title.c_str() : title);
+            SDL_SetWindowTitle(window, title);
             const int missed = smooth.missed; // (smooth motion's refreshes missed in this second)
             smooth.missed = 0;
 #ifdef SPIKEOUT_GPU
@@ -11303,44 +9408,6 @@ int main(int argc, char** argv) {
             pictures_shown = 0;
         }
 #ifdef SPIKEOUT_GPU
-        if (on_gpu) {
-            using Scene = tools::LiveStream::Scene;
-            static auto previous_scene = Scene::waiting;
-            static auto requested_scene = Scene::waiting;
-            static auto next_broadcast_frame = now;
-            auto scene = Scene::waiting;
-            if (shared.live.running()) {
-                const auto& name = menu.top_name();
-                const bool privacy = menu.entering_text() || name == "Live settings" ||
-                    menu.has_page("Player account") || menu.has_page("Log in to GitHub") ||
-                    menu.has_page("ROM set") || menu.has_page("Report a problem");
-                if (privacy) scene = Scene::privacy;
-                else if (menu.is_open()) scene = Scene::menu;
-                else {
-                    const bool room_grid = shared.live_direct_views > 1 ||
-                        (netgame && shared.boards > 1 && shared.one_board_frame == ~0ull);
-                    if (!source_wait().empty() || (!room_grid && live_settings.wide)) scene = Scene::wide;
-                    else scene = Scene::game;
-                }
-                shared.live.set_scene(scene);
-            }
-            if (scene != previous_scene) {
-                requested_scene = Scene::waiting; // Discard a readback from a page that has already closed.
-                next_broadcast_frame = now;
-                previous_scene = scene;
-            }
-            presenter->cancel_broadcast_request();
-            std::vector<uint32_t> broadcast;
-            int broadcast_width = 0, broadcast_height = 0;
-            if (presenter->take_broadcast(broadcast, broadcast_width, broadcast_height) && requested_scene == scene &&
-                (scene == Scene::menu || scene == Scene::wide))
-                shared.live.window_picture(scene, std::move(broadcast), broadcast_width, broadcast_height);
-            if ((scene == Scene::menu || scene == Scene::wide) && now >= next_broadcast_frame &&
-                presenter->request_broadcast(scene == Scene::menu)) {
-                requested_scene = scene;
-                next_broadcast_frame = now + std::chrono::milliseconds(32);
-            }
-        }
         if (on_gpu && shared.gpu_3d && real3d_gpu) {
             if (textures && !gpu_frame.bottom.empty()) {
                 bool between = false;
@@ -11430,8 +9497,7 @@ int main(int argc, char** argv) {
                 const int extend = real3d_gpu->extend();
                 const bool wide = extend > 0 && extend == gpu_frame.extend &&
                                   gpu_frame.bottom_wide.size() == static_cast<std::size_t>(kWidth + 2 * extend) * kHeight;
-                menu.set_teammate_hud_bars(wide ? gpu_frame.wide_teammate_bars : gpu_frame.teammate_bars,
-                                           wide ? extend : 0);
+                menu.set_teammate_hud(wide ? shown_wide_bars : shown_bars, teammate_names, wide ? extend : 0);
                 if (wide)
                     presenter->present_layers(gpu_frame.bottom_wide, gpu_frame.top_wide, real3d_gpu->display_image(), kWidth,
                                               kHeight, extend, sky_shift_x, sky_shift_y);
@@ -11459,13 +9525,11 @@ int main(int argc, char** argv) {
                     smooth_log_present += std::chrono::duration<double>(presented_at - drawn_at).count();
                 }
             } else {
-                menu.set_teammate_hud_bars({}, 0);
                 presenter->present(shown, width, height);
             }
             continue;
         }
         if (on_gpu) {
-            menu.set_teammate_hud_bars(shown_teammate_bars, 0);
             presenter->present(shown, width, height); // waits for the display (vsync)
             continue;
         }
@@ -11483,63 +9547,37 @@ int main(int argc, char** argv) {
     (void)menu_ready, (void)window_moved;
 #endif
     shared.paused = false;
-#if defined(SPIKEOUT_TEAMMATES) && defined(SPIKEOUT_GPU)
-    bots.shutdown();
-#endif
     watchdog.arm(false); // (closing: the boards stop and frames end; not a hang)
     // (an upload going on stopped at once: closing never waits for one; what it was sending stays to go next time.
     // Tests sending at the end, SPIKEOUT_TEST_REPORTS: let finish)
     if (!report_test) net::report::cancel_uploads();
     // (closed in a network game: its numbers and inputs kept to send at the next start, if the player said yes)
-    const bool keep_reports = netgame && netgame->running && net::report::available() && settings.send_reports >= 1 &&
-                              (!test_run || report_test);
+    const bool keep_reports = netgame && netgame->running && settings.send_reports >= 1 && (!test_run || report_test);
     if (netgame && netgame->running) tools::history::History::get().game_ended("closed the game");
     if (keep_reports) keep_game_reports();
-    shared.live.stop();
-    const auto closing_training = completed_training_source();
-    finish_room_identity();
+#ifdef SPIKEOUT_LOBBY
+    team_voice_enabled = false;
+    tick_voice(std::chrono::steady_clock::now(), false);
+    close_voice_membership(std::move(voice_token), std::move(voice_room_id), voice_was_host);
+    if (voice_pending.valid()) {
+        const auto completed = voice_pending.get();
+        close_voice_membership(voice_pending_token, completed.member.room_id, voice_pending_host);
+    }
+    voice_cleanup.clear();
+#endif
+#ifdef SPIKEOUT_TEAMMATES
+    bots.shutdown();
+#endif
     if (netgame) parting(), netgame->session().leave();
     stop_games();
-    shared.net_rec.close();
-    if (closing_training) {
-        net::events::record_to("");
-        queue_training(shared.game_recordings, closing_training);
-    }
-    *shared.automatic_idle = true;
-    shared.network_copies->finish();
-    shared.training->finish();
-    automatic_support.wait_until_prepared();
-    for (;;) {
-        tools::support_report::Sender closing_report;
-        if (!send_communication_report(closing_report)) break;
-        closing_report.wait_until_prepared();
-    }
-    direct_voice.reset();
-    if (direct_worker.joinable()) direct_worker.join();
-    if (direct_room) direct_room->leave();
+    // (still in an arcade link room (not started: a started game asks "Leave the game?" first, direct_end): left as the
+    // window closes, the others told at once; its lobby thread joined first. In 0.2.0-alpha it wasn't: that thread, done
+    // but never joined, ended the program as it was destroyed (std::terminate), every such close reported as a crash)
+    if (direct_worker.joinable()) direct_worker.join(); // (its lobby answer first, some seconds at most)
     direct_lobby.reset();
+    if (direct_room) direct_room->leave();
     shared.direct = nullptr;
     direct_room.reset();
-    finish_damage_match();
-    player_social.context(0, -1, {});
-    player_social.set_match_active(false);
-    if (netgame && netgame->running) {
-        // Use the current launch's account for the postgame proofs while it is still available.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-        damage_journal.wait_for_finished(deadline);
-        player_social.wait_for_completed_rooms(deadline);
-    }
-    shared.live.join();
-#ifdef SPIKEOUT_GPU
-    if (live_request.valid()) {
-        const auto result = live_request.get();
-        if (live_check == LiveCheck::reserve && result.ok()) live_id = result.room_id;
-    }
-    if (!live_id.empty()) {
-        finish_live_record();
-        live_request.wait();
-    }
-#endif
     if (keep_reports) {
         shared.net_rec.close();
         std::lock_guard guard(shared.recordings_lock);
@@ -11553,14 +9591,23 @@ int main(int argc, char** argv) {
     if (!shared.spectating) keep_seat(); // (a network game: only this player's board is ours to keep; a spectator's: none)
     if (!test_run && !shared.netplay) save_nvram(data_folder, shared, boards); // (a network game's boards aren't ours to keep)
     netgame.reset();
-    for (auto& room : internet_rooms) room.browser.reset();
-    for (auto& browser : direct_browsers) browser.reset(); // (the arcade link rooms' list: as network play's, open until the window closes)
+    close_network_listings();
+    direct_browser.reset(); // (the arcade link rooms' list: as network play's, open until the window closes)
     sound.reset();
-#ifdef SPIKEOUT_GPU
-    voice_test_mic.stop();
-#endif
     for (SDL_Gamepad* pad : gamepads) SDL_CloseGamepad(pad);
 #ifdef SPIKEOUT_GPU
+    shared.live.stop();
+    shared.live.join();
+#ifdef SPIKEOUT_LOBBY
+    if (live_request.valid()) {
+        const auto receipt = live_request.get();
+        if (live_action == LiveRequest::reserve && receipt.ok) live_id = receipt.id;
+    }
+    if (!live_id.empty()) {
+        finish_live();
+        live_request.wait();
+    }
+#endif
     if (presenter) presenter->overlay = nullptr; // (none without a GPU: SDL's renderer)
     menu.shutdown();
     real3d_gpu.reset(); // before the device, and all before the window
@@ -11572,31 +9619,6 @@ int main(int argc, char** argv) {
     SDL_DestroyWindow(window);
     SDL_Quit();
     std::printf("spikeout: closed normally\n");
-    if (prepare_again && install_place) {
-        // The existing startup path repeats ROM validation and the first-start preparation.
-        // Remove only the current ROM's translation, after the game has stopped.
-#ifdef SPIKEOUT_JIT
-        if (!jit_cache_in_use.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(jit_cache_in_use, ec);
-            if (ec) {
-                std::fprintf(stderr, "game preparation: couldn't clear the translated game cache: %s\n", ec.message().c_str());
-                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Prepare game again",
-                                         "The translated game cache could not be cleared. The game was not prepared again.", nullptr);
-                return 1;
-            }
-            std::printf("game preparation: cleared the current ROM's translation; repeating the first-start preparation\n");
-        }
-#endif
-        start_went_well();
-        tools::report::end_log();
-        if (!net::install::start(install_place->program, pass_on)) {
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Prepare game again",
-                                     "The game could not restart. Open it again to prepare it from the same ROM set.", nullptr);
-            return 1;
-        }
-        return 0;
-    }
     // The in-game update: started again as the downloaded version (it waited for; any failure put back, and this
     // version started again saying so), or as the version before.
     if (install_place && update_exit == UpdateExit::restart && update_download.stage() == net::install::Download::Stage::ready) {

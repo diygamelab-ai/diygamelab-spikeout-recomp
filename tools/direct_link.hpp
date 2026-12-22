@@ -2,12 +2,9 @@
 // the window and gamerun (the owner's rule: they never differ in network play).
 #pragma once
 
-#include <span>
-
+#include "lobby_room_code.hpp"
 #include "net/direct.hpp"
 #include "net/lobby.hpp"
-#include "net/room_access.hpp"
-#include "net/update.hpp"
 #include "runtime/netboard.hpp"
 
 #include <algorithm>
@@ -137,13 +134,14 @@ inline bool direct_lobby_hello(DirectLobby& l, uint64_t build, const std::string
 // Host a room of `seats` on the internet (listed, or private: by its code only): the room opened, our addresses found,
 // the lobby told; its code in l.code. Blocks up to some seconds (a thread's work in the window).
 inline bool direct_lobby_host(DirectLobby& l, net::DirectRoom& room, uint64_t build, const std::string& name, uint8_t seats,
-                              bool listed, std::string& why, const std::string& url = net::kLobbyUrl, bool voice_only = false) {
+                              bool listed, std::string& why, const std::string& url = net::kLobbyUrl) {
     if (!direct_lobby_hello(l, build, name, url, why)) return false;
-    if (!room.host(name, seats, 0, voice_only)) return why = room.error(), false;
+    if (!room.host(name, seats)) return why = room.error(), false;
     direct_find_address(room);
     net::Json m = net::Json::object();
     m.set("t", "host"), m.set("name", name), m.set("seats", static_cast<int>(seats)), m.set("public", listed);
-    m.set("session", ""), m.set("port", static_cast<int>(room.port())), m.set("candidates", direct_address_list(room.candidates()));
+    m.set("session", direct_hex(room.view().id)), m.set("port", static_cast<int>(room.port())),
+    m.set("candidates", direct_address_list(room.candidates()));
     l.lobby.send(m);
     const auto hosted = l.lobby.wait_for("hosted", 10000);
     if (!hosted || (*hosted)["t"].as_string() != "hosted")
@@ -176,48 +174,33 @@ inline void direct_lobby_pump(DirectLobby& l, net::DirectRoom& room) {
 // Join a room by its code: our addresses found, the lobby asked, the host's addresses tried. Blocks some seconds.
 inline bool direct_lobby_join(DirectLobby& l, net::DirectRoom& room, uint64_t build, const std::string& name,
                               const std::string& code, std::string& why, const std::string& url = net::kLobbyUrl,
-                              uint64_t expected_room = 0, const std::optional<net::Address>& local_host = {},
-                              std::span<const uint64_t> alternate_builds = {}, uint64_t* matched_build = nullptr) {
+                              std::span<const uint64_t> profiles = {}, unsigned selected = 0,
+                              const ListedRoom* listed_room = nullptr) {
     if (!direct_lobby_hello(l, build, name, url, why)) return false;
     if (!room.open()) return why = room.error(), false;
     direct_find_address(room);
     net::Json m = net::Json::object();
     m.set("t", "join"), m.set("code", code), m.set("port", static_cast<int>(room.port()));
     m.set("candidates", direct_address_list(room.candidates()));
-    auto request = [&] {
-        l.lobby.send(m);
-        return l.lobby.wait_for("joining", 10000);
-    };
-    auto joining = request();
-    const auto incompatible = [](const std::optional<net::Json>& answer) {
-        if (!answer || (*answer)["t"].as_string() != "error") return false;
-        const auto error = (*answer)["why"].as_string();
-        return error == "that game is on another version" || error.starts_with("that game is on version ");
-    };
-    for (const uint64_t alternate : alternate_builds) {
-        if (alternate == build || !incompatible(joining)) continue;
-        net::Json hello = net::Json::object();
-        hello.set("t", "hello"), hello.set("kind", "direct"), hello.set("build", direct_hex(alternate));
-        hello.set("name", name), hello.set("version", net::kVersion);
-        l.lobby.send(hello);
-        const auto welcome = l.lobby.wait_for("welcome", 10000);
-        if (!welcome || (*welcome)["t"].as_string() != "welcome" || !room.set_build_before_join(alternate))
-            return why = "Couldn't check the room's game rules.", false;
-        joining = request();
-        if (joining && (*joining)["t"].as_string() == "joining") build = alternate;
+    if (listed_room) {
+        const auto current = resolve_listed_room(l.lobby, *listed_room, why);
+        if (!current) return false;
+        m.set("code", *current);
+        std::printf("room list: Arcade Link join session=%s code=%s\n", listed_room->session.c_str(), current->c_str());
     }
-    if (!joining || (*joining)["t"].as_string() != "joining") {
-        why = joining ? (*joining)["why"].as_string() : "the lobby didn't answer";
-        if (incompatible(joining)) why += ". " + std::string(net::kDiyRulesUpdate);
-        return false;
-    }
+    const auto initial = selected;
+    const auto joining = ask_room_by_code(l.lobby, m, name, "direct", profiles, selected);
+    if (!joining || (*joining)["t"].as_string() != "joining")
+        return why = joining ? (*joining)["why"].as_string() : std::string("the lobby didn't answer"), false;
+    if (listed_room && !listed_room->matches(*joining)) return why = kListedRoomGone, false;
+    if (selected != initial && !room.select_join_build(profiles[selected], (selected & 1u) != 0))
+        return why = "Can't select the room's game rules.", false;
     std::vector<net::Address> hosts;
     for (const net::Json& c : (*joining)["candidates"].items())
         if (auto a = net::parse_address(c.as_string())) hosts.push_back(*a);
-    if (local_host) hosts.insert(hosts.begin(), *local_host);
-    if (!room.join(hosts, name, expected_room)) return why = room.error(), false;
-    l.code = code;
-    if (matched_build) *matched_build = build;
+    const uint64_t expected_session = listed_room && !listed_room->session.empty()
+                                          ? std::strtoull(listed_room->session.c_str(), nullptr, 16) : 0;
+    if (!room.join(hosts, name, expected_session)) return why = room.error(), false;
     return true;
 }
 

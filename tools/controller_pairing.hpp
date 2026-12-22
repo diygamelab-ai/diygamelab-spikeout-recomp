@@ -4,7 +4,10 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <optional>
+#include <string>
+#include <vector>
 #include <string_view>
 
 namespace tools {
@@ -24,6 +27,36 @@ inline std::string_view controller_key(SDL_Gamepad* pad) {
 #else
     return {};
 #endif
+}
+
+inline std::string controller_guid(SDL_Gamepad* pad) {
+    char text[64]{};
+    SDL_GUIDToString(SDL_GetJoystickGUID(SDL_GetGamepadJoystick(pad)), text, sizeof text);
+    return text;
+}
+
+inline std::array<SDL_Gamepad*, 2> assign_player_pads(const std::vector<SDL_Gamepad*>& connected,
+                                                    const std::array<std::string, 2>& saved_guids,
+                                                    const std::array<SDL_JoystickID, 2>& selected_ids) {
+    std::array<SDL_Gamepad*, 2> pads{};
+    const auto assign = [&](std::size_t player, auto matches) {
+        if (pads[player]) return;
+        for (auto* pad : connected) {
+            if (pad != pads[0] && pad != pads[1] && matches(pad)) {
+                pads[player] = pad;
+                return;
+            }
+        }
+    };
+    for (std::size_t player = 0; player < pads.size(); ++player)
+        if (selected_ids[player])
+            assign(player, [&](auto* pad) { return SDL_GetGamepadID(pad) == selected_ids[player]; });
+    for (std::size_t player = 0; player < pads.size(); ++player)
+        if (!saved_guids[player].empty())
+            assign(player, [&](auto* pad) { return controller_guid(pad) == saved_guids[player]; });
+    for (std::size_t player = 0; player < pads.size(); ++player)
+        assign(player, [](auto*) { return true; });
+    return pads;
 }
 
 class ControllerPairing {

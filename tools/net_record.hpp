@@ -16,7 +16,6 @@
 #pragma once
 
 #include "recording.hpp"
-#include "net/compress.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -26,7 +25,6 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <string_view>
 #include <string>
 #include <vector>
 
@@ -110,31 +108,6 @@ private:
     uint64_t next_ = 0;
 };
 
-// A report may read a recording while the writer is flushing the final frame.
-inline std::size_t complete_size(std::string_view bytes, uint64_t* first = nullptr, uint64_t* last = nullptr) {
-    constexpr std::size_t header_size = 24;
-    if (bytes.size() < header_size || std::memcmp(bytes.data(), kMagic, sizeof kMagic) != 0) return 0;
-    const auto little_endian = [&](std::size_t offset, int size) {
-        uint64_t value = 0;
-        for (int i = 0; i < size; ++i)
-            value |= uint64_t{static_cast<uint8_t>(bytes[offset + i])} << (8 * i);
-        return value;
-    };
-    const auto version = little_endian(8, 4);
-    const auto boards = little_endian(12, 4);
-    if ((version != 1 && version != 2) || boards == 0 || boards > 4) return 0;
-    std::size_t end = header_size;
-    uint64_t frame = little_endian(16, 8);
-    if (first) *first = frame;
-    for (;; ++frame) {
-        const std::size_t size = (version == 2 && frame % kHashEvery == 0 ? 12 : 4) * boards;
-        if (size > bytes.size() - end) break;
-        end += size;
-    }
-    if (last) *last = frame ? frame - 1 : 0;
-    return end == header_size ? 0 : end;
-}
-
 struct Reader {
     std::size_t boards = 0;
     uint64_t first = 0;
@@ -145,11 +118,6 @@ struct Reader {
         std::ifstream in(u8path(path), std::ios::binary);
         if (!in) return "can't read " + path;
         std::vector<uint8_t> all((std::istreambuf_iterator<char>(in)), {});
-        if (all.size() >= 4 && all[0] == 0x28 && all[1] == 0xb5 && all[2] == 0x2f && all[3] == 0xfd) {
-            auto unpacked = net::decompress(all, 1024u * 1024 * 1024);
-            if (!unpacked) return path + ": can't decompress recording";
-            all = std::move(*unpacked);
-        }
         if (all.size() < 24 || std::memcmp(all.data(), kMagic, 8) != 0) return path + " isn't a network game's recording";
         auto u32 = [&](std::size_t at) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t{all[at + i]} << (8 * i); return v; };
         auto u64 = [&](std::size_t at) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t{all[at + i]} << (8 * i); return v; };

@@ -1,3 +1,4 @@
+#include "net/voice_room_link.hpp"
 // A network play session, Mode B (docs/netplay.md): every machine runs every
 // cabinet (board), only the players' inputs go between them, and each
 // board reads each frame's inputs once every player's are in (delay-based:
@@ -37,7 +38,6 @@
 #pragma once
 
 #include "net/stun.hpp"
-#include "net/voice_room_link.hpp"
 #include "net/udp.hpp"
 
 #include <array>
@@ -72,19 +72,9 @@ constexpr std::size_t kMaxWatchers = 4; // spectators a game (the owner's choice
 // it meanwhile (InputTable::kGuessHeld), so a drop costs no going back. Was none at once: every vanish went back ~90
 // frames and ran them again, a second's stand-still, net-cases g6vo, 2026-11-29
 constexpr uint64_t kDropHeld = 8;
-// A dropped board that runs on the side can be reconstructed from its last
-// backup in these frames. Give the reconstruction time to finish before
-// sending retirement inputs to the arcade.
-constexpr uint64_t kDropReplayHandover = 600;
 constexpr uint64_t kWatchLag = 120;     // frames a spectator runs behind the furthest inputs (about 2 s)
 
 using InputBytes = std::array<uint8_t, 4>; // bank 0, bank 1, controls, controls 2 (as tools::Recording::Inputs)
-
-// The I/O board supplies bank 1 bit 5 from the EEPROM, independently of
-// the input byte. Use it to carry an arcade retirement without pressing a switch.
-constexpr InputBytes kRetireCabinetInput{0xFF, 0xDF, 0xFF, 0xFF};
-
-struct RoomPlayer { uint8_t seat = 0; std::string name, diy_version; bool voice_capable = false; };
 
 // A game being offered, as discovery finds it.
 struct GameInfo {
@@ -98,24 +88,15 @@ struct GameInfo {
     uint8_t watchers = 0; // spectators (up to kMaxWatchers)
     uint8_t stage = 0, area = 0; // the game's stage and area as the host's game has them (0 not playing; Session::set_stage)
     uint8_t difficulty = 0; // the room's arcade difficulty + 1 (1 easiest - 5 hardest; 0 not known: an older build's)
-    std::string diy_version;
-    bool voice_only = false;
-    std::vector<RoomPlayer> roster;
-    uint8_t host_seat = 0; // sender seat from the LAN beacon header
 };
 
-// Listens for games on the networks this machine is on. A game is listed until its host says it has closed it (kClosed,
-// as it leaves), or isn't heard for 3 s (its machine gone without a word).
+// Listens for games on the networks this machine is on.
 class Discovery {
 public:
     bool open(); // false: the port can't be had (error())
     const std::string& error() const { return socket_.error(); }
-    // The games heard from in the last few seconds. Call it all the time, not only while a list shows: a beacon counts
-    // as heard when it is read.
+    // The games heard from in the last few seconds (call it now and then).
     std::vector<GameInfo> poll();
-    // The game `session` is no longer hosted at port `port` (this machine's own, as it leaves it): off the list at once.
-    // The same game at another port (the room's next host's) is listed as ever.
-    void closed(uint64_t session, uint16_t port);
 
 private:
     UdpSocket socket_;
@@ -124,7 +105,6 @@ private:
         std::chrono::steady_clock::time_point at;
     };
     std::map<uint64_t, Heard> games_;
-    std::map<std::pair<uint64_t, uint16_t>, std::chrono::steady_clock::time_point> closed_; // (their last beacons, come late)
 };
 
 // What every machine starts its boards from: the same for all.
@@ -156,10 +136,9 @@ public:
         std::function<void(const StartInfo&)> started;
         // Seat `seat`'s inputs set at the end of `frame` (each frame once, in order).
         std::function<void(uint8_t seat, uint64_t frame, const InputBytes&)> input;
-        // Seat `seat` dropped. An explicit host removal retires the fighter before the cabinet is opened again.
-        std::function<void(uint8_t seat, uint64_t frame, uint64_t retire_from)> idle;
-        // Host-supplied inputs return to neutral after the arcade retirement.
-        std::function<void(uint8_t seat, uint64_t frame)> vacated;
+        // Seat `seat` dropped: its inputs from `frame` on are none (its
+        // character stands idle; the cabinet is free to be taken again).
+        std::function<void(uint8_t seat, uint64_t frame)> idle;
         // A player's machine not heard from for kQuietAfter (true), or heard again (false), in a game going on: with
         // rollback its inputs are guessed further meanwhile (standing still, as the drop will have them), so the
         // game runs on rather than waiting for the drop. From the session's own thread.
@@ -197,9 +176,7 @@ public:
         // The host: a joiner (or a spectator, kWatcherBase + its number) saw the game's Communication error just after its
         // join and asks for a report of ours (ask_report): its frame and what it saw
         std::function<void(uint8_t seat, uint64_t frame, std::string why)> report_wanted;
-        std::function<void(const std::string&)> log; // what happened, for the frontend (the window's room page shows it)
-        // Only for the log file, never shown to the player: a send that failed (the room goes on; unset: log's)
-        std::function<void(const std::string&)> detail;
+        std::function<void(const std::string&)> log; // what happened, for the frontend
     };
 
     explicit Session(Callbacks callbacks, uint64_t build);
@@ -209,28 +186,15 @@ public:
     void set_test_line(const TestLine& line);
 
     // Offer a game of `seats` cabinets (2-4) as `name`; the host is seat 0.
-    bool host(const std::string& name, uint8_t seats, bool voice_only = false);
-    bool set_build_before_join(uint64_t build);
-    void set_diy_version(const std::string& version, bool voice_capable = true);
-    std::string diy_version() const;
-    bool voice_only() const;
-    std::string join_refusal() const;
-    // The host's selected occupant must still own this seat when confirmed.
-    bool remove_player(uint8_t seat, uint64_t player);
-    bool removed_by_host() const;
-    // Confirm the arcade has removed the fighter on the host's board and its old cabinet is ready for Start.
-    void retired_cabinets(uint8_t board, uint64_t frame, uint8_t ready_mask);
-    bool retiring_cabinet() const;
-    std::vector<RoomPlayer> room_players() const;
+    bool host(const std::string& name, uint8_t seats);
     // Join a game discovery (or the lobby) found, as `name`.
-    enum class JoinMode : uint8_t { any = 0, waiting_room = 2, fresh_cabinet = 3, replace_bot = 4 };
-    bool join(const GameInfo& game, const std::string& name, JoinMode mode = JoinMode::any);
-    bool fresh_cabinet(uint8_t seat) const;
-    // A host's local Bot can take over a vacated cabinet without resetting it.
-    uint64_t reserve_bot_replacement(uint8_t seat, const std::string& previous_name);
-    void cancel_bot_replacement(uint64_t token);
-    void set_bot_replacement_token(uint64_t token);
-    Address host_address() const;
+    bool join(const GameInfo& game, const std::string& name);
+    // Advertise voice compatibility when joining a DIY fighter room.
+    void advertise_diy_voice_on_join();
+    bool select_join_build(uint64_t build, bool diy_voice);
+    // Locally launched teammates can take a cabinet that has never been used.
+    void set_teammate_join(bool in_progress);
+    bool has_unused_cabinet() const;
     // Watch it instead (a spectator: docs/netplay.md, "Spectators"): every board's inputs from the room's host, each
     // frame's given out kWatchLag frames after they're all in; no seat, nothing sent the players wait for. The start
     // (and, the game in progress, every board's state) come as a late joiner's; StartInfo::my_seat is 0xFF.
@@ -251,9 +215,33 @@ public:
     const std::string& error() const { return error_; }
     uint16_t port() const; // the game port (a host's, for GameInfo::host)
     uint64_t session_id() const;
-    // Optional report metadata. A zero round means the host has not announced one.
-    uint32_t report_round(uint64_t frame) const;
-    void begin_next_report_round(uint64_t frame);
+    Address host_address() const;
+    void set_player_ticket(const std::string&);
+    std::array<std::string, kMaxSeats> player_tickets() const;
+
+    // Voice is low priority and lossy. A full queue drops its oldest audio.
+    static constexpr std::size_t kVoiceBytes = 240;
+    struct VoicePacket {
+        uint8_t seat;
+        std::vector<uint8_t> data;
+    };
+    using VoiceControlSend = std::function<void(uint8_t, std::span<const uint8_t>)>;
+    void update_voice_link(const VoiceRoomLink& link, const VoiceControlSend& send);
+    bool set_voice_enabled(bool enabled);
+    // Voice media uses a separate socket and a TURN allocation supplied by
+    // DIY Game Lab. Without one, voice remains unavailable.
+    bool configure_voice_relay(const std::vector<Address>& servers, const std::string& username,
+                               const std::string& password);
+    void clear_voice_relay();
+    bool voice_relay_ready() const;
+    // A room admission secret is sent only as small control data to players
+    // already connected to this game. A member login is still required.
+    void set_voice_room_secret(const std::string& secret);
+    std::string voice_room_secret() const;
+    bool send_voice(std::span<const uint8_t> opus);
+    std::vector<VoicePacket> receive_voice();
+    std::array<bool, kMaxSeats> voice_peers() const;
+
 
     // This player's cabinet (its settings EEPROM and backup RAM), before
     // hosting or joining: every machine starts this player's board from it.
@@ -355,37 +343,6 @@ public:
     void want_backup(uint8_t seat);
     // One board a PC's check: our own board's part of its link packet `seq` (packed: tools::NodeCheck) to every
     // other player, reliably, so that a machine making our board's packets (side runs) can compare its own with them.
-    // Voice is low priority and lossy. A full queue drops its oldest audio.
-    static constexpr std::size_t kVoiceBytes = 240;
-    struct VoicePacket {
-        uint8_t seat;
-        std::vector<uint8_t> data;
-    };
-    void set_player_ticket(const std::string& ticket);
-    std::array<std::string, kMaxSeats> player_tickets() const;
-    // Supply the seats and control link for a voice-only Session owned by Arcade Link.
-    using VoiceControlSend = std::function<void(uint8_t, std::span<const uint8_t>)>;
-    void update_voice_link(const VoiceRoomLink& link, const VoiceControlSend& send);
-    struct DamagePlayer {
-        uint64_t player = 0;
-        std::string name, ticket;
-    };
-    std::array<DamagePlayer, kMaxSeats> damage_players() const;
-    bool set_voice_enabled(bool enabled);
-    // Voice media uses a separate socket and a TURN allocation supplied by
-    // DIY Game Lab. Without one, voice remains unavailable.
-    bool configure_voice_relay(const std::vector<Address>& servers, const std::string& username,
-                               const std::string& password);
-    void clear_voice_relay();
-    bool voice_relay_ready() const;
-    // A room admission secret is sent only as small control data to players
-    // already connected to this game. A member login is still required.
-    void set_voice_room_secret(const std::string& secret);
-    std::string voice_room_secret() const;
-    bool send_voice(std::span<const uint8_t> opus);
-    std::vector<VoicePacket> receive_voice();
-    std::array<bool, kMaxSeats> voice_peers() const;
-
     void send_node(uint64_t seq, std::vector<uint8_t> node);
     // Tests: our own inputs sent to the others `frames` frames' time (1/60 s each) after they're set, as a slow
     // network's (the others, with rollback, run on on guesses meanwhile).
@@ -520,13 +477,10 @@ public:
             gone,    // its player dropped (or left: `left`); the character stands idle
         };
         State state = State::none;
-        std::string diy_version;
-        bool voice_capable = false;
-        std::string display_name;
         std::string name; // the player's (gone: the one who was)
+        std::string display_name;
         std::string country; // theirs, two lower-case letters ("" unknown)
         bool left = false; // gone after saying goodbye
-        bool retiring = false; // the host removed the player and the arcade is clearing its fighter
         int round_trip = -1; // ms (-1: not measured yet)
         Status status;       // as its machine last said (ours: set_status's)
         // How this machine reaches the player: on the same network (a private address: a LAN, a hotspot, this PC),
@@ -556,8 +510,6 @@ public:
     // This machine hosts the room: from the start, or since the host left a
     // game in progress (host migration: the lowest seat still connected).
     bool hosting() const;
-    // The host: its room's beacons reach no one (net::Announcing): a room on this network can't be found.
-    bool unannounced() const;
     // The seat whose machine hosts the room now (host migration changes it; 0xFF: not known yet).
     uint8_t host_seat() const;
     // A player in a room whose game hadn't started: the host closed it (or
@@ -582,11 +534,6 @@ public:
     // And its country as the lobby has it (Cloudflare's; never what a game says of itself): the player's who
     // joins from one of those addresses, which the roster passes on to every machine.
     void expect(const std::vector<Address>& addresses, const std::string& country);
-    // The listed host may answer a version-only request from a lobby-introduced address.
-    void allow_host_version_preview(bool listed);
-    // A separate listening session can query one room without joining or watching it.
-    bool request_host_version(const GameInfo& room);
-    std::optional<std::string> poll_host_version();
     // Seats reached only through a relay (ours or theirs), for an overlay.
     std::array<bool, kMaxSeats> relayed() const;
 

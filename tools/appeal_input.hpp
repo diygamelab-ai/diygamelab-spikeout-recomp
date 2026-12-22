@@ -10,6 +10,8 @@ namespace tools {
 // Advance once per emulated frame, before recording or sending the local inputs.
 class AppealInput {
 public:
+    bool in_progress() const { return frame_ < kFrames; }
+
     uint8_t sample(uint8_t controls, uint8_t held, bool enabled, bool cancel) {
         const uint8_t pressed = held & ~std::exchange(previous_, held);
         if (cancel || !enabled) frame_ = kFrames;

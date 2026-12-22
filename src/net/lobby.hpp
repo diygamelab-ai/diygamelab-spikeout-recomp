@@ -37,11 +37,6 @@ public:
     bool failed() const { return failed_; }
     std::string error() const;
 
-    // A hosted Network Play listing is restored in the existing worker after
-    // a disconnect. Joining/browsing and Arcade Link retain their old policy.
-    bool recovering() const { return recovering_; }
-    std::optional<std::string> take_relisted_code();
-
     void send(const Json& message);
     // The next message from the lobby, waiting up to `ms` for one.
     std::optional<Json> next(int ms = 0);
@@ -51,19 +46,14 @@ public:
 
 private:
     void run(std::string url, std::string hello);
-    bool connection(const std::string& url, const std::string& hello, bool restore);
 
     std::thread thread_;
     std::atomic<bool> stop_{false}, connected_{false}, failed_{false};
-    std::atomic<bool> recovering_{false}, relisted_{false};
     mutable std::mutex lock_;
     std::condition_variable changed_;
     std::deque<std::string> out_;
     std::deque<Json> in_;
     std::string error_;
-    std::string hello_, room_code_, relisted_code_;
-    Json offer_, room_state_;
-    bool recover_room_ = false, network_play_ = true;
 };
 
 } // namespace net

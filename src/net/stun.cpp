@@ -103,7 +103,7 @@ std::optional<StunMessage> parse(std::span<const uint8_t> d) {
 std::vector<uint8_t> binding_request(const std::array<uint8_t, 12>& id) { return header(kBindingRequest, id); }
 
 std::array<uint8_t, 12> new_transaction() {
-    thread_local std::mt19937_64 rng(std::random_device{}());
+    static std::mt19937_64 rng(std::random_device{}());
     std::array<uint8_t, 12> id;
     for (auto& b : id) b = static_cast<uint8_t>(rng());
     return id;
